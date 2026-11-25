@@ -2288,6 +2288,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// The objects [`HostList::keep`] put in `kept`, by the interface
+    /// pointer it was given: each is kept once.
+    kept_by: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7189,10 +7192,22 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
-    /// Keeps `object` alive until the list is reset.
+    /// Keeps `object` alive until the list is reset, once: callers keep the
+    /// same staging buffers and passes for every texture and draw that uses
+    /// them, and each keep was an `AddRef` pushed onto the list and a
+    /// `Release` at the reset, thousands a list. A pointer found in
+    /// `kept_by` names an object `kept` holds (its address cannot be
+    /// another's before the reset); the same object through another
+    /// interface is merely kept twice.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let key = object.as_raw() as usize;
+        let mut deferred = self.deferred();
+        if deferred.kept_by.contains(&key) {
+            return;
+        }
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
+            deferred.kept_by.insert(key);
+            deferred.kept.push(object);
         }
     }
 
