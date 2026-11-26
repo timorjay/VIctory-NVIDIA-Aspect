@@ -1560,7 +1560,59 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_lock() {
         return g;
     }
-    waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()))
+    waited(3, take_guards)
+}
+
+/// How long a thread that finds the guards' lock held stays awake asking
+/// for it again before it sleeps for it (`VICTORY_GUARD_SPIN`, microseconds;
+/// 200 unless given; 0: sleeps at once, as before).
+///
+/// The lock is held a few microseconds at a time, about 6 ms of a 42 ms
+/// frame in all, yet the title's write faults waited 33 ms a frame for it
+/// together, one of them 7 ms (RTX 5080, 9900X, the prologue, 26 Nov):
+/// a thread put to sleep for it is woken when it is free, and with every
+/// processor busy a woken thread runs only milliseconds later, while the
+/// others queue behind it. Such pauses of the title's threads also widen
+/// the title's own races: the game ended outdoors on one (a room number
+/// read after the interior it belonged to had changed).
+///
+/// Measured in one run turn by turn (`VICTORY_AB=8,VICTORY_GUARD_SPIN`, 156
+/// s each way): the faults' wait 30.3 -> 10.6 ms a frame, frames about 1 ms
+/// shorter in 11 of 12 pairs. The longest waits (13 ms, a holder that was
+/// not running) stay.
+fn guard_spin() -> u64 {
+    const DEFAULT: u64 = 200;
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("VICTORY_GUARD_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT));
+    #[cfg(feature = "diagnostics")]
+    let us = match crate::ab::pick("VICTORY_GUARD_SPIN") {
+        Some(true) if us == 0 => DEFAULT,
+        Some(true) => us,
+        Some(false) => 0,
+        None => us,
+    };
+    us
+}
+
+/// The guards' lock after a first try failed: asked for awake for
+/// [`guard_spin`], then waited for asleep.
+fn take_guards() -> std::sync::MutexGuard<'static, Guards> {
+    let most = guard_spin();
+    if most > 0 {
+        let began = std::time::Instant::now();
+        loop {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            if let Ok(g) = GUARDS.try_lock() {
+                return g;
+            }
+            if began.elapsed().as_micros() as u64 >= most {
+                break;
+            }
+        }
+    }
+    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
