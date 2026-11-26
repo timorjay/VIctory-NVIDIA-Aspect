@@ -113,6 +113,12 @@ impl Made {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// The host copy and range each slot's buffer view reads, and the passes
+    /// made over them (`crate::draw`'s `heap_buffer_pass`). They were kept in
+    /// one table of every heap by its address, never taken out: a heap let
+    /// go kept the host copies its views had read alive for the run, and a
+    /// heap made later at the same address took its ranges as its own.
+    pub(crate) buffer_ranges: Mutex<(u64, crate::draw::HeapRanges<std::sync::Arc<crate::shadow::Shadow>>)>,
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -1784,6 +1790,7 @@ impl HostHeap {
             })
             .flatten();
         let h = HostHeap {
+            buffer_ranges: Mutex::new((0, crate::draw::HeapRanges::new())),
             heap,
             cpu,
             step,

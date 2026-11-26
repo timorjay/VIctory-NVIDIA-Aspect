@@ -445,16 +445,57 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The most a thread's read buffer ([`READ`]) keeps between textures. It
+/// kept the largest texture the thread ever read, for the run, on every
+/// thread that reads them; a larger read now gets a buffer of its own that
+/// goes with it. (Its length and its capacity: a `Vec` grows by doubling.)
+const READ_KEPT: usize = 32 << 20;
+
 /// Calls `f` with `size` bytes of this thread's read buffer (their
 /// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if size > READ_KEPT {
+        return f(&mut vec![0; size]);
+    }
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
+            // Past half the limit, grown by what is needed only: doubled,
+            // it would keep more than the limit.
+            if read.capacity() < size && read.capacity() > READ_KEPT / 2 {
+                let more = size - read.len();
+                read.reserve_exact(more);
+            }
             read.resize(size, 0);
         }
         f(&mut read[..size])
     })
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::{READ, READ_KEPT, with_read};
+
+    /// What a thread keeps between reads stays within the limit, a larger
+    /// read is of its own, and the bytes asked are there each time.
+    #[test]
+    fn a_thread_keeps_no_more_than_the_limit() {
+        std::thread::spawn(|| {
+            with_read(READ_KEPT + 1, |bytes| {
+                assert_eq!(bytes.len(), READ_KEPT + 1);
+                bytes.fill(1);
+            });
+            assert_eq!(READ.with(|read| read.borrow().capacity()), 0);
+            with_read(1 << 20, |bytes| bytes.fill(2));
+            with_read(24 << 20, |bytes| bytes[0] = 3);
+            with_read(29 << 20, |bytes| assert_eq!((bytes.len(), bytes[0]), (29 << 20, 3)));
+            assert!(READ.with(|read| read.borrow().capacity()) <= READ_KEPT);
+            with_read(READ_KEPT, |bytes| assert_eq!(bytes.len(), READ_KEPT));
+            assert!(READ.with(|read| read.borrow().capacity()) <= READ_KEPT);
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 /// Whether a texture all of whose memory is mapped is read through the

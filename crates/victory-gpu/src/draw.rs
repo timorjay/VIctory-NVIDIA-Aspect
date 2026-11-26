@@ -513,9 +513,13 @@ fn heap_spread() -> bool {
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
 #[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+pub(crate) struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
 
 impl<T> HeapRanges<T> {
+    pub(crate) const fn new() -> Self {
+        HeapRanges(Vec::new())
+    }
+
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
         let slot = slot as usize;
         if range.is_none() && slot >= self.0.len() {
@@ -753,15 +757,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
     // at best); all of them every 16 passes, because a view of a
     // released resource goes stale without a write, and a slot written
-    // before its memory had a host copy is only made then.
-    type Ranges = HeapRanges<std::sync::Arc<crate::shadow::Shadow>>;
-    static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ranges)>>> =
-        std::sync::Mutex::new(None);
-    let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let (passes, ranges) = kept
-        .get_or_insert_with(Default::default)
-        .entry(std::ptr::from_ref(host) as usize)
-        .or_insert_with(|| (0, HeapRanges(Vec::new())));
+    // before its memory had a host copy is only made then. The heap's own
+    // (`HostHeap::buffer_ranges`), so they go with it.
+    let mut kept = host.buffer_ranges.lock().unwrap_or_else(|e| e.into_inner());
+    let (passes, ranges) = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
