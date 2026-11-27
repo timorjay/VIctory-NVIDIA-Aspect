@@ -334,6 +334,65 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## Faster, fairer testing (2026-11-28)
+
+An A/B on 2026-11-27 took about three hours, less than half of it measuring.
+Where the time went, and what changed:
+
+| Cost | Seen | Change |
+|---|---|---|
+| A new build measured while it still built pipelines | 450-800 queued in the world for several launches, about 50% more CPU, a slower-looking build | `autotest.ps1` measures once the queue is empty (`fc79c3b`); `play-nvidia.ps1 -Warm` makes the known pipelines offline, about 7 a second instead of 0.2 (`b60deab`) |
+| Making the host device | 4 s to 2.5 min, worst late in a series of launches, in every build | NVIDIA's shader cache was 37 GB, its index for `target\diag\victory.exe` 16 GB. With its files moved aside: 0.2-0.9 s in all 13 launches since |
+| The intro video | about 15 s a launch | `VICTORY_SKIP_BINK` (`85dcaae`, below), set by `autotest.ps1` |
+| Long holds and windows | 20 s world hold, 120 s measured | 10 s and 60 s by default |
+| Comparing by hand | greps over 3.7 MB logs | `summary.json`, `warnings.txt` and `scripts/ab.ps1` (`520f3e7`) |
+
+### Skip the title's Bink movies (`VICTORY_SKIP_BINK`)
+
+- Commit: `85dcaae` (C-GDev, fxceless/victory-fork pull request 613; idea from
+  XCL pull request 1053; carried by CuteBooty/victory-8gb and trustno1-coder
+  e31f474)
+- Files: `crates/victory-hle/src/modules/bink.rs`, `apps/victory/src/run.rs`
+- `=1` skips the movies that play once, `=all` the looping ones too. The title's
+  Bink DLL still opens each movie; the player-loop exports are wrapped, put a
+  skipped movie on its last frame and return without decoding, so the title's
+  own end-of-movie check ends it. Off by default.
+- Two simpler ways failed here, for other forks to avoid: `BinkOpenWithOptions`
+  returning null leaves the title on a black screen for good, and `BinkGoto` to
+  the last frame right after the open crashes inside the title's Bink DLL.
+- Tested: RTX 5070, Series S, 5 launches with it. The 3840x2160, 450-frame movie
+  is logged as skipped each time and the start screen follows. Without it, about
+  15 s of the movie precede the start screen. The time to the first world frame
+  still varies by 0-20 s from two other causes: when the title first takes input,
+  and a loading screen after the start menu that some runs have.
+
+### `autotest.ps1`: measured once ready
+
+- Commit: `fc79c3b`
+- Waits after the world until the pipeline queue the frame lines report is empty
+  twice (`-ReadyTimeout`, 300 s), else reports "warming". Reports the host
+  device time, CPU a frame and cores busy, private memory and its growth,
+  pipelines queued, and writes `summary.json` and `warnings.txt`. Sets
+  `VICTORY_PIPELINE_BOOK=1` (`-NoBook`) and `VICTORY_SKIP_BINK=1`
+  (`-WatchIntro`). `-Root` runs another clone's build and launcher.
+
+### `ab.ps1`: two builds, one report
+
+- Commit: `520f3e7`
+- Worktree and diag build per commit, a copy of the player's cache per build,
+  warm-up, alternating pairs until the paired 95% interval of the fps difference
+  leaves 0 out (2-5 pairs), `report.md` with medians, paired differences,
+  warnings only one build has, and frames paired by time with their difference.
+- First use, `eff5f2e` against this tree (warm, RTX 5070, Series S, 60 s
+  runs): new faster by 6.2 fps (95% interval 1.1 to 11.3) over 2 pairs; p95
+  62 ms against 107; 7.6 cores busy against 12.3 (the old build ran in its
+  high-CPU state). About 25 minutes, 455 s of it a one-time warm of 2,248
+  pipelines.
+
+Not tried: an A/B in one process switching settings back and forth, which would
+remove launch time and the between-launch CPU states for settings; and frame
+replay for renderer changes.
+
 ## Settings, picture and leak fixes from other forks (2026-11-27)
 
 One batch, measured as a whole against `eff5f2e` (below). Picked commits keep
