@@ -1,0 +1,111 @@
+//! The runtime's own heap: mimalloc, or Windows' process heap with
+//! `VICTORY_ALLOCATOR=system`.
+//!
+//! A profile of another fork's submitting thread found about a quarter of its
+//! samples in the Windows heap (list item B10): every list, map and vector of
+//! ours is made and let go there, from many threads at once. mimalloc keeps
+//! per-thread pages and frees without a global lock.
+//!
+//! The choice is made once, at the first allocation of the process, from the
+//! environment read without allocating (`GetEnvironmentVariableW` into a
+//! buffer on the stack), so every block is freed by the allocator that made
+//! it. Diagnostics builds count allocations around this one
+//! (`copystat::Counting`); other builds use it directly.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+/// 0: not chosen yet; [`SYSTEM`] or [`MIMALLOC`].
+static CHOICE: AtomicU8 = AtomicU8::new(0);
+const SYSTEM: u8 = 1;
+const MIMALLOC: u8 = 2;
+
+/// Whether `VICTORY_ALLOCATOR` asks for the process heap (`system`).
+fn system_asked() -> bool {
+    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    const NAME: [u16; 18] = {
+        let text = *b"VICTORY_ALLOCATOR\0";
+        let mut wide = [0u16; 18];
+        let mut i = 0;
+        while i < text.len() {
+            wide[i] = text[i] as u16;
+            i += 1;
+        }
+        wide
+    };
+    let mut value = [0u16; 16];
+    // SAFETY: a NUL-terminated name and a buffer of the size given.
+    let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), value.as_mut_ptr(), value.len() as u32) } as usize;
+    n == 6 && value[..6].iter().zip(b"system").all(|(&w, &b)| w == u16::from(b) || w == u16::from(b.to_ascii_uppercase()))
+}
+
+fn choice() -> u8 {
+    let c = CHOICE.load(Relaxed);
+    if c != 0 {
+        return c;
+    }
+    // Every thread that gets here first reads the same environment, so they
+    // all come to the same choice.
+    let c = if system_asked() { SYSTEM } else { MIMALLOC };
+    let _ = CHOICE.compare_exchange(0, c, Relaxed, Relaxed);
+    CHOICE.load(Relaxed)
+}
+
+/// The allocator in use, for the log.
+pub(crate) fn name() -> &'static str {
+    if choice() == SYSTEM { "the process heap (VICTORY_ALLOCATOR=system)" } else { "mimalloc" }
+}
+
+/// The allocator chosen for the process ([`choice`]).
+pub(crate) struct Heap;
+
+// SAFETY: every call goes to one allocator, the same for the whole process,
+// with the caller's arguments unchanged.
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { if choice() == SYSTEM { System.alloc(layout) } else { mimalloc::MiMalloc.alloc(layout) } }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { if choice() == SYSTEM { System.alloc_zeroed(layout) } else { mimalloc::MiMalloc.alloc_zeroed(layout) } }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract, passed on; the block was made by
+        // the same allocator (the choice never changes).
+        unsafe { if choice() == SYSTEM { System.dealloc(at, layout) } else { mimalloc::MiMalloc.dealloc(at, layout) } }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: as above.
+        unsafe { if choice() == SYSTEM { System.realloc(at, layout, size) } else { mimalloc::MiMalloc.realloc(at, layout, size) } }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+#[cfg(test)]
+mod tests {
+    /// Blocks of every size class come back usable and aligned.
+    #[test]
+    fn blocks_are_made_and_let_go() {
+        for size in [1usize, 24, 4096, 70_000, 5 << 20] {
+            let mut v = vec![0xabu8; size];
+            v[size - 1] = 1;
+            assert_eq!(v[size - 1], 1);
+            assert!(v[..size - 1].iter().all(|&b| b == 0xab));
+            let aligned = std::alloc::Layout::from_size_align(size, 64).unwrap();
+            // SAFETY: a non-zero layout, freed with the same layout.
+            unsafe {
+                let at = std::alloc::alloc(aligned);
+                assert!(!at.is_null() && (at as usize).is_multiple_of(64));
+                std::alloc::dealloc(at, aligned);
+            }
+        }
+        assert!(!super::name().is_empty());
+    }
+}

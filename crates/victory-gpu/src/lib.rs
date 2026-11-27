@@ -29,6 +29,9 @@ mod copystat;
 mod faultbook;
 #[cfg(windows)]
 mod cores;
+// The runtime's own heap: mimalloc, or VICTORY_ALLOCATOR=system (list item B10).
+#[cfg(windows)]
+mod heap;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
