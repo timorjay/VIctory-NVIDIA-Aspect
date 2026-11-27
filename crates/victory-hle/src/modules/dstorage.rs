@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1398,21 +1397,35 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    thread_local! {
+        /// A compressed request's source read from its file, and its zlib
+        /// output before BCPack: this worker's, from one request to the next.
+        static SOURCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PACKED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SOURCE.with_borrow_mut(|source_buffer| {
+        PACKED.with_borrow_mut(|packed_buffer| {
+            let done = (|| {
+                let source = read_source(request, source_buffer).map_err(|hr| fail(hr, "reading the source"))?;
+                // The console's order: zlib first, then BCPack.
+                let source = if bc != 0 && options & ZLIB != 0 {
+                    let packed = zeroed(packed_buffer, request.intermediate_size as usize);
+                    let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                    &packed[..n]
+                } else {
+                    source
+                };
+                into_destination(request, size, |out| match tables {
+                    Some(tables) => bcpack::decode(bc, source, out, tables)
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                    None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+                })
+            })();
+            keep_small(source_buffer);
+            keep_small(packed_buffer);
+            done
+        })
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1511,17 +1524,38 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into `buffer`.
+fn read_source<'a>(request: &Request, buffer: &'a mut Vec<u8>) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(bytes);
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let bytes = zeroed(buffer, size);
+    read_into(request, bytes)?;
+    Ok(bytes)
+}
+
+/// A worker's buffer kept between requests up to this many bytes; a larger
+/// one is let go after its request, so each worker keeps a few MiB at most.
+const KEEP: usize = 4 << 20;
+
+/// `buffer` as `len` zero bytes, as a new `vec![0; len]` would be. Kept from
+/// request to request, a buffer of a MiB or more is not taken from the
+/// system and given back for each one (page faults, and the process's
+/// address-space lock that title memory mapping waits on).
+fn zeroed(buffer: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    buffer.clear();
+    buffer.resize(len, 0);
+    buffer
+}
+
+/// Lets `buffer` go if it grew past [`KEEP`].
+fn keep_small(buffer: &mut Vec<u8>) {
+    if buffer.capacity() > KEEP {
+        *buffer = Vec::new();
+    }
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
