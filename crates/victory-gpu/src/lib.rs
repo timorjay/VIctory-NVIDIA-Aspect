@@ -103,6 +103,14 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// How long every frame presented has run 500 draws or more, without a
+/// break: the title's world is shown (`capture::world_for`). Zero at its
+/// start screen, videos, menus and loading screens.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn world_shown_for() -> std::time::Duration {
+    capture::world_for()
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {

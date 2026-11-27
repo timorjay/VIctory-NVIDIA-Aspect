@@ -1379,10 +1379,45 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
+        if until_world(now) {
+            return Vec::new();
+        }
         keys.iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
             .collect()
+    }
+
+    /// `VICTORY_KEYS_UNTIL_WORLD=<seconds>`: the scripted keys stop for good
+    /// once every frame has run 500 draws or more for that long
+    /// (`victory_gpu::world_shown_for`): the title's world is shown, and a
+    /// key meant for its start screen, video or menus is not pressed in the
+    /// game. Logged once, with the seconds since input started, the mark
+    /// `scripts/autotest.ps1` waits for. `now`: since input started.
+    #[cfg(feature = "diagnostics")]
+    fn until_world(now: Duration) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WAIT: LazyLock<Option<Duration>> = LazyLock::new(|| {
+            let seconds: f64 = std::env::var("VICTORY_KEYS_UNTIL_WORLD").ok()?.trim().parse().ok()?;
+            Duration::try_from_secs_f64(seconds).ok()
+        });
+        static STOPPED: AtomicBool = AtomicBool::new(false);
+        let Some(wait) = *WAIT else { return false };
+        if STOPPED.load(Ordering::Relaxed) {
+            return true;
+        }
+        let shown = victory_gpu::world_shown_for();
+        if shown < wait || shown.is_zero() {
+            return false;
+        }
+        if !STOPPED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                after_s = format_args!("{:.1}", now.as_secs_f64()),
+                shown_s = format_args!("{:.1}", shown.as_secs_f64()),
+                "the world is shown: scripted keys (VICTORY_KEYS) stop"
+            );
+        }
+        true
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

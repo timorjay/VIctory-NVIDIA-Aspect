@@ -151,6 +151,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    steady(drawn.saturating_sub(before) >= WORLD_DRAWS);
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
@@ -163,6 +164,43 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 "));
         }
     }
+}
+
+/// Draws a frame of the title's world runs at least. Its start screen,
+/// intro video, menus and loading screens run tens.
+const WORLD_DRAWS: u64 = 500;
+
+/// Milliseconds after [`since_start`]'s start at which the frames began
+/// to run [`WORLD_DRAWS`] each without a break; `u64::MAX`: the last one
+/// did not.
+static STEADY_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn since_start() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Notes whether the frame just presented ran [`WORLD_DRAWS`].
+fn steady(world: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = since_start();
+    if !world {
+        STEADY_FROM.store(u64::MAX, Relaxed);
+    } else if STEADY_FROM.load(Relaxed) == u64::MAX {
+        STEADY_FROM.store(now, Relaxed);
+    }
+}
+
+/// How long every frame has run [`WORLD_DRAWS`] or more, up to the last
+/// one presented: zero while the title shows its start screen, videos,
+/// menus or a loading screen. Read by the scripted keys
+/// (`VICTORY_KEYS_UNTIL_WORLD`, victory-hle's gameinput).
+pub(crate) fn world_for() -> std::time::Duration {
+    let from = STEADY_FROM.load(std::sync::atomic::Ordering::Relaxed);
+    if from == u64::MAX {
+        return std::time::Duration::ZERO;
+    }
+    std::time::Duration::from_millis(since_start().saturating_sub(from))
 }
 
 /// Whether frame `n` is saved.
