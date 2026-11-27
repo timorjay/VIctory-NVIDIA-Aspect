@@ -2,7 +2,7 @@
 
 Victory NVIDIA Megafork is an experimental Windows compatibility layer for user-supplied Xbox Series X|S titles. It starts from trustno1-coder's NVIDIA tuning and adds the shared pipeline recovery fix and the Windows 10 Direct3D 12 runtime setup. The retained performance measurements come from the upstream NVIDIA branch.
 
-[Agent setup guide](AGENTS.md) · [Build and first launch](#how-to-run-it) · [Windows 10 setup](#windows-10-setup) · [NVIDIA testing guide](NVIDIA-TESTING.md) · [Credits](#credits) · [AMD megafork](https://github.com/rorodev6/victory-megafork-amd)
+[Agent setup guide](AGENTS.md) · [Build and first launch](#how-to-run-it) · [Windows 10 setup](#windows-10-setup) · [NVIDIA testing guide](NVIDIA-TESTING.md) · [Changes for other forks](CHANGES.md) · [Credits](#credits) · [AMD megafork](https://github.com/rorodev6/victory-megafork-amd)
 
 
 ## Built from many projects
@@ -165,12 +165,19 @@ below.
 | Rainbow, pixelated skin | A texture refresh that does not wait for the runtime's remapping fills its upload from pages not there yet | `-Quality`: `VICTORY_TEXTURE_NO_WAIT=0` |
 | Some views far too bright | Without rays the light probes keep the sky's light indoors, and the fog takes it too | Always: `VICTORY_AMBIENT_AIR=1.5` (fog at most 1.5 times the light around), `VICTORY_AMBIENT_MOST=2` (new, `ambient.rs`; was a fixed 4) |
 | The picture stops until you look away | A pipeline that takes longer than the wait was waited for again in every frame it was in view | Always: each pipeline is waited for once at most (`VICTORY_PIPELINE_WAIT_ONCE`, on; `pipeline/make.rs`; the problem of fxceless issue 1181) |
-| Black blobs on faces and in the air | A NaN that a shader writes is spread by blur and the temporal upscaler | Always: `VICTORY_NAN_SCRUB=1` (new, `emit/lower.rs`): colours and image stores with NaN become 0; NaN in the fog volume is cleared too |
+| Black blobs on faces and in the air | A NaN that a shader writes is spread by blur and the temporal upscaler | Always: `VICTORY_NAN_SCRUB=1` (new, `emit/lower.rs`): colours and image stores with NaN become 0; NaN in the fog volume is cleared too. `VICTORY_NAN_SCRUB=2` (opt-in, to compare) leaves image-store data that no float operation made, so integer images are not zeroed |
 
 Known faults left: the common room by its sunlit windows still goes beige and
 hazy (sky light in the fog); smearing when the camera moves fast at half scale
 (the title's own temporal upscaler); two orange glows on some corridor walls.
 Render scale 1.0 on Series S has not been tested.
+
+Also in, on by default:
+
+- `VICTORY_TARGET_VARIANTS` (`=0` turns it off), a port of fxceless
+  a35c557393: a pipeline is made again for the render target formats bound at
+  the draw, and for a depth view of another depth format than the pipeline's
+  (typeless views taken from their texture excepted).
 
 Also in, off by default:
 
@@ -178,8 +185,18 @@ Also in, off by default:
   (GamingRipperDoc): a slot picked from the heap is read as a constant buffer
   only if it holds one (else a texture's descriptor was read as one, in the
   meshlet culling passes).
-- `VICTORY_TARGET_VARIANTS=1`, a port of fxceless a35c557393: a pipeline is made
-  again for the render target formats bound at the draw.
+- `VICTORY_NAN_SCRUB=2`: the NaN scrub above, but integer image data is left
+  as it is (see the table).
+- `VICTORY_F16_NEAREST=1`: half-precision results, packed ones included,
+  rounded to nearest as the console does, instead of toward zero as NVIDIA's
+  conversion does. About a dozen instructions more per result.
+- `VICTORY_FLOAT_SHORTCUTS=6`: the cheaper legacy multiply (2) and median (4)
+  of `VICTORY_RDNA_FLOAT`, on cards that are not AMD RDNA.
+
+  These three change the translated shaders; the shader cache keeps each
+  setting apart. They pass the DXIL validator on every shader of the title but
+  are untried in a game run: compare them with `-More`, one at a time. See
+  [CHANGES.md](CHANGES.md).
 - F9 frame capture (`capture.rs`): with `VICTORY_CAPTURE=<folder>` and
   `VICTORY_DUMP_TARGETS=1`, F9 saves the next frame's picture, its commands and
   every 2D target.
@@ -255,7 +272,9 @@ cargo build --locked --profile diag -p victory --features diagnostics
 | Default | Series S at 540p internal resolution, upscaled to 1080p. Faster submission settings can introduce visual glitches. |
 | `-SeriesX` | Raises the output to 4K and defaults to 1080p internal rendering. The upstream tests reported lower frame rates. |
 | `-NoSmoothMotion` | Launches `victory.exe` directly. Use it to measure rendered FPS or to isolate driver frame generation. |
-| `-Adapter` | Selects a GPU by name or index. Check the adapter reported in the runtime log. |
+| `-Adapter` | Selects a GPU by name or index; the runtime log then names the card. Without it the runtime uses Windows' default card and does not name it, so pass it on a PC with two GPUs (an integrated one included). |
+
+Each launch starts from the launcher's own settings: other `VICTORY_*` settings left in the window are cleared (the four path settings stay), and `RUST_LOG` is left out of the run and put back afterwards. Pass anything else with `-More`, for example `-More @{VICTORY_LOG='debug'}` for more log output. Numbers given to `-More` are written as the runtime reads them on any system language.
 
 By default the launcher copies the build to `victory_sm.exe` beside the original. NVIDIA Smooth Motion uses a profile for this executable on supported GPU, driver, and OS combinations. It generates display frames between rendered frames. Record those separately from rendered FPS. Both executables use the same adjacent `D3D12` folder.
 
@@ -395,7 +414,9 @@ For a reproducible report, include the Windows build, CPU, GPU, driver, RAM, com
 
 ## What is different here
 
-This fork's own changes are listed at the top of this README. Everything the
+This fork's own changes are listed at the top of this README; smaller fixes,
+one commit each with testing notes for other forks, are in
+[CHANGES.md](CHANGES.md). Everything the
 7900 XTX fork added is kept: translation of list calls on threads
 of ours, submissions prepared and joined on a thread of ours, the write relay,
 fills done on the card, textures on their own copy queue, texture read-back
