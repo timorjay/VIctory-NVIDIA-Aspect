@@ -235,6 +235,64 @@ diff by hand where the surrounding code has diverged.
   library 11 times and kept rendering to the end, so there is no deadlock. See
   the test results below for lock mode and the title's watchdog.
 
+## GPU: frame captures show the interface as well as the game
+
+- Commit: `8524ca1`
+- Files: `crates/victory-gpu/src/host.rs` (the present's capture),
+  `crates/victory-gpu/src/capture.rs` (docs)
+- Problem: with `VICTORY_CAPTURE`, frames were read from the game plane. The
+  title draws its start screen, intro video and first-start screens on the
+  Series S interface plane, so every capture before the world was black.
+- Fix: capture the texture `compose::record` lays the interface over the game
+  into, when there is one. It is left in the copy-source state, as the read-back
+  expects. Without an interface plane the game plane is captured as before.
+- Testing notes: captures of the loading screen, the video, the brightness
+  screen, the legal notices and the in-game HUD came out as shown.
+
+## Runtime: scripted keys can stop once the world is shown
+
+- Commit: `75a847a`
+- Files: `crates/victory-gpu/src/capture.rs` (`steady`, `world_for`),
+  `crates/victory-gpu/src/lib.rs` (`world_shown_for`),
+  `crates/victory-hle/src/modules/gameinput.rs` (`until_world`)
+- Problem: `VICTORY_KEYS` presses at set times, but the time to the world
+  varies from run to run. A key that lands in the game does whatever A does
+  where the player stands.
+- Fix: with `VICTORY_KEYS_UNTIL_WORLD=<seconds>`, the scripted keys stop for
+  good once every frame has run 500 draws or more for that long. The runtime
+  logs "the world is shown: scripted keys (VICTORY_KEYS) stop" with `after_s`
+  and `shown_s`. Menus, videos and loading screens run tens of draws, the world
+  thousands. Diagnostics builds only, as `VICTORY_KEYS` is.
+- Testing notes: on an existing save the world showed about 73 s after start,
+  the mark came at `after_s=91.4 shown_s=20.0`, and no key was pressed after it.
+  20 s covers this title's establishing shot during loading. Another title may
+  need another value.
+
+## Scripts: an autotest launcher
+
+- Commit: `b0b5ae7` (documented in `bd9823e`)
+- Files: `scripts/autotest.ps1`
+- What it does:
+  - copies the saves (`victory.exe config`'s `data_dir`) to a folder outside
+    the clone and runs on the copy;
+  - starts `play-nvidia.ps1` with Smooth Motion off, Enter every 3 s, and the
+    stop at the world above;
+  - waits for the world mark (`-Timeout`), measures `-Seconds`, and ends the
+    title;
+  - writes `summary.txt` (time to the world, fps and ms/frame quantiles,
+    preparing and GPU time, error and crash counts) and `run.log`;
+  - optionally saves frame PNGs (`-Captures`);
+  - returns exit code 0 for a pass and 1 for a failure.
+- Limits: it needs a save past the title's first start. A new save stops at the
+  legal terms (Privacy Policy, Terms of Service), which the player accepts
+  themselves; the script never clicks through them. It does not walk a route.
+- Testing notes: Windows PowerShell 5.1, RTX 5070, existing save.
+  - Default settings, 60 s: world after 93 s, 11.8 fps median, 88.5 ms p95, pass.
+  - `-Quality`, 30 s: world after 97 s, GPU 29.4 ms median, pass.
+  - A missing title file and an output folder inside the clone fail with 1
+    before anything is copied.
+  - The default settings report no GPU time; the summary says so.
+
 ## Test results (2026-11-27)
 
 One PC: Windows 10 IoT Enterprise LTSC 21H2 (build 19044), RTX 5070 12 GB
