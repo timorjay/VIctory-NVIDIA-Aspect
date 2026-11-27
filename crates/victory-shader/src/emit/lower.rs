@@ -103,10 +103,21 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// and store). Not where a group barrier would wait for lanes that left, nor
 /// where two host waves of 32 stand for a console wave (they exchange, which
 /// takes all lanes).
-/// LOCAL: `VICTORY_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`.
+/// LOCAL: `VICTORY_NAN_SCRUB=1` or `2` (off by default): see `Lower::scrub_nan`.
 pub(crate) fn nan_scrub() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
+    nan_scrub_mode() != 0
+}
+
+/// `VICTORY_NAN_SCRUB`: 0 off, 1 every colour and image store, 2 as 1 but
+/// an image store's channel only where a float operation of the program
+/// made it ([`Lower::scrub_nan`]).
+fn nan_scrub_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var_os("VICTORY_NAN_SCRUB") {
+        Some(v) if v == "1" => 1,
+        Some(v) if v == "2" => 2,
+        _ => 0,
+    })
 }
 
 fn counted_in_threads(parts: &Parts) -> bool {
@@ -10990,10 +11001,14 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             let mut vals = Vec::new();
+            // Per channel: whether it is known to be a float (a float
+            // operation made it, or it is an f16 half widened here).
+            let mut float_made = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
+                float_made.push(*d16 || self.floats.contains_key(&v));
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
@@ -11007,8 +11022,14 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            // LOCAL: `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
-            for v in &mut vals {
+            // LOCAL: `VICTORY_NAN_SCRUB=1` (see `scrub_nan`). With `2`, a
+            // channel no float operation made is stored as it is: integer
+            // data (packed R9G9B9E5 or RGBA8 in an R32_UINT image, IDs) can
+            // have a NaN's bits, and 1 makes such a word 0.
+            for (v, &float) in vals.iter_mut().zip(&float_made) {
+                if nan_scrub_mode() == 2 && !float {
+                    continue;
+                }
                 *v = self.scrub_nan(*v);
             }
             let h = self.handle(site, src, false, props)?;
@@ -12203,6 +12224,10 @@ impl<'a> Lower<'a> {
     /// upscaler spreads into black patches that stay in its history (seen on
     /// NVIDIA as black blobs on faces and in the air). Not what the console
     /// does, so it is a switch; part of the shader cache key.
+    /// An image store's data is taken as a float whatever the image holds,
+    /// so with 1 an integer word with a NaN's bits is made 0 too.
+    /// `VICTORY_NAN_SCRUB=2` scrubs only channels a float operation made: it
+    /// misses floats that only a move, a load or a guarded operation gave.
     fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
             return f;
