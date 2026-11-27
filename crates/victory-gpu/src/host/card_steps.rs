@@ -757,7 +757,9 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
-                    held.clear();
+                    // `holder` looks only at writers that meet what it is
+                    // asked: only the places this copy writes can change.
+                    held.retain(|&(s, l), _| !meet((s, s + l), (dst, dst + len)));
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
