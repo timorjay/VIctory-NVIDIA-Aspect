@@ -71,6 +71,10 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Thin LTO: inlining across crates (victory-gpu's hot paths call into
+# victory-formats, victory-core and the hashing crates). Not fat LTO or one
+# codegen unit: they multiply the build time of every change.
+lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
