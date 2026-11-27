@@ -15,6 +15,8 @@
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
 #                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{VICTORY_PANEL='1'}
+# -Warm            do not start the title: make the host pipelines earlier runs drew with (`victory warm --used`)
+#                  with these same settings, so the driver's cache has them before the next run of a new build
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -26,7 +28,8 @@ param(
     [string]$Adapter,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{},
-    [uint32]$WindowsBarMB
+    [uint32]$WindowsBarMB,
+    [switch]$Warm
 )
 $settings = @{
     # This fork's play set (scripts\play.ps1, not -Safe): the speed set.
@@ -127,6 +130,7 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $runArgs = @('run', $Exe, '--execute')
 if (-not $SeriesX) { $runArgs += @('--console', 'series-s') }
+if ($Warm) { $runArgs = @('warm', '--used') }
 # The runtime falls back to RUST_LOG when VICTORY_LOG is unset: one left in this window (say RUST_LOG=debug for
 # another tool) would log every file and request of the title and slow the run. Set the level with
 # -More @{VICTORY_LOG='...'}; RUST_LOG is given back to this window afterwards.
