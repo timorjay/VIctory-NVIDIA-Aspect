@@ -8985,9 +8985,13 @@ impl Host {
                 copy.keep(laid);
             }
             list.CopyResource(&back, laid.as_ref().unwrap_or(texture));
+            // The picture shown: with the interface laid over the game
+            // (`VICTORY_COMPOSE`) that is the laid texture, also left in the
+            // copy-source state. The game plane alone is black while the
+            // title shows its start screen, videos and menus there.
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
+                .then(|| crate::capture::read_back(&self.device, list, laid.as_ref().unwrap_or(texture)))
                 .flatten();
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
