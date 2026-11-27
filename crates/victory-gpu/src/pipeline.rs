@@ -418,6 +418,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Which of `shaders` `VICTORY_SKIP_PIPELINES` names, if any: looked up
+    /// at the first draw or dispatch, not at each ([`skipped_shader`]).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    skipped: OnceLock<Option<usize>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -505,18 +509,21 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+    // The launcher's ray-tracing list names 1,034 shaders, and this is asked
+    // at every draw and dispatch: the answer is kept with the pipeline, and
+    // the one lookup is in a set rather than along the list.
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let at = *p.skipped.get_or_init(|| {
+        let hashes = HASHES.get_or_init(|| {
+            let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
+            parse_skip_hashes(&value).into_iter().collect()
+        });
+        if hashes.is_empty() {
+            return None;
+        }
+        p.shaders.iter().position(|shader| hashes.contains(&shader.hash))
     });
-    if hashes.is_empty() {
-        return None;
-    }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    at.map(|i| p.shaders[i].hash.as_str())
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -602,6 +609,8 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        skipped: OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
