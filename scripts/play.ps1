@@ -40,11 +40,20 @@ $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DAT
 Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
+# The runtime falls back to RUST_LOG when VICTORY_LOG is unset: one left in this window (say RUST_LOG=debug for
+# another tool) would log every file and request of the title and slow the run. Set the level with
+# -More @{VICTORY_LOG='...'}; RUST_LOG is given back to this window afterwards.
+$rustLog = $env:RUST_LOG
+if ($null -ne $rustLog) {
+    Write-Host "RUST_LOG is not used for this run (-More @{VICTORY_LOG='...'} sets the log level)"
+    Remove-Item Env:RUST_LOG
+}
 Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try {
     & $victory run $Exe --execute
     $exitCode = $LASTEXITCODE
 } finally {
     Pop-Location
+    if ($null -ne $rustLog) { $env:RUST_LOG = $rustLog }
 }
 exit $exitCode
