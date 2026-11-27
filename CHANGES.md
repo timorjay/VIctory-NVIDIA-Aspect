@@ -334,6 +334,103 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## Settings, picture and leak fixes from other forks (2026-11-27)
+
+One batch, measured as a whole against `eff5f2e` (below). Picked commits keep
+their authors and name their source (`git cherry-pick -x`); where a pick needed
+changes here, its message says so.
+
+### Launcher defaults
+
+- Commit: `e885010`
+- Files: `scripts/play-nvidia.ps1`
+- `VICTORY_CARD_BUFFERS_MIN_KB=64`, `VICTORY_CARD_BUFFERS_MB=2048` (were
+  `MIN_MB=1`, `MB=1536`): memory compares on the card for every title buffer
+  of 64 KiB or more. In the Tier 1 A/B (43 runs) about 15-20% more frames in
+  the same CPU state, with the same picture and VRAM.
+- `VICTORY_TEXTURE_NO_WAIT=0` in every set, not only `-Quality`: the fix for
+  rainbow, pixelated skin, with no measurable frame-rate cost.
+- `VICTORY_D3D12_DRED=faults`: device-removed data records the faulting address
+  only, no breadcrumbs on every submission.
+- Rejected in the same A/B, not changed: `VICTORY_THIN=1` (washes the scene out
+  on NVIDIA), `BURY_LAG=16`, `SNAPSHOT_POOL=64`, `PIPELINE_WORKERS=4`,
+  `WINDOW_KB`; `KEEP_FREED=0` trades RAM for CPU. `CARD_AWAKE=0` and
+  `MEMORY_MAP=0` were within noise.
+
+### Picture and correctness fixes
+
+| Commit | From | What it fixes |
+|---|---|---|
+| `c9f2812` | saintXzero 40aa02a | Cached descriptor tables kept the half-bit view override: 16-bit views read through a cached table were made without it |
+| `9aaa621` | edsuuu | The room kept on the card for render targets follows their peak plus a quarter (384 MB to 3 GB) once the world has drawn 300 frames. `VICTORY_CARD_ROOM_FOR_TARGETS_MB` still fixes it. The old build had 2 pipelines refused for lack of memory per run, this batch none. |
+| `bd5b69f` | edsuuu | A slot still showing a texture 120 frames after its swap was lost is made again from its new view (`VICTORY_KEPT_SWEEP`, `=0` counts only). 4-18 slots repaired per run here. |
+| `34f106d` | exotiquee 96fc904 (trustno1-coder pull request 72) | Indirect list budget 2^27 to 2^30: large indirect lists were clamped |
+| `9b7e7bd` | KyleS98 0b568e5 (trustno1-coder pull request 69) | Static samplers reach the host in the same order in every launch (`pipeline/samplers.rs`, `static-samplers.txt`). **The first launch drops the pipeline library once.** |
+| `0064cf8` | DoubleGhosty e7a40a4 (cool_fox) | SDWA 16-bit sign extension and BC7 mode rotation |
+| `9a9e725` | lhnizdo 32aceeb (upstream 2462) | No typed unordered view in a format the host cannot store to (B5G5R5A1 removed the device on NVIDIA). Adapted: `typed_store()` from cool_fox e19543d. |
+| `7933758` | cccw c9f654e (upstream 1320) | A split submission's lists give their descriptor tables' slots back |
+| `46d6ab5` | DoubleGhosty 6d813b4 (cool_fox) | Interface-plane upload barrier; overwritten host copies are retired. Its thin-LTO `Cargo.toml` hunk was left out. |
+| `ed5066a` | cccw 94f35b7 (upstream 1336) | The texture a placed view aliases is pinned while its copy is recorded (use after free). Needed `object::add_ref_alive` from cool_fox 28ebb28. |
+| `727522b` | Matsvey Makushenka 3f858d0 (upstream 2449) | A null constant-buffer description writes a null view. The source commit had a stray `<<<<<<< HEAD` line, removed here. |
+| `a989003` | 13e600d (upstream 2493) | f16 inline constants in the whole-wave `v_add_f16` simulation |
+| `6ed726f` | Dmitrii 87ed9d3 (upstream 2186) | Full-width unsigned integer conversions round once |
+| `4171f46` | denkencar-sketch 2ae8a6e (upstream 2301) | A pipeline stream's shader bytecode is read unaligned. Its test was adapted as in cool_fox e19543d. |
+| `5731be4` | superboynick caec503 | The unused LOD slot of an array texture size query is left undefined |
+| `e2489f6` | simon0302010 1febfd8 | One back edge per loop header in the shader translator |
+| `b34407c`, `ffbd0c2` | whiteh4cker-tr bb46747, 6efeeee (VIctory_sm86) | A list upload arena falls back to the blocks a request needs, in halving steps, and makes its reservations outside its lock (a null upload late in a run crashed the title's ray builder) |
+
+### Leak fix
+
+- Commit: `be12cdd` (tuffn3ss ca45cfb, victory-plus; its README hunk left out)
+- Placed-view shapes no longer key on the stack filler and padding the title
+  leaves in unused words (resource words 1 and 13, the view's padding and the
+  union words its dimension does not use; checked against D3D12's layouts, so no
+  view changes). Indirect notes are trimmed when a list is cleared, the placed
+  raw descriptions are capped at 65,536, and 2 idle 64 MB staging blocks are
+  kept instead of 8. `VICTORY_PLACED_FILLER=1` restores the old keys.
+  `VICTORY_HEAP_SAMPLE=<KiB>` (diagnostics) logs who holds the heap.
+
+### Measured
+
+One PC: Windows 10 IoT Enterprise LTSC 21H2 (19044), Ryzen 7 7700, 31 GB RAM,
+RTX 5070 12 GB, diag builds with the Agility SDK 620. `scripts/autotest.ps1`
+with the default launcher set (Series S, 540p, no Smooth Motion),
+`VICTORY_NO_WATCHDOG=1`, an existing save, no input in the world. Each build had
+its own cache: the old one the player's, the new one a copy of it.
+
+After the new build's pipeline library was rebuilt (see below), alternating
+150 s runs:
+
+| | `eff5f2e` | this batch |
+|---|---|---|
+| fps, median | 14.7, 14.1 | 17.3, 18.6 |
+| CPU a frame, all threads | 495, 530 ms | 472, 429 ms |
+| private memory when measuring starts | 19.5, 19.0 GB | 18.1, 17.9 GB |
+| ms/frame p95 | 92, 85 | 72, 106 (a slow start, see below) |
+| pipelines refused by the host | 14 (2 for lack of memory) | 14 (12 in earlier runs) |
+
+Earlier alternating 120 s runs, with the new build still rebuilding its
+library: 11.3-13.2 fps (old) against 14.2-14.9 (new) once past its first two
+launches. One 420 s run each: 13.3 against 15.0 fps; private memory 18.8 to
+20.9 GB (old) against 18.1 to 20.0 GB (new). Memory still grows by about 0.25
+GB a minute in both.
+
+Frames at the same moments of the opening scene matched in geometry, textures
+and light. No errors, panics or device losses in any run.
+
+The one-time cost: after `9b7e7bd` and the shader changes, the new build loaded
+314 of about 4,700 pipelines from its library at first and built 2,715. In the
+next launches it still had 450-800 pipelines queued in the world, built at
+about 0.2 a second while the title ran (that used about 50% more CPU in those
+runs). Once the driver's disk cache held them, one session finished them at
+about 3 a second.
+
+Not tested: AMD cards; 16 GB PCs; a gameplay route with input; Windows 11.
+
+Also seen: making the host device (`D3D12CreateDevice`) took 4 to 158 s, in
+both builds alike, more often late in a series of launches. NVIDIA's shader
+cache here is 37 GB, its index for `target\diag\victory.exe` 16 GB.
+
 ## Looked at, not changed
 
 Candidates from the same review that were left alone, with the reason.
