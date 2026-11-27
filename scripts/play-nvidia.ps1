@@ -3,7 +3,7 @@
 # -NoSmoothMotion  run target\<build>\victory.exe itself. By default a copy named victory_sm.exe is started instead,
 #                  so a Smooth Motion profile set for that exe in the NVIDIA App applies every time.
 # -SeriesX         the Series X profile instead (slower: about 7 fps at half scale)
-# -Quality         fewer stretched/jumping bodies and less rainbow skin, at about 13 fps instead of about 20
+# -Quality         fewer stretched/jumping bodies, at about 13 fps instead of about 20
 # -RayTracing      keep the title's ray-tracing passes (off by default: see below)
 # -Resolution      the height the game renders at before the title's own upscaler: 2160, 1440, 1080, 720, 540 or 480.
 #                  Series S outputs 1080p (so up to 1080 there), Series X 2160p. Default: half the output (540 on S,
@@ -30,11 +30,14 @@ param(
 )
 $settings = @{
     # This fork's play set (scripts\play.ps1, not -Safe): the speed set.
-    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_CARD_STEPS = '2'
+    # Rainbow, pixelated skin: texture refreshes wait for the runtime's remapping (TEXTURE_NO_WAIT=0). Measured with
+    # no frame-rate cost on an RTX 5070 (CHANGES.md), so it is on in every set, not only -Quality.
+    VICTORY_TEXTURE_NO_WAIT = '0'; VICTORY_RELAY = '2'; VICTORY_CARD_STEPS = '2'
     VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
+    # Device-removed data: only the faulting address (cheapest; breadcrumbs cost time on every submission).
+    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'faults'; VICTORY_SKIP_PIPELINES = 'none'
     # Deferred list recording can wash out the whole 3D scene on NVIDIA (7900XTX fork issues #112 and #62).
     VICTORY_THIN = '0'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'
     # Cheap picture fixes, on in both sets:
@@ -54,8 +57,9 @@ $settings = @{
     VICTORY_RENDER_SCALE = '0.5'; VICTORY_OWN_UPSCALER = '1'
     # Ray walks end at the root while the structure builder is off (emit/intersect.rs).
     VICTORY_BVH_MISS = '1'
-    # Memory compares on the card instead of the CPU: 11 -> about 22 fps on Series S.
-    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1536'
+    # Memory compares on the card instead of the CPU: 11 -> about 22 fps on Series S. Every title buffer of 64 KiB
+    # or more (was 1 MiB), up to 2 GB: about 15-20 % more frames on an RTX 5070 with the same picture and VRAM.
+    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '2048'
     # Series S presents the interface as a second plane: laid over the game (compose.rs), else black before gameplay.
     VICTORY_COMPOSE = '1'
 }
@@ -70,9 +74,9 @@ if (-not $RayTracing -and (Test-Path -LiteralPath $rtList -PathType Leaf)) {
 }
 if ($Quality) {
     # Stretched/jumping bodies: relay stage 1 and no card steps (avatarmanz/VIctory-7900XTX issue 13,
-    # fxceless/victory-fork issue 89). Rainbow skin: texture refreshes wait for the runtime's remapping.
-    # Costs about 7 fps (the submitting thread waits about 30 ms a frame for the card).
-    $settings.VICTORY_RELAY = '1'; $settings.VICTORY_CARD_STEPS = '0'; $settings.VICTORY_TEXTURE_NO_WAIT = '0'
+    # fxceless/victory-fork issue 89). Costs about 7 fps (the submitting thread waits about 30 ms a frame for the card).
+    # (The texture wait for rainbow skin is now on in every set.)
+    $settings.VICTORY_RELAY = '1'; $settings.VICTORY_CARD_STEPS = '0'
 }
 # The render scale is the rendered height over the output height (Series S 1080, Series X 2160).
 $outHeight = if ($SeriesX) { 2160 } else { 1080 }
