@@ -94,6 +94,8 @@ diff by hand where the surrounding code has diverged.
   lock and at the start of every `save()`, including the final save of a run.
 - Testing notes: not measured in game. Check the first-visit stalls with a cold
   cache, and that the library's file still grows across two runs.
+- Take with `eaa5480` (below), which fixes a gap this commit left in
+  `VICTORY_LIBRARY_LOCK=1` mode.
 
 ## Runtime: the idle streaming thread is lifted when it maps memory
 
@@ -214,6 +216,65 @@ diff by hand where the surrounding code has diverged.
 - Testing notes: A/B GPU time and the picture in lit interiors and fog. Small
   gain on a CPU-bound RTX 5070, likely more on smaller GPUs. The shader cache
   keys on it through `host_settings()`.
+
+## GPU: library lock mode covers pipelines stored after a save
+
+- Commit: `eaa5480` (fixes `a0f8b98`)
+- Files: `crates/victory-gpu/src/pipeline/library.rs` (`save`, `store_later`
+  docs)
+- Problem: the pipelines `a0f8b98` leaves on `LATER` were stored at the start of
+  `save()` without `one_call()`. That is the lock `VICTORY_LIBRARY_LOCK=1` puts
+  around every library call, so in that mode a store could overlap another
+  library call. The default mode was not affected. Found in the review of this
+  series.
+- Fix: `save()` holds `one_call()` around `store_later()`. The lock is taken by
+  the caller, not inside `store_later`, because `pipeline()` already holds it
+  when it calls `store_later` and the lock is not reentrant.
+- Testing notes: library unit tests pass. In game with
+  `VICTORY_LIBRARY_LOCK=1 VICTORY_NO_WATCHDOG=1`, a 5-minute run saved the
+  library 11 times and kept rendering to the end, so there is no deadlock. See
+  the test results below for lock mode and the title's watchdog.
+
+## Test results (2026-11-27)
+
+One PC: Windows 10 IoT Enterprise LTSC 21H2 (build 19044), RTX 5070 12 GB
+(driver 32.0.16.2101) plus an AMD integrated GPU, 31 GB RAM, diag builds with
+the app-local Agility SDK 620. Shader dumps, caches and saves for every run
+were kept apart from the player's (`VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`
+in a scratch folder), starting from a copy of the same pipeline library.
+
+| Check | Result |
+|---|---|
+| Launchers against a stand-in `victory.exe`, German locale, a title path with spaces and brackets | `-More` numbers arrive as `0.6`. `RUST_LOG` is left out of the run and restored after. The runtime's exit code (3 in the test) passes through `play-nvidia.ps1`, `play.ps1` and the wrappers. A bad or repeated switch and a missing file give 1. The Smooth Motion copy is still made. |
+| `victory translate --list` with `VICTORY_EMIT_DUMP`, `ebf4096` against this series, launcher settings (`VICTORY_NAN_SCRUB=1`, `VICTORY_BVH_MISS=1`) | All 25,782 emitted shaders (from 26,177 programs) are byte-identical. With the default settings, nothing in this series changes a translated shader. |
+| The same with `--validate` for each opt-in setting | `VICTORY_NAN_SCRUB=2`, `VICTORY_F16_NEAREST=1` and `VICTORY_FLOAT_SHORTCUTS=6` change about 2,070, 6,140 and 23,545 shaders. The same number validate as without them (14,232 vertex and pixel, 2,758 compute, 8,673 mesh), so none adds a validation failure. |
+| `bcpack_throughput` benchmark (`--release`), two runs each | 2-5% faster than `ebf4096` for BC1, BC4 and BC7. Its 256 KB textures are too small to show the saved system allocations, so this only shows that nothing got slower. |
+| In game: old (`ebf4096`) against new, `-Quality -Resolution 720 -NoSmoothMotion -Adapter 5070`, 330 s each, cold shader cache, no input | No errors, panics, device losses or DirectStorage failures in either. About 3,600 pipelines were loaded from the library, and saves wrote it normally. No target or depth variants were made in these scenes. New reached the first heavy scene 72 s after start, the old build 143 s. Over that scene's first 200 s: median 9.7 fps against 8.9, 10th percentile 7.5 against 6.6. One run each: promising, not conclusive. |
+| In game, lock mode (`VICTORY_LIBRARY_LOCK=1`) | With the title's watchdog on, one run of this series was ended by the watchdog 36 s in, while `D3D12CreateDevice` took over 30 s; it normally takes 2 to 4 s. `ebf4096` in lock mode ran 4 minutes without that but stalled at 0.3 and 0.7 fps twice. With `VICTORY_NO_WATCHDOG=1` this series ran 5 minutes with one stall of about a minute. Lock mode is slow on its own. Pass `VICTORY_NO_WATCHDOG=1` with it. |
+| Three more boots of this series, default launcher settings | All clean: device ready in 1.5 to 2.3 s, first frames 7 to 9 s after start. The long device creation above happened once in seven runs of this series. It is not explained, and nothing in this series runs before the device is made. |
+| Unit tests and lints | Every package's tests give the same result as before the series. Two sets fail the same way before and after. 36 shader tests need a Shader Model 6.6 device for the test binaries, which this Windows 10 build without the Agility SDK does not give them. One GPU test (`depth_bounds_pipeline_loads_and_filters_draws`) fails because this machine refuses its root signature. Clippy reports no new warnings. |
+
+Not tested here:
+- the on-card shader tests (Windows 11, or Windows 10 22H2 where the test
+  binaries get Shader Model 6.6);
+- picture checks that need a person (sampler filtering at shallow angles,
+  NaN blobs and specks, darkening, smearing);
+- a fixed gameplay route with input;
+- 16 GB PCs;
+- AMD cards.
+
+Notes from the review:
+- `zeroed()` (DirectStorage) and the BCPack records clear the reused buffer on
+  every request, while a fresh `vec![0; n]` got zeroed pages from the system
+  for free. Every byte is overwritten before it is read, so the clearing could
+  go. It was kept so the bytes are exactly as before.
+- The anisotropic sampler change (`f6f5755`) has no switch: comparing it with
+  the old filtering needs a build without it. Its commit message names RTX 20
+  series and later as having the option; that was not checked. The runtime
+  asks the device (`D3D12_OPTIONS19`).
+- The depth variants (`dbf9782`) never triggered in the runs above. On a title
+  that binds depth views of another depth format, each such pipeline is made
+  once more, with a first-use hitch.
 
 ## Looked at, not changed
 
