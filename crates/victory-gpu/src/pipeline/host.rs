@@ -161,19 +161,40 @@ pub(crate) type TargetFormats = [u32; 9];
 /// the console the view's format rules (fxceless run 289: a full-screen
 /// zoom and blur declaring R10G10B10A2_UNORM drawn into R11G11B10_FLOAT);
 /// on the host that draw is an invalid call, undefined without the debug
-/// layer. Empty slots, views in undeclared slots and depth do not count.
+/// layer. Empty slots and views in undeclared slots do not count. Depth
+/// counts only where the depth view bound has a depth format of its own
+/// ([`depth_differs`]).
 pub(crate) fn formats_differ(declared: &TargetFormats, bound: &TargetFormats) -> bool {
-    declared[..8].iter().zip(&bound[..8]).any(|(&d, &b)| d != 0 && b != 0 && b != d)
+    declared[..8].iter().zip(&bound[..8]).any(|(&d, &b)| d != 0 && b != 0 && b != d) || depth_differs(declared, bound)
+}
+
+/// Whether the pipeline declares a depth format and the depth view bound
+/// at the draw has another depth format (a draw with a D16_UNORM view under
+/// a D32_FLOAT pipeline is as invalid as a render target's mismatch). A
+/// view whose format comes from its texture can be typeless (a depth
+/// texture shaders also read): that is no format a pipeline can declare,
+/// so it is left as before.
+fn depth_differs(declared: &TargetFormats, bound: &TargetFormats) -> bool {
+    let depth = |f: u32| {
+        [DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D16_UNORM]
+            .iter()
+            .any(|d| d.0 as u32 == f)
+    };
+    declared[8] != 0 && depth(bound[8]) && bound[8] != declared[8]
 }
 
 /// The formats a pipeline for a draw into `bound` declares: the title's,
-/// but the declared render target slots with a view bound take its format.
+/// but the declared render target slots with a view bound take its format,
+/// and so does depth where [`depth_differs`].
 pub(crate) fn formats_for(declared: &TargetFormats, bound: &TargetFormats) -> TargetFormats {
     let mut formats = *declared;
     for i in 0..8 {
         if declared[i] != 0 && bound[i] != 0 {
             formats[i] = bound[i];
         }
+    }
+    if depth_differs(declared, bound) {
+        formats[8] = bound[8];
     }
     formats
 }
@@ -222,7 +243,9 @@ impl GraphicsState {
             strip_cut: self.strip_cut,
             topology: self.topology,
             targets,
-            depth_format: self.depth_format,
+            // `bound` comes from `formats_for`: the title's depth format
+            // unless the view's is another depth format.
+            depth_format: if bound[8] != 0 { DXGI_FORMAT(bound[8] as i32) } else { self.depth_format },
             samples: self.samples,
         }
     }
@@ -1147,6 +1170,32 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn a_depth_view_of_another_depth_format_needs_its_own_pipeline() {
+        let f = |d: DXGI_FORMAT| d.0 as u32;
+        let mut declared = [0; 9];
+        declared[0] = f(DXGI_FORMAT_R8G8B8A8_UNORM);
+        declared[8] = f(DXGI_FORMAT_D32_FLOAT);
+        let mut bound = declared;
+        assert!(!formats_differ(&declared, &bound));
+        // Another depth format: a variant with the view's.
+        bound[8] = f(DXGI_FORMAT_D16_UNORM);
+        assert!(formats_differ(&declared, &bound));
+        assert_eq!(formats_for(&declared, &bound)[8], f(DXGI_FORMAT_D16_UNORM));
+        // A view whose format is its texture's typeless one: as before.
+        bound[8] = f(DXGI_FORMAT_R32_TYPELESS);
+        assert!(!formats_differ(&declared, &bound));
+        assert_eq!(formats_for(&declared, &bound)[8], f(DXGI_FORMAT_D32_FLOAT));
+        // No depth declared, or none bound: as before.
+        bound[8] = f(DXGI_FORMAT_D16_UNORM);
+        declared[8] = 0;
+        assert!(!formats_differ(&declared, &bound));
+        assert_eq!(formats_for(&declared, &bound)[8], 0);
+        declared[8] = f(DXGI_FORMAT_D32_FLOAT);
+        bound[8] = 0;
+        assert!(!formats_differ(&declared, &bound));
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
