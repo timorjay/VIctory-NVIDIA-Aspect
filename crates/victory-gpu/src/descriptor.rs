@@ -1743,6 +1743,210 @@ mod tests {
         );
     }
 
+    /// A list's descriptor cache must not replace the unsigned view a
+    /// half-moving shader needs with the title's float/signed descriptor.
+    /// Exercise State::tables and the bound descriptors on the GPU, rather
+    /// than just checking half_view's description: the cached fast path
+    /// used to bypass that otherwise-correct conversion.
+    #[cfg(windows)]
+    #[test]
+    fn cached_tables_keep_half_buffer_views_unsigned_on_the_gpu() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        const ELEMENTS: usize = 1 << 14;
+        const BYTES: u64 = ELEMENTS as u64 * 8;
+        const SOURCE: &str = r#"
+#define RS "DescriptorTable(UAV(u0, numDescriptors=2))"
+#ifdef FLOAT_READER
+RWBuffer<float4> from : register(u0);
+#else
+RWBuffer<uint4> from : register(u0);
+#endif
+RWBuffer<uint4> to : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+#ifdef FLOAT_READER
+    to[id.x] = f32tof16(from[id.x]);
+#else
+    to[id.x] = from[id.x] & 0xffff;
+#endif
+}
+"#;
+        assert!(
+            host::list_views(),
+            "run this regression with the default descriptor cache enabled"
+        );
+        let device = crate::host::host()
+            .expect("a D3D12 device (hardware or WARP) for the descriptor regression");
+        let integer_code = crate::host::compile(
+            &SOURCE.replace("#ifdef FLOAT_READER", "#if 0"),
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("the integer test shader");
+        let float_code = crate::host::compile(
+            &SOURCE.replace("#ifdef FLOAT_READER", "#if 1"),
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("the ordinary float test shader");
+        // SAFETY: the compiled shader contains this root signature.
+        let root: ID3D12RootSignature =
+            unsafe { device.device.CreateRootSignature(0, &integer_code) }
+                .expect("the test root signature");
+        let pipeline = |code: &[u8]| -> ID3D12PipelineState {
+            // SAFETY: root stays alive; code contains a compute shader
+            // with the same two-UAV descriptor-table root signature.
+            unsafe {
+                device
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+            }
+            .expect("the test pipeline")
+        };
+        let integer_pipeline = pipeline(&integer_code);
+        let float_pipeline = pipeline(&float_code);
+        let ranges = [0, 8].map(|at| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: at / 8,
+            stride: 8,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        });
+        for format in [10u32, 14] {
+            // R16G16B16A16_FLOAT and _SINT
+            let mut source = vec![0u64; ELEMENTS];
+            let mut output = vec![0xeeee_eeee_eeee_eeeeu64; ELEMENTS];
+            // SAFETY: source owns ELEMENTS*8 bytes with u64 alignment.
+            // Neither allocation moves while a descriptor refers to it.
+            unsafe {
+                for (pattern, half) in
+                    std::slice::from_raw_parts_mut(source.as_mut_ptr().cast::<u16>(), ELEMENTS * 4)
+                        .iter_mut()
+                        .enumerate()
+                {
+                    *half = pattern as u16;
+                }
+            }
+            let desc = HeapDesc {
+                kind: VIEWS_KIND,
+                count: 2,
+                flags: SHADER_VISIBLE,
+                nodes: 1,
+            };
+            let mut h: This = std::ptr::null();
+            assert_eq!(
+                create(
+                    desc,
+                    Placement {
+                        address: 0,
+                        size: 0
+                    },
+                    &mut h
+                ),
+                S_OK
+            );
+            let title = heap(h);
+            let host_heap = title.host().expect("the test's host heap");
+            let first = title.handle(0).expect("first title descriptor");
+            let resource = [1, 0, 0, 0, BYTES as u32, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+            for (index, address, typed) in [
+                (0, source.as_ptr() as u64, format),
+                (1, output.as_ptr() as u64, 12), // R16G16B16A16_UINT
+            ] {
+                let mut words = [0u32; 16];
+                words[0] = typed;
+                words[1] = 1; // buffer UAV
+                words[4] = ELEMENTS as u32;
+                words[10] = address as u32;
+                words[11] = (address >> 32) as u32;
+                let handle = title.handle(index).expect("title descriptor");
+                create_placed_uav(std::ptr::null(), &resource, &words, handle);
+                assert_eq!(
+                    host::buffer_range(&view(handle).expect("placed UAV")),
+                    Some((address, BYTES))
+                );
+            }
+            let mut state = crate::draw::State::default();
+            state.set_heaps(&[h]);
+            state.set_table(true, 0, first);
+            let mut run = |half: &[(u8, u32)], pso: &ID3D12PipelineState| {
+                output.fill(0xeeee_eeee_eeee_eeee);
+                let list = device.new_list().expect("a host list");
+                let made = state.tables(&list, &ranges, &[], half, true);
+                let offset = if half.is_empty() {
+                    assert!(
+                        made.is_empty(),
+                        "the ordinary shader keeps the title's original table"
+                    );
+                    host_heap.gpu_handle(0)
+                } else {
+                    let [(0, offset)] = made[..] else {
+                        panic!("expected the converted fresh table");
+                    };
+                    assert_ne!(offset, u32::MAX);
+                    host_heap.gpu_handle(offset / 32)
+                };
+                // SAFETY: live compatible heap/root/pipeline; every view
+                // covers ELEMENTS uint4s of the allocations above. tables
+                // registers the normal upload and copy-back work, and
+                // execute waits before output is read by this test.
+                unsafe {
+                    list.list
+                        .SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(pso);
+                    list.list.SetComputeRootDescriptorTable(0, offset);
+                    list.list.Dispatch(ELEMENTS as u32 / 64, 1, 1);
+                }
+                list.close();
+                device.execute(&[&list]);
+                // SAFETY: the device is live; its submitted work finished.
+                assert!(unsafe { device.device.GetDeviceRemovedReason() }.is_ok());
+                // SAFETY: output owns ELEMENTS*8 bytes and GPU work ended.
+                unsafe {
+                    std::slice::from_raw_parts(output.as_ptr().cast::<u16>(), ELEMENTS * 4).to_vec()
+                }
+            };
+            let result = run(&[(0, 0)], &integer_pipeline);
+            for (pattern, actual) in result.iter().enumerate() {
+                assert_eq!(
+                    *actual, pattern as u16,
+                    "format {format}, half pattern {pattern:#06x}"
+                );
+            }
+            if format == 10 {
+                // Switching to an ordinary float shader must not reuse
+                // the unsigned descriptor, or alter the title's slot.
+                let ordinary = run(&[], &float_pipeline);
+                for pattern in [0x0000usize, 0x3800, 0x3c00, 0x4000, 0xbc00, 0xc000] {
+                    assert_eq!(
+                        ordinary[pattern], pattern as u16,
+                        "ordinary float reads after the integer shader, pattern {pattern:#06x}"
+                    );
+                }
+            }
+            assert!(
+                matches!(view(first), Some(View::Placed(true, _, words)) if words[0] == format),
+                "the title's original descriptor stays unchanged"
+            );
+            drop(state);
+            slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        }
+    }
+
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();
