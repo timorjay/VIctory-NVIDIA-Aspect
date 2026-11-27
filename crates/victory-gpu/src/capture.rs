@@ -122,6 +122,24 @@ fn world_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_WORLD").is_some())
 }
 
+/// The file whose appearance captures the next frame (`VICTORY_CAPTURE_TRIGGER`).
+fn trigger() -> Option<&'static PathBuf> {
+    static TRIGGER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    TRIGGER
+        .get_or_init(|| std::env::var_os("VICTORY_CAPTURE_TRIGGER").map(PathBuf::from))
+        .as_ref()
+}
+
+/// Powers of two above this frame are not saved (`VICTORY_CAPTURE_POWERS_UNTIL`;
+/// all by default): frames 2048 and 4096 fall in the world, where a capture
+/// costs about 0.2 s of a frame.
+fn powers_until() -> u64 {
+    static UNTIL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *UNTIL.get_or_init(|| {
+        std::env::var("VICTORY_CAPTURE_POWERS_UNTIL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX)
+    })
+}
+
 /// LOCAL: the frame F9 asked for ([`frame_drew`]); `u64::MAX`: none.
 static KEY_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -147,6 +165,15 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
             tracing::info!(frame = frame + 1, "F9: this frame is captured");
         } else if !down {
             WAS_DOWN.store(false, Relaxed);
+        }
+        // `VICTORY_CAPTURE_TRIGGER=<file>`: as F9, when that file appears (it
+        // is removed): scripts take frames at set times, such as outside the
+        // seconds they measure (scripts/autotest.ps1).
+        if let Some(trigger) = trigger()
+            && std::fs::remove_file(trigger).is_ok()
+        {
+            KEY_FRAME.store(frame + 1, Relaxed);
+            tracing::info!(frame = frame + 1, "capture asked for by file: this frame is captured");
         }
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -213,7 +240,7 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some() && ((n.is_power_of_two() && n <= powers_until()) || listed(n) || before_world || in_world)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
