@@ -1067,10 +1067,13 @@ pub(crate) fn lift_thread() {
     if !*ON {
         return;
     }
+    // From idle up: with `VICTORY_TITLE_PRIORITIES=0` (the launchers' setting)
+    // the streaming thread keeps the title's idle (-15), not "below normal".
+    // The failure value, THREAD_PRIORITY_ERROR_RETURN, is positive.
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
-        if matches!(GetThreadPriority(thread), -2..0) {
+        if matches!(GetThreadPriority(thread), -15..0) {
             SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
