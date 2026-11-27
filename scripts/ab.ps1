@@ -13,6 +13,8 @@
 # -NoWarm        no warm-up run of each build before the pairs (its first run then waits for its pipelines instead)
 # -NoCaptures    no PNG frames (they cost about 0.2 s each, every 150th frame)
 # -Quality, -SeriesX, -Resolution, -Adapter, -More: passed to autotest.ps1 for every run.
+# -OldMore, -NewMore  settings for one side only, on top of -More. With the same build on both sides they compare two
+#                settings: scripts\ab.ps1 -Exe <title> -Old . -New . -NewMore @{VICTORY_BVH_MISS='0'}
 # Each build has its own copy of your cache (pipeline library, translated shaders), made from yours the first time:
 # a build that changes the shaders does not overwrite what yours has, and each keeps what it made for the next time.
 # Your saves are copied for every run, as autotest.ps1 does.
@@ -31,7 +33,9 @@ param(
     [switch]$SeriesX,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [string]$Adapter,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [hashtable]$OldMore = @{},
+    [hashtable]$NewMore = @{}
 )
 $ErrorActionPreference = 'Stop'
 $clone = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -71,16 +75,23 @@ function Get-Build([string]$ref, [string]$label) {
     }
     $victoryExe = Join-Path $dir 'target\diag\victory.exe'
     if (-not (Test-Path -LiteralPath $victoryExe)) {
-        # The Agility SDK runtime first: the build exports its version only when the DLLs are there.
+        # Built in a target folder under %TEMP% (kept for the next build of this commit): in
+        # %LOCALAPPDATA%\victory\ab, files rustc had just written were held open by something else (os error 32,
+        # every time), and the build failed. Only victory.exe is copied into the worktree.
+        $targetDir = Join-Path $env:TEMP "victory-ab-target\$short"
+        # The Agility SDK runtime first, in both places: the build exports its version only when the DLLs are in
+        # its target folder, and the runtime loads them from beside victory.exe.
         $sdk = Join-Path $clone 'target\diag\D3D12'
-        if (Test-Path -LiteralPath $sdk) {
-            New-Item -ItemType Directory -Force -Path (Join-Path $dir 'target\diag') | Out-Null
-            Copy-Item -LiteralPath $sdk -Destination (Join-Path $dir 'target\diag') -Recurse -Force
+        foreach ($t in (Join-Path $targetDir 'diag'), (Join-Path $dir 'target\diag')) {
+            New-Item -ItemType Directory -Force -Path $t | Out-Null
+            if (Test-Path -LiteralPath $sdk) { Copy-Item -LiteralPath $sdk -Destination $t -Recurse -Force }
         }
-        Write-Host "Building $ref ($short)..."
+        Write-Host "Building $ref ($short) in $targetDir..."
         Push-Location -LiteralPath $dir
+        $keptTarget = $env:CARGO_TARGET_DIR; $env:CARGO_TARGET_DIR = $targetDir
         try { & cargo build --locked --profile diag -p victory --features diagnostics; if ($LASTEXITCODE) { throw "the build of $short failed" } }
-        finally { Pop-Location }
+        finally { Pop-Location; if ($null -eq $keptTarget) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue } else { $env:CARGO_TARGET_DIR = $keptTarget } }
+        Copy-Item -LiteralPath (Join-Path $targetDir 'diag\victory.exe') -Destination $victoryExe
     }
     foreach ($f in 'victory.toml') {
         $src = Join-Path $clone $f
@@ -89,8 +100,14 @@ function Get-Build([string]$ref, [string]$label) {
     [pscustomobject]@{ Label = $label; Ref = $ref; Sha = $short; Name = $short; Dir = $dir
         Subject = (Invoke-Git log -1 --format=%s $sha); Cache = Join-Path $Root "cache\$short" }
 }
+function Format-Settings([hashtable]$h) { ($h.Keys | Sort-Object | ForEach-Object { "$_=$($h[$_])" }) -join ' ' }
 $builds = @((Get-Build $Old 'old'), (Get-Build $New 'new'))
-if ($builds[0].Dir -eq $builds[1].Dir -and $builds[0].Ref -eq $builds[1].Ref) { Write-Host 'Old and new are the same build.'; exit 1 }
+$builds[0] | Add-Member -NotePropertyName Settings -NotePropertyValue $OldMore
+$builds[1] | Add-Member -NotePropertyName Settings -NotePropertyValue $NewMore
+if ($builds[0].Sha -eq $builds[1].Sha -and $builds[0].Dir -eq $builds[1].Dir -and (Format-Settings $OldMore) -eq (Format-Settings $NewMore)) {
+    Write-Host 'Old and new are the same build with the same settings (-OldMore, -NewMore compare settings).'; exit 1
+}
+foreach ($b in $builds) { if ($b.Settings.Count) { $b.Name += " [$(Format-Settings $b.Settings)]" } }
 foreach ($b in $builds) {
     if (-not (Test-Path -LiteralPath $b.Cache)) {
         Write-Host "A copy of your cache for $($b.Name) at $($b.Cache) (once)"
@@ -102,6 +119,7 @@ foreach ($b in $builds) {
 function Invoke-Run([pscustomobject]$b, [string]$name, [int]$secs, [int]$readyTimeout) {
     $runEnv = @{ VICTORY_NO_WATCHDOG = '1' }
     foreach ($k in $More.Keys) { $runEnv[$k] = $More[$k] }
+    foreach ($k in $b.Settings.Keys) { $runEnv[$k] = $b.Settings[$k] }
     $runEnv.VICTORY_CACHE_DIR = $b.Cache
     $a = @{ Exe = $Exe; Out = (Join-Path $Out $name); Seconds = $secs; ReadyTimeout = $readyTimeout; Root = $b.Dir; More = $runEnv }
     if (-not $NoCaptures) { $a.Captures = $true }
@@ -128,7 +146,8 @@ if (-not $NoWarm) {
             $launcher = Join-Path $b.Dir 'scripts\play-nvidia.ps1'
             $kept = $env:VICTORY_CACHE_DIR; $env:VICTORY_CACHE_DIR = $b.Cache
             try {
-                $w = @{ Exe = $Exe; NoSmoothMotion = $true; Warm = $true; More = $More }
+                $wMore = @{}; foreach ($k in $More.Keys) { $wMore[$k] = $More[$k] }; foreach ($k in $b.Settings.Keys) { $wMore[$k] = $b.Settings[$k] }
+                $w = @{ Exe = $Exe; NoSmoothMotion = $true; Warm = $true; More = $wMore }
                 if ($Quality) { $w.Quality = $true }; if ($SeriesX) { $w.SeriesX = $true }
                 if ($Resolution) { $w.Resolution = $Resolution }; if ($Adapter) { $w.Adapter = $Adapter }
                 # The runtime logs to stderr: under 'Stop', Windows PowerShell would take its first line for an error.
@@ -257,8 +276,10 @@ public static class FrameDiff {
 '@
     function Get-Frames($r) {
         $dir = Join-Path $r.Dir 'frames'
-        if (-not $r.Summary -or -not $r.Summary.first_world_frame_utc -or -not (Test-Path -LiteralPath $dir)) { return @() }
-        $t0 = [datetime]::Parse($r.Summary.first_world_frame_utc, $c, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal')
+        # From the world mark (autotest takes its frames at set seconds after it), else the first world frame.
+        $mark = if ($r.Summary.world_mark_utc) { $r.Summary.world_mark_utc } else { $r.Summary.first_world_frame_utc }
+        if (-not $mark -or -not (Test-Path -LiteralPath $dir)) { return @() }
+        $t0 = [datetime]::Parse($mark, $c, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal')
         Get-ChildItem -LiteralPath $dir -Filter 'frame-*.png' | ForEach-Object {
             [pscustomobject]@{ Path = $_.FullName; At = ($_.LastWriteTimeUtc - $t0).TotalSeconds } } | Where-Object { $_.At -ge 0 }
     }
@@ -276,7 +297,7 @@ public static class FrameDiff {
         }
     }
     $md.Add('')
-    $md.Add('## Frames at the same time after the first world frame')
+    $md.Add('## Frames at the same time after the world mark')
     $md.Add('')
     $md.Add('Mean colour difference (0-255) of the frames closest in time (at most 4 s apart). The scene moves, so pairs seconds apart differ anyway: look at the largest, then at the frames.')
     $md.Add('')
