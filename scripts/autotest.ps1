@@ -13,7 +13,10 @@
 # -ReadyTimeout  seconds after the world to wait for an empty pipeline queue (default 300; 0: measure at once)
 # -Out           folder for the log, the captures and the summary, outside the clone
 #                (default: %TEMP%\victory-autotest\<date and time>)
-# -Captures      also save the frames shown as PNG: powers of two and every 150th (VICTORY_CAPTURE; about 0.2 s each)
+# -Captures      also save frames shown as PNG (VICTORY_CAPTURE): powers of two up to 1024 (the start screen and loading),
+#                then six at 2, 5, 8, 11, 14 and 17 s after the world is shown and one after the measuring, all outside
+#                the measured seconds (a capture costs about 0.2 s of a frame). Measuring then starts 19 s after the
+#                world at the earliest. The same seconds in every run, so two builds' frames can be compared.
 # -FreshCache    an empty cache in -Out instead of your usual one (slow: every shader is translated again)
 # -KeepSaves     keep the copy of the saves in -Out
 # -WatchIntro    play the title's intro video (VICTORY_SKIP_BINK=1 is set otherwise: movies that play once end at
@@ -90,8 +93,13 @@ if ($Captures) {
     $frameDir = Join-Path $Out 'frames'
     New-Item -ItemType Directory -Force -Path $frameDir | Out-Null
     $settings.VICTORY_CAPTURE = $frameDir
-    $settings.VICTORY_CAPTURE_FRAMES = ((1..800) | ForEach-Object { 150 * $_ }) -join ','
+    $settings.VICTORY_CAPTURE_POWERS_UNTIL = '1024'
+    $trigger = Join-Path $Out 'capture.now'
+    $settings.VICTORY_CAPTURE_TRIGGER = $trigger
 }
+# Seconds after the world at which a frame is captured (-Captures).
+$captureAt = @(2, 5, 8, 11, 14, 17)
+$captureNext = 0
 $launch = @{ Exe = $Exe; NoSmoothMotion = $true; More = $settings }
 if ($Quality) { $launch.Quality = $true }
 if ($SeriesX) { $launch.SeriesX = $true }
@@ -126,7 +134,7 @@ try {
     }
     Write-Host "Started; log at $log"
     while ($true) {
-        Start-Sleep -Seconds 2
+        Start-Sleep -Seconds 1
         $elapsed = ((Get-Date) - $started).TotalSeconds
         if ($job.State -ne 'Running') { $reason = 'the title ended on its own'; break }
         # New lines of the log since the last look (it is only ever appended to).
@@ -144,11 +152,17 @@ try {
             }
         }
         if (-not $worldAt -and $elapsed -gt $Timeout) { $reason = "no world within $Timeout s"; break }
+        # Frames at set seconds after the world (the runtime removes the file when it takes one).
+        while ($Captures -and $worldAt -and $captureNext -lt $captureAt.Count -and $elapsed -ge $worldAt + $captureAt[$captureNext]) {
+            New-Item -ItemType File -Force -Path $trigger | Out-Null
+            $captureNext++
+        }
         if ($worldAt -and -not $readyAt) {
             $n = $lastQueues.Count
             $empty = $n -ge 2 -and $lastQueues[$n - 1] -eq 0 -and $lastQueues[$n - 2] -eq 0
             $late = $elapsed -ge $worldAt + $ReadyTimeout
-            if ($empty -or $late -or $ReadyTimeout -eq 0) {
+            $captured = -not $Captures -or $elapsed -ge $worldAt + $captureAt[-1] + 2
+            if (($empty -or $late -or $ReadyTimeout -eq 0) -and $captured) {
                 $readyAt = $elapsed
                 $measureLine = $lineNo
                 $warming = -not $empty -and $ReadyTimeout -gt 0
@@ -157,13 +171,28 @@ try {
                 else { Write-Host ("Ready {0:0} s after the world (no pipeline left to make); measuring for {1} s" -f ($readyAt - $worldAt), $Seconds) }
             }
         }
-        if ($readyAt -and $elapsed -ge $readyAt + $Seconds) { break }
+        if ($readyAt -and $elapsed -ge $readyAt + $Seconds) {
+            # One more frame after the measuring (the late picture), then done.
+            if ($Captures) { New-Item -ItemType File -Force -Path $trigger | Out-Null; Start-Sleep -Seconds 3 }
+            break
+        }
     }
 } finally {
     if ($reader) { $reader.Dispose() }
-    # Ends the title (it does not end by itself), then the job.
+    # Ends the title (it does not end by itself) as its close button does (WM_SYSCOMMAND SC_CLOSE: the runtime
+    # suspends the title as the console would and saves its pipeline library on the way out; a plain WM_CLOSE is
+    # one the title never handles). It is ended by force only if it is still there after 30 s.
     $full = [IO.Path]::GetFullPath($victory)
-    Get-Process -Name victory -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $full } | Stop-Process -Force
+    $closed = $null
+    if (-not ('VictoryAutotest.Window' -as [type])) {
+        Add-Type -Namespace VictoryAutotest -Name Window -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);'
+    }
+    foreach ($p in @(Get-Process -Name victory -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $full })) {
+        $asked = $p.MainWindowHandle -ne [IntPtr]::Zero -and
+            [VictoryAutotest.Window]::PostMessageW($p.MainWindowHandle, 0x0112, [IntPtr]0xF060, [IntPtr]::Zero)
+        $closed = $asked -and $p.WaitForExit(30000)
+        if (-not $closed) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
     if ($job) { $null = Wait-Job $job -Timeout 60; $ended = Receive-Job $job -ErrorAction SilentlyContinue | Select-Object -Last 1; Remove-Job $job -Force }
     foreach ($k in $kept.Keys) { if ($null -eq $kept[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } else { Set-Item "Env:$k" $kept[$k] } }
 }
@@ -228,6 +257,8 @@ $result = [ordered]@{
     result = if ($failed) { 'FAIL' } elseif ($warming) { 'warming' } else { 'pass' }
     reason = $reason
     device_s = $deviceS
+    world_mark_utc = if ($worldLine) { (Get-Time $worldLine).ToString('o', $c) } else { $null }
+    closed_cleanly = $closed
     first_world_frame_utc = if ($firstWorld) { $firstWorld.ToString('o', $c) } else { $null }
     first_world_frame_s = if ($firstLine -and $firstWorld) { ($firstWorld - $firstLine).TotalSeconds } else { $null }
     world_s = $worldAt
@@ -285,6 +316,7 @@ if (@($frames).Count -gt 0) {
 }
 foreach ($k in $counts.Keys) { $summary += "${k}: $($counts[$k])" }
 $summary += "result: $(if ($failed) { 'FAIL' + $(if ($reason) { " ($reason)" } else { '' }) } elseif ($warming) { 'pass (warming: see ready)' } else { 'pass' })"
+$summary += "closed: $(if ($closed) { 'its window closed it' } elseif ($null -eq $closed) { 'it had ended' } else { 'ended by force after 30 s' })"
 $summary += "runtime exit code: $ended; log: $log"
 $summary | Set-Content -LiteralPath (Join-Path $Out 'summary.txt') -Encoding utf8
 $summary | ForEach-Object { Write-Host $_ }
