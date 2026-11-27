@@ -201,6 +201,11 @@ Also in, on by default:
 
 Also in, off by default:
 
+- `VICTORY_SKIP_BINK=1` (`=all`: looping movies too), by C-GDev (fxceless pull
+  request 613, carried by CuteBooty and trustno1-coder): a movie that plays once,
+  such as the intro, is put on its last frame before it shows, so the title ends it
+  at once. About 15 s less to the start screen. `scripts\autotest.ps1` sets it.
+
 - `VICTORY_CONSTANT_MARKS=1`, a port of fxceless pull request 1216
   (GamingRipperDoc): a slot picked from the heap is read as a constant buffer
   only if it holds one (else a texture's descriptor was read as one, in the
@@ -426,21 +431,49 @@ described in a comment where it is read.
 no one pressing anything:
 
 ```powershell
-.\scripts\autotest.ps1 -Exe 'D:\Games\Example\game.exe' -Quality -Seconds 120 -Captures
+.\scripts\autotest.ps1 -Exe 'D:\Games\Example\game.exe' -Quality -Captures
 ```
 
 It copies your saves to a new folder outside the clone and runs on the copy, so your
 own saves are never written (the title autosaves). Enter, the A button, is pressed
-every 3 seconds until the world is shown, then no more keys. It measures for
-`-Seconds`, ends the title and prints a summary that is also saved in the output
+every 3 seconds until the world is shown (`-WorldSeconds`, 10 by default), then no
+more keys. It then waits until no host pipeline is left to make: a build that is
+still filling its pipeline library runs its compiler threads beside the game, which
+made a new build look slower and use more CPU than it does. A run that has not got
+there after `-ReadyTimeout` seconds (300) is measured anyway and reported as
+"warming". It measures for `-Seconds` (60), ends the title and writes to the output
 folder:
-- the time to the world;
-- median and lowest-5% fps, and median and p95 ms per frame;
-- preparing and GPU time;
-- errors, crashes, panics, device losses and DirectStorage failures.
+- `summary.txt`: how long the host device took, the time to the world and to ready;
+  median and lowest-5% fps, median and p95 ms per frame; preparing and GPU time; CPU
+  time a frame on all threads and the cores that keeps busy; private memory at the
+  start and end and its growth per minute; pipelines still queued; errors, crashes,
+  panics, device losses and DirectStorage failures;
+- `summary.json`: the same numbers for scripts;
+- `warnings.txt`: each kind of warning and error the log has, with its count.
 
 The exit code is 0 for a run that reached the world and lasted, and 1 otherwise.
-`-Captures` saves the frames shown as PNG files, interface included.
+`-Captures` saves the frames shown as PNG files, interface included (powers of two
+and every 150th). The intro video is skipped (`VICTORY_SKIP_BINK=1`, about 15 s;
+`-WatchIntro` plays it). The title's pipelines are written down (`VICTORY_PIPELINE_BOOK=1`; `-NoBook` turns that off), so
+that `play-nvidia.ps1 -Warm` (`victory warm --used` with the launcher's settings) can
+make them ahead of the first run of a new build.
+
+To compare two builds, `scripts\ab.ps1` runs both through `autotest.ps1`:
+
+```powershell
+.\scripts\ab.ps1 -Exe 'D:\Games\Example\game.exe' -Old origin/main -New .
+```
+
+`-Old` and `-New` are commits, or `.` for this clone as it is built now. A commit gets
+a worktree and a diagnostics build under `%LOCALAPPDATA%\victory\ab`, made once and
+kept, and each build gets its own copy of your cache, so a build that changes the
+shaders does not overwrite yours. Each build is warmed up first, then the runs
+alternate (old new, new old, ...) for `-MinPairs` to `-MaxPairs` pairs (2 to 5): it
+stops as soon as the 95% interval of the paired fps difference leaves 0 out. The
+report (`report.md` in the run folder) has the verdict, each measure's paired
+difference, every run, the kinds of warnings only one build logs, and the captured
+frames of both builds at the same time after the first world frame, with how far
+apart they are.
 
 It needs a save that has been through the first start. A new save stops at the
 title's legal terms, which you accept yourself; the script never clicks through
@@ -459,6 +492,7 @@ The parts can be used on their own in a diagnostics build:
 | Shader Model 6.5 or `D3D12_ERROR_INVALID_REDIST` | Run the SDK setup and check `victory.exe config`. Keep the `D3D12` folder next to both executables and verify Shader Model 6.6 support in your driver. |
 | White 3D scene with visible HUD or minimap | Both launchers default to `VICTORY_THIN=0` following [NVIDIA whiteout reports](https://github.com/avatarmanz/VIctory-7900XTX/issues/112). Use the diagnostics build and `play-nvidia.ps1`. If the problem persists, include the GPU, driver, exact launch command and where the view turns white. |
 | Black loading screens or missing faces | Start with `-Quality -Resolution 720 -NoSmoothMotion` on Series S. Record where the issue begins and whether it repeats with a warm cache. |
+| Minutes before anything shows, the log stopping after "host device on the card" | Making the host device can take minutes when NVIDIA's shader cache (`%LOCALAPPDATA%\NVIDIA\DXCache`) is very large: here 37 GB, with a 16 GB index for `target\diag\victory.exe`, took 4 s to 2.5 min, worst late in a series of launches. Moving that folder's files elsewhere (with the title and other 3D programs closed) brought it to under 1 s. The first launches after that make their shaders again. |
 | Brief stalls on entering a new scene | Pipeline creation can delay a draw on first use. Compare a second run with the same settings, driver, and cache. |
 | Falling FPS, high VRAM, or `0x8007000E` | Check the adapter, dedicated and shared GPU memory, and the RAM guidance [above](#picking-a-resolution). Compare the same scene at a lower internal resolution. |
 

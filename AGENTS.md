@@ -21,7 +21,7 @@ Before launching, check the path with `Test-Path -LiteralPath $gameExe -PathType
 
 Start with **Quality at 720p** on Series S. Try **540p** if GPU time is high. Keep **-NoSmoothMotion** for baseline tests and record generated display frames separately if testing Smooth Motion. Use **-Adapter** if the log shows the wrong GPU. See [NVIDIA testing](NVIDIA-TESTING.md).
 
-To run the title without the user pressing through its start screen, use `.\scripts\autotest.ps1 -Exe $gameExe` with the same switches (`-Quality`, `-Resolution`, `-Adapter`, `-More`) plus `-Seconds` and `-Captures`. It needs a save that has been through the first start and works on a copy of it. Read its summary and exit code, and look at the captured PNGs to check the picture. Never accept the title's legal terms or other first-start screens for the user. See [Testing without anyone at the keyboard](README.md#testing-without-anyone-at-the-keyboard).
+To run the title without the user pressing through its start screen, use `.\scripts\autotest.ps1 -Exe $gameExe` with the same switches (`-Quality`, `-Resolution`, `-Adapter`, `-More`) plus `-Seconds` and `-Captures`. It needs a save that has been through the first start and works on a copy of it. Read its summary (`summary.txt`, `summary.json`) and exit code, and look at the captured PNGs to check the picture. It measures only once no pipeline is left to make; a run reported as "warming" is not comparable. To compare two builds, use `.\scripts\ab.ps1 -Exe $gameExe -Old <commit> -New .` and read its `report.md`. Never accept the title's legal terms or other first-start screens for the user. See [Testing without anyone at the keyboard](README.md#testing-without-anyone-at-the-keyboard).
 
 ## Diagnose a failed or slow run
 
