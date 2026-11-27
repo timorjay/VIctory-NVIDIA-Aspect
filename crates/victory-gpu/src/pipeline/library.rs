@@ -593,7 +593,9 @@ fn store(library: &Library, name: &str, wide: &HSTRING, pso: &ID3D12PipelineStat
 }
 
 /// Stores the pipelines made during a save, unless a save has the library
-/// again (they then wait for the next store or save).
+/// again (they then wait for the next store or save). Called with
+/// [`one_call`] held, as every library call is (it is no reentrant lock: it
+/// is taken by the caller, not here).
 fn store_later(library: &Library) {
     let Ok(_stores) = library.saving.try_read() else { return };
     let later = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -609,7 +611,10 @@ pub(crate) fn save(now: bool) {
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     // What was made during the last save goes into this one.
-    store_later(library);
+    {
+        let _all = one_call();
+        store_later(library);
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
