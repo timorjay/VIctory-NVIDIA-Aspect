@@ -1166,7 +1166,29 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        super::rdna_float() & other_host_float()
+    }
+}
+
+/// On a host that is not RDNA (NVIDIA, Intel): which of the
+/// [`super::rdna_float`] shortcuts count anyway, with
+/// `VICTORY_FLOAT_SHORTCUTS` (bits as `VICTORY_RDNA_FLOAT`; off by default,
+/// as before). Only the two that rest on no RDNA hardware rule:
+/// [`super::rdna::LEGACY`] (a plain product where no factor can be an
+/// infinity or no number while the other is 0) and [`super::rdna::MED3`] (a
+/// minimum of a maximum between ordered constants, which DXIL's FMin and
+/// FMax give for a NaN too). Untried on such hosts in a game: a zero may
+/// have the other sign, and a driver that assumes no NaNs could differ.
+/// Part of the shader cache key through [`host_settings`].
+fn other_host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_FLOAT_SHORTCUTS").ok();
+        super::parse_set(value.as_deref(), 0, super::rdna::LEGACY | super::rdna::MED3)
+    })
 }
 
 /// The refusal of a first half of an interpolation whose result is read
