@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -559,14 +559,47 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    // A save has the library alone for the seconds it writes it out. A
+    // pipeline made meanwhile is handed out now and stored after the save
+    // ([`store_later`]): waited for behind the save, it held up every draw
+    // that waited for it (`VICTORY_PIPELINE_WAIT_MS`).
+    let stores = match library.saving.try_read() {
+        Ok(stores) => Some(stores),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    match stores {
+        Some(_stores) => store(library, name, &wide, &pso),
+        None => {
+            LATER.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_owned(), pso.clone()));
+            return Ok(pso);
+        }
+    }
+    store_later(library);
+    Ok(pso)
+}
+
+/// Pipelines made while a save had the library, to be stored after it.
+static LATER: Mutex<Vec<(String, ID3D12PipelineState)>> = Mutex::new(Vec::new());
+
+/// Stores `pso` as `name`. Called with `saving` shared.
+fn store(library: &Library, name: &str, wide: &HSTRING, pso: &ID3D12PipelineState) {
     let _call = call("store", name);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(pso)
+}
+
+/// Stores the pipelines made during a save, unless a save has the library
+/// again (they then wait for the next store or save).
+fn store_later(library: &Library) {
+    let Ok(_stores) = library.saving.try_read() else { return };
+    let later = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    for (name, pso) in later {
+        store(library, &name, &HSTRING::from(&name), &pso);
+    }
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -575,6 +608,8 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    // What was made during the last save goes into this one.
+    store_later(library);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
