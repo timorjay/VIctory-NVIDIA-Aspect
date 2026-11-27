@@ -26,8 +26,38 @@ struct Fields {
     border: [f32; 4],
 }
 
+/// Whether the host has anisotropic filters with point mips
+/// (`D3D12_OPTIONS19`; older runtimes do not know the query: no).
+fn aniso_point_mip_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Some(host) = crate::host::host() else { return false };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool()
+    })
+}
+
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
+        let aniso = self.mag >= 2 || self.min >= 2;
+        self.host_with(aniso && self.mip != 2 && aniso_point_mip_supported())
+    }
+
+    /// The host description; `aniso_point_mip`: an anisotropic filter without
+    /// linear mips is the host's anisotropic filter with point mips (0x54),
+    /// as immediate samplers in shader code get (`filter_for_host`), not the
+    /// one with linear mips (0x55), which blends two levels the console does
+    /// not.
+    fn host_with(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -43,7 +73,7 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            if aniso_point_mip { 0x54 } else { 0x55 }
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
@@ -143,6 +173,34 @@ mod tests {
         assert_eq!(console(&w).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
         w[16] = 1;
         assert_eq!(console(&w).Filter.0, 0x5);
+    }
+
+    #[test]
+    fn anisotropic_point_mips_stay_point_where_the_host_has_them() {
+        let mut w = [0u32; 27];
+        w[1] = 3; // anisotropic bilinear magnification and minification
+        w[2] = 3;
+        w[3] = 1; // point mips
+        w[13] = 16;
+        let fields = |w: &[u32; 27]| Fields {
+            mag: w[1],
+            min: w[2],
+            mip: w[3],
+            mode: w[5],
+            address: [w[6], w[7], w[8]],
+            min_lod: 0.0,
+            max_lod: 1000.0,
+            bias: 0.0,
+            anisotropy: w[13],
+            compare: w[16],
+            border: [0.0; 4],
+        };
+        assert_eq!(fields(&w).host_with(true).Filter.0, 0x54);
+        assert_eq!(fields(&w).host_with(false).Filter.0, 0x55, "the old filter without host support");
+        // A comparison keeps its reduction bit.
+        w[16] = 4;
+        assert_eq!(fields(&w).host_with(true).Filter.0, 0xd4);
+        assert_eq!(fields(&w).host_with(true).MaxAnisotropy, 16);
     }
 
     #[test]
