@@ -97,7 +97,11 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
         Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB (-WindowsBarMB 0 turns this off)"
     }
 }
-foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+foreach ($k in $More.Keys) {
+    # Numbers as the runtime reads them: -More @{VICTORY_RENDER_SCALE=0.6} is 0.6, not 0,6 on a German system.
+    $v = $More[$k]
+    $settings[$k] = if ($null -eq $v) { $null } else { [Convert]::ToString($v, [Globalization.CultureInfo]::InvariantCulture) }
+}
 $scale = [double]::Parse($settings.VICTORY_RENDER_SCALE, [Globalization.CultureInfo]::InvariantCulture)
 Write-Host "Series $console, rendering at $([int]($outHeight * $scale))p (render scale $($settings.VICTORY_RENDER_SCALE))"
 

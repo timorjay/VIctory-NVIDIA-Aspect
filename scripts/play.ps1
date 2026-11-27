@@ -26,7 +26,11 @@ if ($Safe) {
     $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+foreach ($k in $More.Keys) {
+    # Numbers as the runtime reads them: -More @{VICTORY_AMBIENT=0.8} is 0.8, not 0,8 on a German system.
+    $v = $More[$k]
+    $settings[$k] = if ($null -eq $v) { $null } else { [Convert]::ToString($v, [Globalization.CultureInfo]::InvariantCulture) }
+}
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
