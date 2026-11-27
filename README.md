@@ -87,12 +87,15 @@ and the title behaviour described here come from the most-tested title, on an RT
 
 ### Settings that make it faster without changing the picture
 
-5. **Memory compares on the card** (`VICTORY_CARD_BUFFERS_MIN_MB=1`,
-   `VICTORY_CARD_BUFFERS_MB=1536`). Once the settings above had cut the GPU's
+5. **Memory compares on the card** (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
+   `VICTORY_CARD_BUFFERS_MB=2048`). Once the settings above had cut the GPU's
    work, the CPU was the limit: every frame it compared about 190 MB of title
    memory to find what the title had changed. These move the compares of copies
-   of 1 MiB or more to the graphics card. Copying back fell from about 27 to
-   10 ms a frame, and the frame rate doubled (11 to 21.8 fps).
+   to the graphics card. With copies of 1 MiB or more (the first setting),
+   copying back fell from about 27 to 10 ms a frame, and the frame rate doubled
+   (11 to 21.8 fps). Copies from 64 KiB, up to 2 GB in all, gave about 15-20%
+   more frames again on an RTX 5070, with the same picture and VRAM
+   ([CHANGES.md](CHANGES.md)).
 6. **Wait for new shaders** (`VICTORY_PIPELINE_WAIT_MS=10000`). Draws wait for
    a pipeline still being made instead of being skipped: nothing is missing,
    with a short hitch the first time a place is seen.
@@ -155,14 +158,14 @@ and the title behaviour described here come from the most-tested title, on an RT
 The upstream speed preset measured about 18–22 FPS on the RTX 5070. The current
 launchers default to `VICTORY_THIN=0` following NVIDIA whiteout reports. To
 compare with deferred command-list recording enabled, pass `-More @{VICTORY_THIN='1'}`.
-`-Quality` also changes relay and texture waits to reduce the first two defects
-below.
+`-Quality` also changes the relay to reduce the first defect below; the texture
+wait for the second is on in every set.
 
 
 | Fault | Cause | Fix |
 |---|---|---|
 | Stretched bodies that jump | The relay's second stage and card steps hand skinned meshes back before they are done (avatarmanz issue 13; fxceless issue 89 on an RTX 5070) | `-Quality`: `VICTORY_RELAY=1`, `VICTORY_CARD_STEPS=0` |
-| Rainbow, pixelated skin | A texture refresh that does not wait for the runtime's remapping fills its upload from pages not there yet | `-Quality`: `VICTORY_TEXTURE_NO_WAIT=0` |
+| Rainbow, pixelated skin | A texture refresh that does not wait for the runtime's remapping fills its upload from pages not there yet | Always: `VICTORY_TEXTURE_NO_WAIT=0` (no frame-rate cost measured) |
 | Some views far too bright | Without rays the light probes keep the sky's light indoors, and the fog takes it too | Always: `VICTORY_AMBIENT_AIR=1.5` (fog at most 1.5 times the light around), `VICTORY_AMBIENT_MOST=2` (new, `ambient.rs`; was a fixed 4) |
 | The picture stops until you look away | A pipeline that takes longer than the wait was waited for again in every frame it was in view | Always: each pipeline is waited for once at most (`VICTORY_PIPELINE_WAIT_ONCE`, on; `pipeline/make.rs`; the problem of fxceless issue 1181) |
 | Black blobs on faces and in the air | A NaN that a shader writes is spread by blur and the temporal upscaler | Always: `VICTORY_NAN_SCRUB=1` (new, `emit/lower.rs`): colours and image stores with NaN become 0; NaN in the fog volume is cleared too. `VICTORY_NAN_SCRUB=2` (opt-in, to compare) leaves image-store data that no float operation made, so integer images are not zeroed |
@@ -178,6 +181,23 @@ Also in, on by default:
   a35c557393: a pipeline is made again for the render target formats bound at
   the draw, and for a depth view of another depth format than the pipeline's
   (typeless views taken from their texture excepted).
+- `VICTORY_KEPT_SWEEP=120` (`=0` only counts), from edsuuu: a
+  descriptor slot still showing a texture 120 frames after the title swapped
+  in a new one (the swap was lost) is made again from its new view.
+- The room kept on the card for render targets follows their peak (plus a
+  quarter, 384 MB to 3 GB) once the world has drawn 300 frames, from
+  edsuuu. `VICTORY_CARD_ROOM_FOR_TARGETS_MB=<n>` still fixes it.
+- Placed-view shapes leave out the padding and unused words the title's stack
+  left in them, so they no longer grow by thousands a second
+  (tuffn3ss/victory-plus). `VICTORY_PLACED_FILLER=1` keeps those words, as
+  before.
+- Static samplers reach the host in the same order in every launch
+  (`pipeline/samplers.rs`, `static-samplers.txt` beside the pipeline library;
+  KyleS98, trustno1-coder pull request 69), so stored pipelines keep matching.
+  The first launch after updating finds no sampler list, drops the pipeline
+  library once and builds it again: expect the first-launch hitches once more.
+- `scripts/play-nvidia.ps1` sets `VICTORY_D3D12_DRED=faults`: device-removed
+  data records only the faulting address, without per-submission breadcrumbs.
 
 Also in, off by default:
 
@@ -202,6 +222,9 @@ Also in, off by default:
   every 2D target.
 - `VICTORY_ADAPTER=<part of a card's name, or #index>` (`host.rs`): the card to
   run on when there is more than one (`play-nvidia.ps1 -Adapter`).
+- `VICTORY_HEAP_SAMPLE=<KiB>` (diagnostics builds): one allocation in every
+  that many KiB is noted with its call stack, and the memory line names the
+  stacks holding the most heap (tuffn3ss/victory-plus).
 
 ---
 
