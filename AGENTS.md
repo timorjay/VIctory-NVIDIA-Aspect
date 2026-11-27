@@ -21,6 +21,8 @@ Before launching, check the path with `Test-Path -LiteralPath $gameExe -PathType
 
 Start with **Quality at 720p** on Series S. Try **540p** if GPU time is high. Keep **-NoSmoothMotion** for baseline tests and record generated display frames separately if testing Smooth Motion. Use **-Adapter** if the log shows the wrong GPU. See [NVIDIA testing](NVIDIA-TESTING.md).
 
+To run the title without the user pressing through its start screen, use `.\scripts\autotest.ps1 -Exe $gameExe` with the same switches (`-Quality`, `-Resolution`, `-Adapter`, `-More`) plus `-Seconds` and `-Captures`. It needs a save that has been through the first start and works on a copy of it. Read its summary and exit code, and look at the captured PNGs to check the picture. Never accept the title's legal terms or other first-start screens for the user. See [Testing without anyone at the keyboard](README.md#testing-without-anyone-at-the-keyboard).
+
 ## Diagnose a failed or slow run
 
 - Record the complete command and exit code. Read the first relevant error and the end of the console log. Keep logs local and remove personal paths before sharing excerpts.
@@ -33,7 +35,7 @@ Start with **Quality at 720p** on Series S. Try **540p** if GPU time is high. Ke
 
 - Run `cargo xtask policy`, `cargo test -p xtask --locked`, and the package tests for the code you touched. Check the [CI workflow](.github/workflows/ci.yml) for full test and lint commands. Report existing failures with the test name and environment.
 - For setup changes, check the launcher in Windows PowerShell with an executable path containing spaces and brackets. Verify that a missing file fails and that the launcher's exit code matches the runtime's.
-- For renderer changes, compare the same commit pair, scene, driver, profile, resolution, and cache state. Record Windows build, CPU, GPU, RAM, median and p95 frame times, peak VRAM, crashes, and visual defects. Measure the opening cutscene and a fixed gameplay route separately. A faster run with missing draws fails the comparison.
+- For renderer changes, compare the same commit pair, scene, driver, profile, resolution, and cache state. `scripts/autotest.ps1` gives each build the same start from a copy of the same save. Record Windows build, CPU, GPU, RAM, median and p95 frame times, peak VRAM, crashes, and visual defects. Measure the opening cutscene and a fixed gameplay route separately. A faster run with missing draws fails the comparison.
 - Check AMD and NVIDIA independently before sharing a GPU default. Cite the upstream change and preserve authorship. Keep game binaries, caches, dumps, textures, shaders, and saves outside Git. See [asset policy](docs/asset-policy.md).
 - State which hardware and Windows versions were tested and what still needs an in-game run.
 

@@ -397,6 +397,38 @@ Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
+### Testing without anyone at the keyboard
+
+`scripts\autotest.ps1` starts the title, gets it to the world and measures it, with
+no one pressing anything:
+
+```powershell
+.\scripts\autotest.ps1 -Exe 'D:\Games\Example\game.exe' -Quality -Seconds 120 -Captures
+```
+
+It copies your saves to a new folder outside the clone and runs on the copy, so your
+own saves are never written (the title autosaves). Enter, the A button, is pressed
+every 3 seconds until the world is shown, then no more keys. It measures for
+`-Seconds`, ends the title and prints a summary that is also saved in the output
+folder:
+- the time to the world;
+- median and lowest-5% fps, and median and p95 ms per frame;
+- preparing and GPU time;
+- errors, crashes, panics, device losses and DirectStorage failures.
+
+The exit code is 0 for a run that reached the world and lasted, and 1 otherwise.
+`-Captures` saves the frames shown as PNG files, interface included.
+
+It needs a save that has been through the first start. A new save stops at the
+title's legal terms, which you accept yourself; the script never clicks through
+them. The player stands where the save left them: it does not walk a route.
+
+The parts can be used on their own in a diagnostics build:
+- `VICTORY_KEYS` presses keys at set times.
+- `VICTORY_KEYS_UNTIL_WORLD=<seconds>` stops those keys once every frame has run 500
+  draws or more for that long, and logs "the world is shown".
+- `VICTORY_CAPTURE` saves the frames as shown.
+
 ## Troubleshooting and benchmark reports
 
 | Symptom | What to check |
