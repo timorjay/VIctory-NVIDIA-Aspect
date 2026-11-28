@@ -377,6 +377,22 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether every resetting kernel asking waits for any other to end
+/// (`VICTORY_ASK_SERIAL=1`; off by default; also by `VICTORY_AB`).
+///
+/// [`Asking`] keeps only askings of overlapping ranges apart, so helpers
+/// refreshing side by side ask the kernel about disjoint ranges of one
+/// reservation at once. A review of trustno1-coder/VIctory-NVIDIA pull
+/// request 38 reports that two such resetting askings can report a page one
+/// asking late (744 of 16,342 writes in its stress test; 0 of 16,801 with
+/// every asking under one lock, commits 7893689 and e08725e). Not seen here:
+/// the switch is for an A/B with `VICTORY_REFRESH_CHECK=1`, which counts
+/// copies found stale. It costs the waits of askings that ran side by side
+/// (research 2026-11-28, `docs/cpu-research.md`).
+fn ask_serial() -> bool {
+    crate::asked!("VICTORY_ASK_SERIAL")
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -397,6 +413,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
+        // One kernel asking at a time, with [`ask_serial`].
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let _serial = ask_serial().then(|| SERIAL.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
