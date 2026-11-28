@@ -30,6 +30,14 @@ function Get-NewestLog {
             Where-Object { $_.Name -eq 'run.log' -or $_.Name -like 'warm-*.log' }
     } | Sort-Object LastWriteTime | Select-Object -Last 1
 }
+# The size as the file has it now. A directory listing's length lags while another process holds the file open for
+# writing (NTFS updates the entry lazily): a title's growing run.log read as unchanged for ten minutes.
+function Get-LiveSize([string]$path) {
+    try {
+        $s = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try { $s.Length } finally { $s.Dispose() }
+    } catch { -1 }
+}
 $cores = [Environment]::ProcessorCount
 $last = @{ Log = $null; Size = -1; Grew = Get-Date; Cpu = @{}; At = Get-Date; State = 'start'; Beat = Get-Date; Any = Get-Date }
 Say "watching $($Root -join ', ') (stall after $StallSeconds s, quiet after $IdleSeconds s)"
@@ -37,7 +45,7 @@ while ($true) {
     Start-Sleep -Seconds $IntervalSeconds
     $now = Get-Date
     $log = Get-NewestLog
-    $size = if ($log) { $log.Length } else { -1 }
+    $size = if ($log) { Get-LiveSize $log.FullName } else { -1 }
     if ($log -and $log.FullName -ne $last.Log) {
         $last.Log = $log.FullName; $last.Size = $size; $last.Grew = $now; $last.Any = $now
         $last.State = 'running'
