@@ -917,7 +917,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        // The per-list maps keep their room (emptied: what they held goes as
+        // it did); everything else starts as made. A list is reset and fills
+        // its maps again many times a second (list review RC-4).
+        let mut fresh_tables = std::mem::take(&mut self.fresh_tables);
+        let mut root_srv_slots = std::mem::take(&mut self.root_srv_slots);
+        let mut root_uav_slots = std::mem::take(&mut self.root_uav_slots);
+        fresh_tables.clear();
+        root_srv_slots.clear();
+        root_uav_slots.clear();
         *self = State::default();
+        self.fresh_tables = fresh_tables;
+        self.root_srv_slots = root_srv_slots;
+        self.root_uav_slots = root_uav_slots;
         self.pipeline = pipeline as usize;
     }
 
