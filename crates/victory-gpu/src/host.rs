@@ -2511,6 +2511,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Lists for copies in the card's memory kept however long they wait
+/// ([`Host::card_done`]).
+const CARD_LISTS_KEPT: usize = 8;
+/// How long past those the others may wait, in ms.
+const CARD_LISTS_IDLE_MS: u64 = 30_000;
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -2518,10 +2524,10 @@ struct CardWork {
     /// goes to their card side. Those not in use: a plan takes one and
     /// gives it back when its submission has run (`Host::card_done`), so
     /// that submissions sent ahead ([`late`]) each have their own.
-    sync: Vec<Prelude>,
+    sync: Vec<(Prelude, u64)>,
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
-    check: Vec<Prelude>,
+    check: Vec<(Prelude, u64)>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -4829,8 +4835,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
             Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
+                sync: vec![(list()?, now_ms())],
+                check: vec![(list()?, now_ms())],
                 fetch: list()?,
                 root,
                 pso,
@@ -4906,7 +4912,7 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+            let Some(sync) = work.sync.pop().map(|(l, _)| l).or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
@@ -5062,7 +5068,7 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+            let Some(check) = work.check.pop().map(|(l, _)| l).or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -5137,8 +5143,24 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        let now = now_ms();
         for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+            if check { work.check.push((list, now)) } else { work.sync.push((list, now)) }
+        }
+        // Lists are taken last given first: those at the bottom waited the
+        // longest. Past [`CARD_LISTS_KEPT`], those that waited
+        // [`CARD_LISTS_IDLE_MS`] go (each with its allocator, as large as
+        // the largest recording it took). The pools grew to the most plans
+        // ever in the air at once (up to one a flight) and stayed so.
+        for pool in [&mut work.sync, &mut work.check] {
+            let old = pool
+                .iter()
+                .take(pool.len().saturating_sub(CARD_LISTS_KEPT))
+                .take_while(|(_, at)| now.saturating_sub(*at) >= CARD_LISTS_IDLE_MS)
+                .count();
+            for (list, _) in pool.drain(..old) {
+                retire(list);
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
