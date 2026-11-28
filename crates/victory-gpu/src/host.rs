@@ -1118,6 +1118,7 @@ fn create() -> windows::core::Result<Host> {
         }
         tracing::info!(allocator = crate::heap::name(), "the runtime's heap");
         keep_ram();
+        crate::pagefile::warn_if_small();
         console_title("victory: making the host device");
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access

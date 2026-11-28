@@ -131,6 +131,44 @@ pub(crate) fn commit_left() -> Option<(u64, u64)> {
     Some((left.saturating_add(more), left))
 }
 
+/// Says at the start when the system has no page file, or one that can
+/// grow to less than [`SMALL`]: the commit limit is then about the PC's
+/// memory, and the layer and the title commit 18-25 GB in the world, more
+/// while it loads. With no page file a 32 GB PC's commit limit was 32,686
+/// MiB and loading died; with a 2 GB file the system manages, the same load
+/// passed, peaking at 30.7 GB of commit (the research report on
+/// trustno1-coder/VIctory-NVIDIA, its windows-memory.md).
+#[cfg(windows)]
+pub(crate) fn warn_if_small() {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    const SMALL: u64 = 8 << 30;
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return;
+    }
+    let files = query::paging_files();
+    let most = most_of(files, m.ullTotalPhys);
+    let limit_mb = m.ullTotalPageFile >> 20;
+    if files.is_empty() {
+        tracing::warn!(
+            limit_mb,
+            "Windows has no page file: the commit limit is about the PC's memory, and loading can stop there (System \
+             properties, Advanced, Performance settings, Virtual memory: a size the system manages)"
+        );
+    } else if most < SMALL {
+        tracing::warn!(
+            limit_mb,
+            page_files_most_mb = most >> 20,
+            "Windows' page files can grow to less than 8 GB: loading can stop at the commit limit"
+        );
+    } else {
+        tracing::info!(limit_mb, page_files_most_mb = most >> 20, ?files, "page files");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{growth, most_of};
