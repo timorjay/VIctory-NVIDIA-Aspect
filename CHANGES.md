@@ -334,6 +334,55 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## The list, third pass: memory, correctness, load time, picture options (2026-11-28)
+
+The rest of the open list that needed no precise measurement (the PC was in use), easiest first. Each change was
+checked in a run of the title or by a test that compares it with what came before.
+
+| Item | Commit | What it does | Switch (default) |
+|---|---|---|---|
+| H-3 | `8e2b645` | XMA prefix codes read through a table of their first ten bits: 20-25 -> about 7 ns a read, every read ending at the same code as the search | |
+| | `f099d17` | autotest counts only lines of the ERROR level as errors (an INFO line's "os error 32" counted) | |
+| E5 | `0af85c3` | A window ask with tails or a finer grid chooses under the shared lock first (zys, ZigZagBoi1, by hand) | |
+| CC-5 | `4cf6465` | The smallest send-memory block can be set | `VICTORY_SEND_MIN_MB` (8) |
+| Q4 | `8540354` | Each display's HDR state, bits and brightness logged ("host display") | |
+| N8 | `bda49d6` | Host copies under 64 KiB counted in the memory lines | |
+| Q6 | `5cfa12e` | Opt-in sharpening (RCAS, as FSR 1.0.2 does it) of the game plane before the interface is laid over it | `VICTORY_SHARPEN` (off; 0 to 1) |
+| PL-2 | `d7e7571` | `victory warm`'s processes make the static samplers in the cache's order (read only), as a run does | |
+| SH-6 | `1171200` | A wave64 program's other forms are made when first tried | |
+| SH-7 | `b8a453c` | Every join that cannot be filled is found in one lowering, not one lowering each | |
+
+SH-6 and SH-7 change the translator: the first launch after them translates the shaders again (about 80 s more before
+the world is ready). Every shader of the title was translated before and after them: the 25,776 programs are the same
+byte for byte.
+
+### Measured or found
+
+- Memory settings (2 pairs of 90 s, the same build): 1 MiB windows with tails kept 3,003 MB in 2,147 windows against
+  3,032 MB in 730 with the defaults, and private memory was no lower with them or with 1 MB send blocks. The defaults
+  stay.
+- Small host copies: 4,076 copies of under 64 KiB copy 12.0 MB of title memory in at least 255 MB of committed
+  buffers. Packing them into shared buffers could give back about 240 MB (not done yet).
+- This PC's two displays are 1920x1080, 8 bits a channel, about 254 nits, HDR off: native HDR output (Q4) would show
+  nothing here, and is not done.
+- A2 (null raw twins of views off 16 bytes): giving each such view a copy of its own bytes cut the null twins from
+  about 770 to 8.5 a frame, but made about 540 new committed buffers a frame, and the title fell to 3 fps. Not
+  committed; it needs those views' bytes in a sub-allocated ring instead.
+- `victory warm`'s processes had made the static samplers in their own order, so pipelines warmed before this could
+  have been kept by the driver with other sampler numbers than a run's. If a run after `-Warm` ever samples with the
+  wrong samplers (the kind of fault `pipeline/samplers.rs` describes), clearing NVIDIA's shader cache clears that.
+
+### Looked at, not done
+
+- Q1 (DLSS/FSR 3.1 through the title's FidelityFX calls): a port of about 5,000 lines (`3236af66`, `21d8bec0`) that
+  needs NVIDIA's DLSS library, which is not on this PC and is not downloaded here. Left for a go-ahead.
+- X16 (hold back very large driver compiles): no device removal from the shader-code heap was seen; the library-size
+  warning (`c9ae205`) stays the check.
+- TR (texture twins on demand, about 125 MB) and E6 (about 60 MB): larger changes for little memory.
+- X7/X15: their warnings never fire in the runs.
+- A11 (500 lines that conflict here), A13, X17 and SH-C (they need card tests, which have no SM 6.6 device in the test
+  process here).
+
 ## The list, continued while the PC was in use (2026-11-28)
 
 The open list of the session report, easiest first, leaving out what only a precise measurement could justify (the PC

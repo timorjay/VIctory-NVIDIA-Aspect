@@ -264,8 +264,20 @@ Also in, on by default:
     folder is held; console threads of compute groups come from a group
     counter on NVIDIA (`VICTORY_THREAD_TICKET=0`: as before); a shader whose
     cache entry cannot be used is translated without it.
+  - the XMA audio decoder reads its codes through a table (about three
+    times faster a code); `victory warm` makes the static samplers in the
+    cache's order, as a run does; the translator lowers a program again
+    once for all its unfillable joins and makes a wave64 program's other
+    forms only when tried (the same output, byte for byte); the memory lines
+    count host copies under 64 KiB and the log names each display's HDR
+    state.
 
 Also in, off by default:
+
+- `VICTORY_SHARPEN=<0 to 1>`: the game picture is sharpened (RCAS, as AMD's FSR
+  1.0.2 does it) before the interface is laid over it; 0.8 is a good start. Set
+  it with the launcher's `-More @{VICTORY_SHARPEN='0.8'}`. Only with
+  the planes laid over each other (`VICTORY_COMPOSE=1`, the launcher's default).
 
 - `VICTORY_SKIP_BINK=1` (`=all`: looping movies too), by C-GDev (fxceless pull
   request 613, carried by CuteBooty and trustno1-coder): a movie that plays once,
