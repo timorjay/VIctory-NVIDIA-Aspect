@@ -244,8 +244,11 @@ pub(super) enum Waits {
 pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
     join_ranges(&mut ranges, []);
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
+        let deferred = list.deferred();
+        deferred.copies.iter().enumerate().any(|(i, step)| match step {
+            &Step::Copy(_, src, len) => touches(&ranges, src, src + len),
+            // (Not a fill whose slot shows the host copy: `super::direct`.)
+            &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len) && !deferred.direct.kept(i),
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)

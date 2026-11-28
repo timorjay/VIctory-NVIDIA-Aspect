@@ -3740,6 +3740,12 @@ impl State {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
                         }
+                        // (Shown on the host copy of their title memory, with no
+                        // fill to wait for, `VICTORY_DIRECT_CONSTANTS`.)
+                        if let Some((buffer, gpu)) = list.direct_constant(address as usize, size, (std::ptr::from_ref(heap) as usize, index)) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
