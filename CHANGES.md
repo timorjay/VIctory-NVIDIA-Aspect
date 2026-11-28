@@ -24,6 +24,19 @@ the texture pool's rule by its tests, run on their own. Each has a switch back.
 | `d431c8a`, `cb16be6` | At the 30 s allocator trims, a list's indirect-argument buffer and batch buffers past what recent recordings needed go | the card's memory of lists that once ran large batches | with `VICTORY_ALLOCATOR_TRIM_S` |
 | `65a1d02` | The memory line counts host copies of placed textures sharing their memory with another of another description | (diagnostics) | |
 | `eb6b750` | The title can be told its own memory as what it uses (victory-tapin: an 8 GB card over budget 0 of 292 s, against 155 of 272) | | `VICTORY_XMEM_USED=title` (off) |
+| `314198c` | Idle lists of the card copies' sync and check pools past eight go after 30 s | the PC's memory of their allocators | |
+| `2692ac1` | An idle host list in the pool gets a fresh allocator once its allocator is 30 s old (a few a recycle) | the PC's memory of idle lists' allocators | with `VICTORY_ALLOCATOR_TRIM_S` |
+
+A review of the riskier commits of the second and third passes (read only)
+found no use of memory the card may still read and no lock taken out of
+order. What it found was fixed: a texture change detiled into no staging
+memory (none to be had) was taken for done (`b8a578a`: looked at again); the
+small-shared rule put send memory on the card too, at some 5 ms a frame of
+the submitting thread (`073e6f1`: sends back off by default); a list without
+a card budget shared a slab with lists that copy into it (`a7ff21b`: a buffer
+of its own); the commit-limit report could lose its error code (`fdb1195`);
+and staging over 8 MB now waits 60 s before its memory goes (`5e27f55`), as
+making it again is a buffer of its own on the submitting thread.
 
 ### Looked at from the addendum, not done
 

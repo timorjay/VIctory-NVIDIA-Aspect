@@ -252,8 +252,8 @@ Also in, on by default:
     is tried again after the layer lets go of its spare memory; the log warns
     of a missing or small page file.
   - memory, third pass (not measured in game yet): a texture's staging memory
-    goes once the texture has not changed for 10 s (`VICTORY_STAGING_QUIET_S`,
-    0: kept while sampled); empty texture blocks past those made ahead go
+    goes once the texture has not changed for 10 s, 60 s over 8 MB
+    (`VICTORY_STAGING_QUIET_S`, 0: kept while sampled); empty texture blocks past those made ahead go
     after a minute (`VICTORY_TEXTURE_BLOCK_IDLE_S`, 0: kept); PCs with under
     24 GB get 64 KiB windows with tails (`VICTORY_SMALL_RAM_WINDOWS=0`: not);
     lists' indirect-argument and batch buffers are trimmed with their
