@@ -784,6 +784,11 @@ pub(crate) struct Digest(u128);
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
+    // Already seen by this list at this level: every way below returns at
+    // once then, so the global set's lock is not needed (list review RC-1).
+    if list.used(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+        return;
+    }
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())

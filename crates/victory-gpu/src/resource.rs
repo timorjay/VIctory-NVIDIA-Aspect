@@ -3257,6 +3257,62 @@ const RAW_MOST: usize = 1 << 16;
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // This thread's recent answers first ([`placed_cache`]).
+    let slot = placed_cache().then(|| {
+        let mut h = address.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for &w in desc {
+            h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
+        }
+        (h >> 54) as usize
+    });
+    if let Some(slot) = slot {
+        let hit = RECENT_PLACED.with(|r| {
+            let r = r.borrow();
+            r.get(slot).copied().flatten().filter(|e| e.0 == address && e.1 == *desc).map(|e| e.2)
+        });
+        if let Some(r) = hit {
+            return Some(r as This);
+        }
+    }
+    let found = texture_at_locked(address, desc);
+    if let (Some(slot), Some(r)) = (slot, found) {
+        RECENT_PLACED.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.is_empty() {
+                cache.resize(1 << 10, None);
+            }
+            cache[slot] = Some((address, *desc, r as usize));
+        });
+    }
+    found
+}
+
+thread_local! {
+    /// This thread's recent [`texture_at`] answers, by (address, the
+    /// description as the title wrote it), direct-mapped.
+    static RECENT_PLACED: std::cell::RefCell<Vec<Option<(u64, [u32; 14], usize)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether [`texture_at`] answers from a cache of the thread's own before the
+/// global map (`VICTORY_PLACED_CACHE=0`: the map every time). The map only
+/// ever gains entries (a placed texture's resource lives as long as the
+/// process), so an answer once found stays right. Each texture a draw reads
+/// went through the map's one mutex, from five recording threads at once
+/// (list review RC-1; recording is the title's critical path).
+/// Diagnostics: `VICTORY_AB=<s>,VICTORY_PLACED_CACHE`.
+#[cfg(windows)]
+fn placed_cache() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PLACED_CACHE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_CACHE").is_none_or(|v| v != "0"))
+}
+
+/// [`texture_at`] through the global map.
+#[cfg(windows)]
+fn texture_at_locked(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
