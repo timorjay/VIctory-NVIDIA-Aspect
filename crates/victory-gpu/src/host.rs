@@ -4116,6 +4116,8 @@ mod ring;
 mod send;
 pub(crate) mod sender;
 pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::sends_copied;
+pub(crate) use send::{fused as send_fused, fused_ever as send_fused_ever, fused_room as send_fused_room};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -4738,7 +4740,7 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let own = if send::own() { send::take(self, &dirty, sent_as) } else { None };
         taking.end();
         // The lists recorded by the send thread (`card_rec`), or here.
         let handed = card_rec::handed(self);
@@ -4770,6 +4772,11 @@ impl Host {
                             looks = looked;
                             // Behind every submission handed over (`sender`).
                             sender::drain();
+                            // (With `VICTORY_SEND_DMA`: behind the sends' copies.)
+                            // SAFETY: the drawing queue, drained.
+                            if let Err(e) = unsafe { rec.wait(&self.queue) } {
+                                fail(format_args!("the sends' copies could not be waited for ({e})"));
+                            }
                             // SAFETY: a closed list of ours.
                             unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
                         }
@@ -8158,6 +8165,7 @@ fn split_line(frames: f64) {
         e[3],
         e[4],
     );
+    send::log(frames);
     one_join_line(frames);
     crate::shadow::checks::line(frames);
     crate::watch::hot_log(frames);

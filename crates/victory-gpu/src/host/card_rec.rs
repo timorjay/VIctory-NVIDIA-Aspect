@@ -88,11 +88,13 @@ pub(super) type MemoryBack = Arc<Mutex<Option<send::Memory>>>;
 /// `whole`), as `Host::card_before` made them: one per range, the next of
 /// the same pieces folded in with `joins`, and with `joins` the same pieces
 /// in fewer passes (`rehash_runs`).
-fn hash_runs(shadow: &Shadow, ranges: &[(usize, usize)], whole: bool, joins: bool) -> Vec<CardSpan> {
+/// `masked`: the ranges of the masked pages sent up with them
+/// (`crate::masked`), whose pieces are hashed again as those of a range.
+fn hash_runs(shadow: &Shadow, ranges: &[(usize, usize)], masked: &[(usize, usize)], whole: bool, joins: bool) -> Vec<CardSpan> {
     if whole {
         fold_runs(std::iter::once(shadow.card_run(0, usize::MAX)), joins)
     } else {
-        fold_runs(ranges.iter().map(|&(a, b)| shadow.card_run(a, b)), joins)
+        fold_runs(ranges.iter().chain(masked).map(|&(a, b)| shadow.card_run(a, b)), joins)
     }
 }
 
@@ -156,13 +158,14 @@ impl SyncList {
         let mut sides = Vec::with_capacity(dirty.len());
         let mut wholes = Vec::with_capacity(dirty.len());
         let mut runs = Vec::with_capacity(dirty.len());
-        for (shadow, ranges) in &dirty {
+        for (i, (shadow, ranges)) in dirty.iter().enumerate() {
+            let masked = own.as_ref().map_or(&[][..], |own| own.masked_spans(i));
             let found = shadow.card_sides().map(|(staging, before, _)| (staging.clone(), before));
             let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
             // Pending pieces keep their hashes (`lazy`).
             let hashed = matches!(found, Some((_, Some(_))));
             runs.push(
-                (hashed && lazy::taken(shadow, lazy_min) && !is_whole).then(|| lazy::hold_back(shadow, hash_runs(shadow, ranges, false, joins))),
+                (hashed && lazy::taken(shadow, lazy_min) && !is_whole).then(|| lazy::hold_back(shadow, hash_runs(shadow, ranges, masked, false, joins))),
             );
             sides.push(found);
             wholes.push(is_whole);
@@ -250,7 +253,8 @@ impl SyncList {
                 let runs: &[CardSpan] = match &self.runs[i] {
                     Some(runs) => runs,
                     None => {
-                        made = hash_runs(shadow, ranges, self.whole[i], self.joins);
+                        let masked = self.own.as_ref().map_or(&[][..], |own| own.masked_spans(i));
+                        made = hash_runs(shadow, ranges, masked, self.whole[i], self.joins);
                         &made
                     }
                 };
@@ -263,6 +267,20 @@ impl SyncList {
             passes.finish(host, list, &self.root, &mut self.table.lock().unwrap_or_else(|e| e.into_inner()));
             list.Close()?;
             Ok((list.cast()?, looks))
+        }
+    }
+
+    /// With `VICTORY_SEND_DMA` (`send::dma`): has the drawing queue wait for
+    /// the copy engine's copies of the sends, ahead of the list.
+    ///
+    /// # Safety
+    /// `queue` is the host's drawing queue, drained, and the list's
+    /// `ExecuteCommandLists` comes next on it.
+    pub(super) unsafe fn wait(&self, queue: &ID3D12CommandQueue) -> windows::core::Result<()> {
+        match &self.own {
+            // SAFETY: the caller's.
+            Some(own) => unsafe { own.wait(queue) },
+            None => Ok(()),
         }
     }
 
@@ -282,8 +300,15 @@ impl SyncList {
         // the copies are held here and by the plan.
         let recorded = unsafe { self.record(host, false) };
         match recorded {
-            // SAFETY: a closed list of ours.
-            Ok((list, _)) => unsafe { host.queue.ExecuteCommandLists(&[Some(list)]) },
+            // SAFETY: a closed list of ours; the queue is drained up to
+            // here (this thread runs the jobs in order), so the wait for the
+            // sends' copies (`VICTORY_SEND_DMA`) stands right ahead of it.
+            Ok((list, _)) => unsafe {
+                if let Err(e) = self.wait(&host.queue) {
+                    fail(format_args!("the sends' copies could not be waited for ({e})"));
+                }
+                host.queue.ExecuteCommandLists(&[Some(list)])
+            },
             Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
         }
         #[cfg(feature = "diagnostics")]
