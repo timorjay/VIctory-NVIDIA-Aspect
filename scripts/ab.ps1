@@ -48,7 +48,16 @@ $Out = [IO.Path]::GetFullPath($Out)
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $c = [Globalization.CultureInfo]::InvariantCulture
 
-function Invoke-Git { & git -C $clone @args; if ($LASTEXITCODE) { throw "git $args failed" } }
+# Judged by git's exit code alone: git writes progress ("Preparing worktree") to stderr, which Windows PowerShell 5.1
+# turns into an error that stops the script under 'Stop' once this script's output is redirected (*> file).
+function Invoke-Git {
+    $ErrorActionPreference = 'Continue'
+    # stderr lines go to the console, standard output stays the function's value.
+    & git -C $clone @args 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) { Write-Host "$_" } else { "$_" }
+    }
+    if ($LASTEXITCODE) { throw "git $args failed" }
+}
 
 # The user's cache, which each build's copy starts from.
 Push-Location -LiteralPath $clone
@@ -90,8 +99,14 @@ function Get-Build([string]$ref, [string]$label) {
         Write-Progress -Id 1 -Activity 'A/B' -Status "building $short (a minute or two, once)" -PercentComplete -1
         Push-Location -LiteralPath $dir
         $keptTarget = $env:CARGO_TARGET_DIR; $env:CARGO_TARGET_DIR = $targetDir
-        try { & cargo build --locked --profile diag -p victory --features diagnostics; if ($LASTEXITCODE) { throw "the build of $short failed" } }
-        finally { Pop-Location; if ($null -eq $keptTarget) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue } else { $env:CARGO_TARGET_DIR = $keptTarget } }
+        # (cargo's progress is on stderr: with this script's output redirected, Windows PowerShell 5.1 would take
+        # its first line for an error under 'Stop'.)
+        $ErrorActionPreference = 'Continue'
+        try {
+            & cargo build --locked --profile diag -p victory --features diagnostics 2>&1 | ForEach-Object { Write-Host "$_" }
+            if ($LASTEXITCODE) { throw "the build of $short failed" }
+        }
+        finally { $ErrorActionPreference = 'Stop'; Pop-Location; if ($null -eq $keptTarget) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue } else { $env:CARGO_TARGET_DIR = $keptTarget } }
         Copy-Item -LiteralPath (Join-Path $targetDir 'diag\victory.exe') -Destination $victoryExe
     }
     foreach ($f in 'victory.toml') {
