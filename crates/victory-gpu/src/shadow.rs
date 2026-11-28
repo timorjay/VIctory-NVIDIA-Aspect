@@ -5329,11 +5329,43 @@ const WINDOW: u64 = 4 << 20;
 /// shortcut: the default stays 4 MiB until a run with the memory line's
 /// window counts has shown what the finer grids give; the same memory
 /// asked for with different ranges then lies in more than one window.
+///
+/// Unset, on a PC with under 24 GB of memory ([`small_ram_windows`]): 64 KiB,
+/// with tails.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        grid(kb.or_else(|| small_ram_windows().then_some(64)))
+    })
+}
+
+/// Whether windows are cut finer by default (`VICTORY_WINDOW_KB` 64 and
+/// `VICTORY_WINDOW_TAILS` on unless set): on a PC with under 24 GB of
+/// memory, the line `play-nvidia.ps1` draws for 16 GB PCs. There the memory
+/// the card shares, half the PC's, is what runs out, and windows are most
+/// of it: VIctory-Lite (didgori-1121, after the addendum to the research
+/// report on trustno1-coder/VIctory-NVIDIA) went from 4.79 to 4.08 GB of
+/// shared memory at 64 KiB with tails against 512 KiB, slot windows 2.33 to
+/// 1.66 GB, at the same frame rate and 53 minutes of open world without a
+/// crash (its 512 KiB grid lost the device after 10-13). On 32 GB the
+/// finer grids saved nothing here (1 MiB with tails: 3,003 MB against
+/// 3,032 MB), so they stay off there. Windows are never written by shaders,
+/// and each list brings up to date the copy it bound, so more than one
+/// copy of the same memory stays right ([`tails`]).
+/// `VICTORY_SMALL_RAM_WINDOWS=0` or `1` decides instead.
+fn small_ram_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("VICTORY_SMALL_RAM_WINDOWS").as_deref().map(str::trim) {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => crate::host::total_physical_ram().is_some_and(|total| total < 24 << 30),
+        };
+        if on {
+            tracing::info!("windows of title memory on a 64 KiB grid with tails (under 24 GB of memory; VICTORY_SMALL_RAM_WINDOWS=0: not)");
+        }
+        on
     })
 }
 
@@ -5362,7 +5394,8 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
 /// lower in the cell later makes a longer tail, which every ask from then
 /// on takes, and the shorter one goes when nothing holds it any more.
-/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`. A longer tail is another
+/// shortcut: off unless `VICTORY_WINDOW_TAILS=1` (or on a PC with under 24 GB,
+/// [`small_ram_windows`]). A longer tail is another
 /// host buffer than the shorter one: what was bound to the shorter stays
 /// right only because every list brings up to date the copy it bound
 /// (`draw.rs` keeps a root view's copy with its slot). It pays only
@@ -5371,7 +5404,12 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_WINDOW_TAILS").as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok(_) => false,
+        // Unset: with the finer grid on small PCs ([`small_ram_windows`]).
+        Err(_) => small_ram_windows() && std::env::var_os("VICTORY_WINDOW_KB").is_none(),
+    })
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
