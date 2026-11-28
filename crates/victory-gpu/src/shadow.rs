@@ -2401,6 +2401,10 @@ fn back_piece(
     if differs == 0 {
         return None;
     }
+    if masked_runs() {
+        crate::runs::nonzero_into(mask, runs);
+        return Some((first, n));
+    }
     let mut i = 0;
     while i < n {
         while i < n && mask[i] == 0 {
@@ -2449,6 +2453,9 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    if masked_runs() {
+        return crate::runs::changed(now, was);
+    }
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -2474,6 +2481,17 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         runs.push((first, i - first));
     }
     runs
+}
+
+/// Whether [`changed_runs`] and [`back_piece`]'s runs are found 64 bytes at
+/// a time as one mask of the bytes that differ (`crate::runs`;
+/// `VICTORY_CHANGED_RUNS=1`, off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs). The same runs either way (the test in
+/// `crate::runs`); off, each differing run is walked byte by byte.
+/// RipcuBAN/victory-fork `VICTORY_CHANGED_RUNS`: 3.8 ms less work a frame
+/// on the submitting thread at equal draws.
+fn masked_runs() -> bool {
+    crate::asked!("VICTORY_CHANGED_RUNS")
 }
 
 /// The kernel's page.

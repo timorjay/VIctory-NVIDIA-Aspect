@@ -77,6 +77,8 @@ pub mod replay;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod runs;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
