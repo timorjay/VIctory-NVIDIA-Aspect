@@ -753,6 +753,38 @@ fn short_counted() {
     SHORT_RELEASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// For the frame line (`crate::host::split_line`), when any: per frame,
+/// refreshes that let go of the remap lock after the copy
+/// ([`short_remap_lock`]), texture reads by range and of them those beside
+/// a change of mapping (`crate::watch::scoped_remap`), staging buffers of a
+/// class taken from the kept ones, made, and let go of past the budget, and
+/// the bytes kept (`crate::pool` `classes`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn remap_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let short = SHORT_RELEASED.swap(0, Relaxed);
+    let scoped: [u64; 2] = std::array::from_fn(|i| crate::watch::SCOPED_READS[i].swap(0, Relaxed));
+    let classes: [u64; 3] = std::array::from_fn(|i| crate::pool::CLASS_STATS[i].swap(0, Relaxed));
+    if short == 0 && scoped == [0; 2] && classes == [0; 3] {
+        return;
+    }
+    let f = |n: u64| n as f64 / frames.max(1e-9);
+    tracing::info!(
+        "texture remap and staging, per frame: {:.1} let go of the remap lock after the copy (VICTORY_SHORT_REMAP_LOCK is {}), \
+         {:.1} texture refreshes by range, {:.1} of them beside a change of mapping (VICTORY_TEXTURE_SCOPED_REMAP is {}), \
+         staging buffers of a class {:.1} taken again, {:.1} made, {:.1} let go of, {:.1} MB kept",
+        f(short),
+        if short_remap_lock() { "on" } else { "off" },
+        f(scoped[0]),
+        f(scoped[1]),
+        if crate::watch::scoped_remap() { "on" } else { "off" },
+        f(classes[0]),
+        f(classes[1]),
+        f(classes[2]),
+        crate::pool::class_bytes() as f64 / 1e6,
+    );
+}
+
 /// Since the last frame line, with [`exact_no_wait`] and the runtime
 /// remapping title memory: refreshes read through the kernel without
 /// waiting, reads that found a page away (and waited), write-watched
