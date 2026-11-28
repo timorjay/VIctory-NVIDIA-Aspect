@@ -614,11 +614,20 @@ fn hot_forget(at: usize, len: usize) {
     }
 }
 
-/// The frame line of [`watch_hot`] and [`early_once`], from [`HOTS`] (only
-/// while pages are followed, [`hot_kept`]).
+/// The frame lines of [`guard_hot`] ([`GUARDS_HOT`]), and of [`watch_hot`]
+/// and [`early_once`] from [`HOTS`] (only while pages are followed,
+/// [`hot_kept`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn hot_log(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
+    let longer = GUARDS_HOT.swap(0, Relaxed);
+    if longer != 0 || guard_hot().is_some() {
+        tracing::info!(
+            "guard blocks written again soon after their rest, resting longer: {:.1} a frame (VICTORY_GUARD_HOT is {})",
+            longer as f64 / frames,
+            guard_hot().map_or_else(|| "off".to_owned(), |keep| format!("{} ms", keep.as_secs_f64() * 1e3)),
+        );
+    }
     if !hot_kept() {
         return;
     }
@@ -1478,7 +1487,7 @@ static BESIDE: Bits = Bits::new();
 // by Machad3x (Machad3x/VIctory-nvidia-RTX 3175c5dc9eed2d1ec30fd2dc3a2a21a0b1879425,
 // as ported in its pull request 834 by GRG-DA, 48afe3e8 and fd31efd1: `took`),
 // and on by default as in its pull request 516 (henriazz10, f5bde6b5 and
-// e29efec1). Adapted: no `VICTORY_GUARD_HOT` here (`Opened` has no `hot`),
+// e29efec1). Adapted: `VICTORY_GUARD_HOT` came later ([`guard_hot`]),
 // no soft views (516's `soft_runs` change has nothing to act on), and
 // `guards` keeps this tree's spin (`take_guards`).
 
@@ -1518,12 +1527,14 @@ static TOLD: Bits = Bits::new();
 static ALIASED: Bits = Bits::new();
 
 /// A block a write fault opened without the guards' lock, when, the other
-/// views of its page it told as written ([`TOLD`]), and whether that fault's
-/// own protection change made it writable (`took`).
+/// views of its page it told as written ([`TOLD`]), [`guard_hot`] as the
+/// faulting thread found it, and whether that fault's own protection change
+/// made it writable (`took`).
 struct Opened {
     block: usize,
     at: std::time::Instant,
     others: Vec<usize>,
+    hot: Option<std::time::Duration>,
     /// The fault made the block writable; false when another fault opened it
     /// and it was settled in between, so a newer guard must be kept.
     took: bool,
@@ -1636,7 +1647,7 @@ fn open_unlocked(block: usize) -> bool {
     // After the protection: who settles it may let the block be guarded again.
     {
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        opened.push(Opened { block, at, others, took });
+        opened.push(Opened { block, at, others, hot: guard_hot(), took });
         TO_SETTLE.store(opened.len(), SeqCst);
     }
     #[cfg(feature = "diagnostics")]
@@ -1666,7 +1677,7 @@ fn settle(g: &mut Guards) {
         TO_SETTLE.store(0, SeqCst);
         std::mem::take(&mut *opened)
     };
-    for Opened { block, at, mut others, took } in opened {
+    for Opened { block, at, mut others, hot, took } in opened {
         if !took {
             // Another opener made this block writable and its notes were
             // brought up to date in between, so a guard taken since is still
@@ -1701,7 +1712,7 @@ fn settle(g: &mut Guards) {
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
         }
-        g.opened_at(block, at);
+        g.opened_at(block, at, hot);
         // (Another fault may have told the same views: they are not clean
         // now, and its own block keeps them so, `protect_alias`.)
         for &other in &others {
@@ -2165,7 +2176,63 @@ fn rest() -> std::time::Duration {
 thread_local! {
     /// [`rest`], for what this thread asks.
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// [`guard_hot`], for this thread's faults.
+    static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
+
+/// How long a block the title writes again and again is left open
+/// (`VICTORY_GUARD_HOT=<milliseconds>`; off unless given, 50 when only
+/// `VICTORY_AB` names it, which turns it on and off while the title runs): a
+/// block that a write fault opens within that time after its last rest ended
+/// rests that long.
+///
+/// Ported from trustno1-coder/VIctory-NVIDIA
+/// 71fb27233d6684f456c5611c58ea3292491b6ebf (readmet3xt-lab): there nearly
+/// every block a frame made read-only was written again and faulted, 321 to
+/// 1,017 blocks made read-only and 323 to 331 guard faults a frame in play
+/// (logs coolfox-20261126-155824 and -172435), each fault a change of
+/// protection on a title thread and each guarding one on ours, with the
+/// guards' lock held. Our [`rest`] (`VICTORY_GUARD_REST`, 3 ms, on) caught
+/// 220 of 586 faults a frame (run faults-1); a block written once a frame,
+/// 49 ms here, comes back after any rest of 3 ms and faults every frame.
+/// This one lasts past a frame for the blocks that come back.
+///
+/// A block that rests counts as written at every asking, as for [`rest`],
+/// so nothing is missed: it is copied at each refresh that takes it while it
+/// rests (and its other views are not clean), with no fault and no change of
+/// protection. What it costs is those copies: compare bytes copied a frame
+/// and the guards' faults a frame with it on and off.
+fn guard_hot() -> Option<std::time::Duration> {
+    #[cfg(test)]
+    {
+        let keep = HOT_IN_TEST.get();
+        (!keep.is_zero()).then_some(keep)
+    }
+    #[cfg(not(test))]
+    {
+        // (The switch's bit looked up once: this is asked in write faults.)
+        static HOT: std::sync::OnceLock<(std::time::Duration, Option<u32>)> = std::sync::OnceLock::new();
+        let &(keep, _bit) = HOT.get_or_init(|| {
+            let ms = std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|ms| *ms > 0.0);
+            #[cfg(feature = "diagnostics")]
+            let bit = crate::ab::bit("VICTORY_GUARD_HOT");
+            #[cfg(not(feature = "diagnostics"))]
+            let bit = None;
+            let ms = ms.or(bit.map(|_| 50.0)).unwrap_or(0.0);
+            (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
+        });
+        #[cfg(feature = "diagnostics")]
+        if _bit.is_some_and(|bit| !crate::ab::on(bit)) {
+            return None;
+        }
+        (!keep.is_zero()).then_some(keep)
+    }
+}
+
+/// Diagnostics: blocks opened again soon enough after a rest to rest longer
+/// ([`guard_hot`]), since the last line ([`hot_log`]).
+#[cfg(feature = "diagnostics")]
+static GUARDS_HOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct Guards {
     /// Blocks we made read-only.
@@ -2191,8 +2258,9 @@ struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     aliased: Blocks,
-    /// Blocks opened by a write fault, and when ([`rest`]).
-    opened: std::collections::HashMap<usize, std::time::Instant, std::hash::BuildHasherDefault<PageHash>>,
+    /// Blocks opened by a write fault, when ([`rest`]), and how long they
+    /// rest for being written again and again ([`guard_hot`]; zero if not).
+    opened: std::collections::HashMap<usize, (std::time::Instant, std::time::Duration), std::hash::BuildHasherDefault<PageHash>>,
 }
 
 impl Guards {
@@ -2202,26 +2270,38 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        !rest.is_zero() && self.opened.get(&block).is_some_and(|at| at.elapsed() < rest)
+        self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot))
     }
 
     /// A write fault opened `block`.
     fn opened(&mut self, block: usize) {
-        self.opened_at(block, std::time::Instant::now());
+        self.opened_at(block, std::time::Instant::now(), guard_hot());
     }
 
     /// A write fault opened `block` at `at` (one that took no lock is noted
-    /// when it is settled, [`settle`]).
-    fn opened_at(&mut self, block: usize, at: std::time::Instant) {
+    /// when it is settled, [`settle`]); `hot`, as the faulting thread found
+    /// [`guard_hot`].
+    fn opened_at(&mut self, block: usize, at: std::time::Instant, hot: Option<std::time::Duration>) {
         const MANY: usize = 1 << 13;
         if self.opened.len() >= MANY {
-            self.opened.retain(|_, at| at.elapsed().as_millis() < 50);
+            self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(std::time::Duration::from_millis(50)));
             if self.opened.len() >= MANY {
                 self.opened.clear();
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        self.opened.insert(block, at);
+        // Opened again within that time after its last rest ended: it rests
+        // that long now.
+        let hot = hot
+            .filter(|&keep| {
+                self.opened.get(&block).is_some_and(|&(before, rested)| at.saturating_duration_since(before) < rested.max(rest()) + keep)
+            })
+            .unwrap_or_default();
+        #[cfg(feature = "diagnostics")]
+        if !hot.is_zero() {
+            GUARDS_HOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.opened.insert(block, (at, hot));
     }
 
     /// `block`'s page is guarded together with its other views ([`ALIASED`]
@@ -3455,9 +3535,14 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     for block in foreign {
         g.foreign.remove(&block);
     }
-    let aliased: Vec<usize> = g.aliased.range(range).collect();
+    let aliased: Vec<usize> = g.aliased.range(range.clone()).collect();
     for block in aliased {
         g.unalias(block);
+    }
+    // What the title wrote again and again there was another page
+    // ([`guard_hot`]).
+    if guard_hot().is_some() || cfg!(test) {
+        g.opened.retain(|block, (_, hot)| hot.is_zero() || !range.contains(block));
     }
     g
 }
@@ -4618,6 +4703,46 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// A block written again soon after it rested ([`guard_hot`]) rests
+    /// longer: no fault for its writes meanwhile, told as written at each
+    /// asking, at every view, and guarded again when that is over
+    /// (trustno1-coder/VIctory-NVIDIA 71fb272's test).
+    #[test]
+    fn a_block_written_again_and_again_rests_longer() {
+        const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
+        let (section, one, two) = two_views(BLOCK);
+        let page = |view: usize| view / PAGE;
+        HOT_IN_TEST.set(KEEP);
+        for view in [one, two, one, two] {
+            assert!(writes(view, view + BLOCK, true).is_some());
+        }
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+        // (Not opened lately as far as the guards know: another test's
+        // memory may have been at the address.)
+        guards().opened.remove(&(two / BLOCK));
+        // SAFETY (all): a view, opened by the handler.
+        unsafe { ((two + 8) as *mut u8).write(1) };
+        // The first time: guarded again at the next asking (no rest here).
+        assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
+        assert!(!writable(two));
+        // Written again: it rests.
+        unsafe { ((two + 8) as *mut u8).write(2) };
+        for _ in 0..3 {
+            assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
+            assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "the other view is not clean while it rests");
+            assert!(writable(two) && !writable(one), "no fault for the next write");
+            unsafe { ((two + 8) as *mut u8).write(3) };
+        }
+        std::thread::sleep(KEEP + std::time::Duration::from_millis(50));
+        HOT_IN_TEST.set(std::time::Duration::ZERO);
+        assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
+        assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+        assert!(!writable(two) && !writable(one));
+        assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+        drop_views(section, &[one, two], BLOCK);
+    }
+
     /// What is put in beside a guard is told at every view, once, and the
     /// block stays read-only; until it has had its share.
     #[test]
@@ -5030,7 +5155,7 @@ mod tests {
         unsafe { windows_sys::Win32::System::Memory::VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old) };
         {
             let mut opened = OPENED.lock().unwrap();
-            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], took: true });
+            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: true });
             TO_SETTLE.store(opened.len(), SeqCst);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -5076,7 +5201,7 @@ mod tests {
         PUBLISHED.clear(block(two));
         {
             let mut opened = OPENED.lock().unwrap();
-            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], took: false });
+            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: false });
             TO_SETTLE.store(opened.len(), std::sync::atomic::Ordering::SeqCst);
             // Still holding the queue: another test's thread that takes the
             // guards' lock meanwhile settles it, but only after these.
