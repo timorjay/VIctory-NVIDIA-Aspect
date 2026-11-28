@@ -60,7 +60,16 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// The container's bytes, until its translation is made
+    /// ([`Shader::translated`]): nothing else reads them after that unless
+    /// [`keeps_containers`].
+    container: Mutex<Option<Vec<u8>>>,
+    /// The container's size, for the log.
+    size: usize,
+    /// Whether it is a stage of the ray-tracing structure builder
+    /// ([`of_builder`]), worked out before the container is let go.
+    #[cfg(windows)]
+    builder: OnceLock<bool>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -78,7 +87,8 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code. A container is let go once its
+/// translation is made ([`Shader::translated`]); translations are kept.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
@@ -113,7 +123,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Mutex::new(Some(bytes.to_vec())),
+                size: bytes.len(),
+                #[cfg(windows)]
+                builder: OnceLock::new(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -147,14 +160,22 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                // Worked out while the container is here: it goes below.
+                self.of_builder();
+                let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(bytes) = container.as_deref() else {
+                    // (Only taken here, once the translation is made.)
+                    tracing::warn!(stage = self.stage, hash = %self.hash, "shader container let go before its translation");
+                    return None;
+                };
+                let done = translate(bytes);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), bytes);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -178,6 +199,15 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
+                // Translated or not (a failed translation is not tried
+                // again), the container is read no more: let go, unless a
+                // switch that reads it later is on. About a fifth of the
+                // title's containers are ever translated; the others stay.
+                if !keeps_containers() {
+                    *container = None;
+                    KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[1].fetch_sub(self.size as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 done.ok()
             })
             .as_ref()
@@ -189,10 +219,42 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        let c = Container::parse(container.as_deref()?).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
+
+    /// Whether it is a compute stage of the ray-tracing structure builder:
+    /// a program with a spilled user-data table. Worked out once.
+    fn of_builder(&self) -> bool {
+        use victory_shader::{Container, FourCC};
+        *self.builder.get_or_init(|| {
+            if self.stage != "compute" {
+                return false;
+            }
+            let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(Ok(c)) = container.as_deref().map(Container::parse) else {
+                return false;
+            };
+            c.part(FourCC::DXIL)
+                .and_then(|part| victory_shader::native_programs(part.data).ok())
+                .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+        })
+    }
+
+    /// The container's bytes, while they are kept.
+    pub(crate) fn container(&self) -> Option<Vec<u8>> {
+        self.container.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Whether containers are kept after their translation, for what reads
+/// them later: the pipeline book (`VICTORY_PIPELINE_BOOK=1`) and picked
+/// writes (`VICTORY_PICKED_WRITES`).
+#[cfg(windows)]
+fn keeps_containers() -> bool {
+    known::on() || crate::picked::on()
 }
 
 #[cfg(windows)]
@@ -277,17 +339,8 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use victory_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    shader.of_builder()
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -447,7 +500,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.size, hash = %shader.hash, "first bind");
     }
 }
 
@@ -861,7 +914,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container().unwrap_or_default()))
             .collect()
     }
 
