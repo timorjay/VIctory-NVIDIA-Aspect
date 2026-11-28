@@ -2209,6 +2209,9 @@ struct CardWork {
     taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
+    /// With [`card_table`]: the passes' command signature and record
+    /// buffers.
+    table: card_table::Tables,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -2325,17 +2328,12 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
 unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
-    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-    let mut done = 0;
-    while done < span.pieces {
-        let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+    for (constants, n) in card_table::parts(span, size, at, mode) {
         // SAFETY: the caller's.
         unsafe {
             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
-        done += n;
     }
 }
 
@@ -4006,6 +4004,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod card_table;
 pub(crate) mod indirects;
 mod lazy;
 #[cfg(feature = "diagnostics")]
@@ -4564,6 +4563,7 @@ impl Host {
                 fetched_big: 0,
                 taken: 0,
                 out: 0,
+                table: card_table::Tables::default(),
             })
         }
     }
@@ -4683,6 +4683,7 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    let mut passes = card_table::Passes::new(card_table::on());
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
@@ -4693,8 +4694,7 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        passes.bind(list, &shadow.buffer, &before);
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -4721,9 +4721,10 @@ impl Host {
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                            passes.pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    passes.finish(self, list, &work.root, &mut work.table);
                     list.Close()?;
                     // Behind every submission handed over (`sender`).
                     sender::drain();
@@ -4884,20 +4885,21 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    let mut passes = card_table::Passes::new(card_table::on());
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        passes.bind(list, &r.shadow.buffer, &before);
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.
                         // `lazy`'s keep what they find: a piece left out
                         // keeps its old hashes, one compared takes new ones.)
                         let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
-                        card_pass(list, &r.span, size as u32, r.at, mode);
+                        passes.pass(list, &r.span, size as u32, r.at, mode);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    passes.finish(self, list, &work.root, &mut work.table);
                     list.Close()?;
                     list.cast()
                 })()
@@ -8054,6 +8056,7 @@ fn split_line(frames: f64) {
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
     lazy::line(frames);
+    card_table::line(frames);
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
