@@ -1529,10 +1529,11 @@ fn budget_pack() -> bool {
 }
 
 impl BudgetSlot {
-    /// A free slot, from a slab with one or a new slab.
-    fn take() -> Option<BudgetSlot> {
+    /// A free slot, from a slab with one or a new slab (`packed`), or a
+    /// buffer of its own.
+    fn take(packed: bool) -> Option<BudgetSlot> {
         let host = host()?;
-        if !budget_pack() {
+        if !packed || !budget_pack() {
             let (buffer, data) = host.shared_buffer(BUDGET_BYTES)?;
             return Some(BudgetSlot { buffer, offset: 0, data: data as usize, slab: None });
         }
@@ -7625,9 +7626,14 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let slot = self.budget.get_or_init(BudgetSlot::take).as_ref()?;
-        let (buffer, data) = (&slot.buffer, slot.data);
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        // A slab's slots are written by the card one way only: copies at the
+        // lists' close where lists have a card budget, the clamp's atomics
+        // where none has. A list without one where the others have one
+        // (its card budget could not be made) has a buffer of its own.
+        let packed = card.is_some() || !card_budget();
+        let slot = self.budget.get_or_init(|| BudgetSlot::take(packed)).as_ref()?;
+        let (buffer, data) = (&slot.buffer, slot.data);
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
