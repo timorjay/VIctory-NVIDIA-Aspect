@@ -26,6 +26,9 @@ the texture pool's rule by its tests, run on their own. Each has a switch back.
 | `eb6b750` | The title can be told its own memory as what it uses (victory-tapin: an 8 GB card over budget 0 of 292 s, against 155 of 272) | | `VICTORY_XMEM_USED=title` (off) |
 | `314198c` | Idle lists of the card copies' sync and check pools past eight go after 30 s | the PC's memory of their allocators | |
 | `2692ac1` | An idle host list in the pool gets a fresh allocator once its allocator is 30 s old (a few a recycle) | the PC's memory of idle lists' allocators | with `VICTORY_ALLOCATOR_TRIM_S` |
+| `57020f8` | Shader containers that waited a minute untranslated (about four in five) are packed (zlib) on a background thread; a translation unpacks first | the untranslated containers less their packed size | `VICTORY_SHADER_PACK` (on) |
+| `70fead9` | A translation's code is packed while no pipeline has asked for it in a minute; a pipeline made later unpacks it (the same bytes) | the idle translations less their packed size | `VICTORY_SHADER_PACK` (on) |
+| `d467059` | A host pipeline's state summary is made in diagnostics builds only | some 250 bytes a pipeline | |
 
 A review of the riskier commits of the second and third passes (read only)
 found no use of memory the card may still read and no lock taken out of

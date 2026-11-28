@@ -257,7 +257,9 @@ Also in, on by default:
     after a minute (`VICTORY_TEXTURE_BLOCK_IDLE_S`, 0: kept); PCs with under
     24 GB get 64 KiB windows with tails (`VICTORY_SMALL_RAM_WINDOWS=0`: not);
     lists' indirect-argument and batch buffers are trimmed with their
-    allocators.
+    allocators; shader containers waiting untranslated, and translations no
+    pipeline asked for in a minute, are packed on a background thread
+    (`VICTORY_SHADER_PACK=0`: not).
 
 Also in, off by default:
 
