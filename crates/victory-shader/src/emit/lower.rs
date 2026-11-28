@@ -4164,10 +4164,12 @@ impl<'a> Lower<'a> {
         self.s.m.store(e, ptr, zero);
         self.group_sync(e);
         // Each host wave takes a run of console threads: a full wave `w` of them from the low
-        // half of the counter; a partial one (the group's last, not a multiple of the wave)
-        // counts its lanes in the high half, placed after all the full waves. A lane's thread
-        // is the run's base plus its rank among the active lanes (VIctory, ported by
-        // regiumlepidi as 854f57f; by hand here).
+        // half of the counter, counted up from 0; a partial one counts its lanes in the high
+        // half and takes its run from the top of the group down, so that any number of partial
+        // waves (a 2-D tiling can leave several, in a group that is a multiple of the wave) and
+        // the full ones share out the group's threads exactly. A lane's thread is the run's
+        // base plus its rank among the active lanes (VIctory, ported by regiumlepidi as
+        // 854f57f; by hand here, the partial waves' place from the top as a review found).
         let one = self.s.m.i32(1);
         let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
         let count = self.s.op(e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
@@ -4185,8 +4187,9 @@ impl<'a> Lower<'a> {
         let low_mask = self.s.m.i32(0xffff);
         let low = self.s.m.bin(e, Bin::And, found, low_mask);
         let past = self.s.m.bin(e, Bin::LShr, found, sixteen);
-        let blocks = self.s.m.i32(group / w * w);
-        let tail = self.s.m.bin(e, Bin::Add, blocks, past);
+        let kg = self.s.m.i32(group);
+        let taken = self.s.m.bin(e, Bin::Add, past, count);
+        let tail = self.s.m.bin(e, Bin::Sub, kg, taken);
         let base = self.s.m.select(e, full, low, tail);
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
