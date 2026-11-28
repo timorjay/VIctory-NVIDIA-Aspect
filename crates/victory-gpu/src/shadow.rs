@@ -5407,15 +5407,6 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.masks.lock().unwrap_or_else(|e| e.into_inner()).taken_as(sent_as))
     }
 
-    /// [`Shadow::card_masks_of`] as ranges of the copy, for its pieces to be
-    /// hashed again after the store.
-    pub(crate) fn card_masked_spans(&self, sent_as: u64) -> Vec<(usize, usize)> {
-        if !crate::masked::EVER.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        self.card.as_ref().map_or_else(Vec::new, |c| c.masks.lock().unwrap_or_else(|e| e.into_inner()).taken_spans(sent_as))
-    }
-
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {

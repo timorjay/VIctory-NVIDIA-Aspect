@@ -184,13 +184,6 @@ impl Masks {
         self.sent.iter().filter(|s| s.0 == sent_as).flat_map(|s| s.1.iter().cloned()).collect()
     }
 
-    /// The offsets of the copy that [`Masks::taken_as`] spans, a range for
-    /// each mask.
-    pub(crate) fn taken_spans(&self, sent_as: u64) -> Vec<(usize, usize)> {
-        let pages = self.sent.iter().filter(|s| s.0 == sent_as).flat_map(|s| s.1.iter());
-        pages.map(|p| (p.at, p.at + 4 * p.words as usize)).collect()
-    }
-
     /// Adds to `out` the offsets in `[from, to)` that a fetch which ran
     /// behind the sends up to `fetched_after` may hold the card's old words
     /// at: those of masks not taken, and of masks taken by later sends.
@@ -278,7 +271,6 @@ mod tests {
         assert!(masks.dirty.is_empty());
         assert_eq!(masks.taken_as(5), [one(0)], "what the send takes them by");
         assert!(masks.taken_as(4).is_empty());
-        assert_eq!(masks.taken_spans(5), [(0, 4)]);
         assert_eq!(near(&masks, 4), [(0, 4)], "taken by a send after the fetch");
         assert!(near(&masks, 5).is_empty(), "the fetch ran behind the send");
         masks.put(vec![one(8)]);

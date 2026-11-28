@@ -26,6 +26,11 @@
 //! off, a job is run at once on the caller's thread, after [`drain`]: a job
 //! never overtakes one handed over while it was on (`VICTORY_AB`).
 //!
+//! With `VICTORY_CARD_RECORD_SEND` ([`card_rec`]) the thread also records
+//! lists of ours: a [`Job::Card`] records and sends the sync list of copies
+//! in the card's memory, handed over ahead of its submission's [`Lists`],
+//! and a [`Lists`] may carry its compare, recorded before its calls.
+//!
 //! Research 2026-11-28, `docs/cpu-research.md`. Not run in the title yet.
 
 use super::*;
@@ -40,6 +45,9 @@ pub(super) struct Lists {
     pub(super) calls: Vec<Vec<Option<ID3D12CommandList>>>,
     /// The host fence's value signalled behind them.
     pub(super) value: u64,
+    /// The compare among `calls`, to be recorded before they go to the
+    /// queue ([`card_rec`]).
+    pub(super) record: Option<card_rec::CheckList>,
     /// When the sending began, and the stamp slot, for the timeline.
     #[cfg(feature = "diagnostics")]
     pub(super) sending: u64,
@@ -50,6 +58,15 @@ pub(super) struct Lists {
 impl Lists {
     /// Puts the lists on the queue and signals the fence behind them.
     fn run(self, host: &Host) {
+        if let Some(check) = &self.record
+            && let Err(e) = check.record(host)
+        {
+            // Nothing of the submission goes; its value is signalled all
+            // the same, for whoever waits for it, and the run ends.
+            // SAFETY: the host's queue and fence.
+            let _ = unsafe { host.queue.Signal(&host.fence, self.value) };
+            fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})"));
+        }
         // SAFETY: closed lists; the fence is the host's.
         let signalled = unsafe {
             for call in &self.calls {
@@ -71,10 +88,34 @@ pub(super) fn run_on(host: &Host, job: Lists) {
     job.run(host);
 }
 
+/// What the thread is handed, in order.
+enum Job {
+    /// A late submission's calls.
+    Lists(Lists),
+    /// A sync list of copies in the card's memory to record and put on the
+    /// queue ([`card_rec`]).
+    Card(card_rec::SyncList),
+}
+
+impl Job {
+    fn run(self, host: &Host) {
+        match self {
+            Job::Lists(job) => {
+                let _sending = crate::timeline::span("sending a submission (VICTORY_SEND_THREAD)");
+                job.run(host);
+            }
+            Job::Card(job) => {
+                let _recording = crate::timeline::span("copies in the card's memory: the list (VICTORY_CARD_RECORD_SEND)");
+                job.run(host);
+            }
+        }
+    }
+}
+
 /// What is handed over and not on the queue yet.
 #[derive(Default)]
 struct Sends {
-    jobs: VecDeque<Lists>,
+    jobs: VecDeque<Job>,
     /// The thread is running one.
     busy: bool,
 }
@@ -119,6 +160,25 @@ pub(super) fn send(host: &'static Host, job: Lists) {
     }
     #[cfg(feature = "diagnostics")]
     STATS[0].fetch_add(1, Ordering::Relaxed);
+    hand(Job::Lists(job));
+}
+
+/// Records a sync list of copies in the card's memory and puts it on the
+/// queue: by the thread with [`on`], ahead of whatever is handed over after
+/// it, else at once (behind whatever was handed over before).
+pub(super) fn send_card(host: &'static Host, job: card_rec::SyncList) {
+    if !on() || !started() {
+        drain();
+        card_rec::counted(true);
+        job.run(host);
+        return;
+    }
+    card_rec::counted(false);
+    hand(Job::Card(job));
+}
+
+/// Hands `job` to the thread.
+fn hand(job: Job) {
     OPEN.fetch_add(1, Ordering::AcqRel);
     let mut sends = SENDS.0.lock().unwrap_or_else(|e| e.into_inner());
     sends.jobs.push_back(job);
@@ -178,7 +238,6 @@ fn serve(host: &'static Host) {
                     sends = SENDS.1.wait(sends).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let _sending = crate::timeline::span("sending a submission (VICTORY_SEND_THREAD)");
             job.run(host);
             let mut sends = SENDS.0.lock().unwrap_or_else(|e| e.into_inner());
             sends.busy = false;

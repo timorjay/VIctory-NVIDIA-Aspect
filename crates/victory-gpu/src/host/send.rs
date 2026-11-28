@@ -270,6 +270,9 @@ pub(super) struct Own {
     /// With [`dma`]: the value of the copy engine's fence behind the copies
     /// of the runs, which the drawing queue waits for.
     copied: Option<u64>,
+    /// Per copy, the ranges of its masked pages ([`crate::masked`]), for
+    /// their pieces to be hashed again.
+    masked: Vec<Vec<(usize, usize)>>,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -464,7 +467,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies: plan.copies, copied })
+    let masked = masked.iter().map(|pages| pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize)).collect()).collect();
+    Some(Own { memory, copies: plan.copies, copied, masked })
 }
 
 /// Whether the runs go from the copies' CPU sides into the submission's
@@ -745,8 +749,10 @@ mod engine {
 
 impl Own {
     /// Records the sends into `list`; the copies that `looked` says are in
-    /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// `COPY_DEST`, the others in the common state. Those with a "before"
+    /// (`hashed`, by their place in `dirty`: as the plan found them, when
+    /// the list is recorded later, `card_rec`) are left readable by compute
+    /// shaders.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -756,6 +762,7 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
+        hashed: impl Fn(usize) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -766,7 +773,7 @@ impl Own {
             (Some(_), Some(card)) => card,
             _ => &self.memory.buffer,
         };
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        for (i, ((shadow, _), copy)) in dirty.iter().zip(&self.copies).enumerate() {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, runs, from, n as u64) };
@@ -778,9 +785,8 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
-                && hashed
+                && hashed(i)
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0 || copy.masked.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
@@ -852,6 +858,11 @@ impl Own {
             Some(value) => unsafe { engine::queue_wait(queue, value) },
             None => Ok(()),
         }
+    }
+
+    /// The ranges of the masked pages of copy `i` of `dirty`.
+    pub(super) fn masked_spans(&self, i: usize) -> &[(usize, usize)] {
+        self.masked.get(i).map_or(&[], Vec::as_slice)
     }
 
     /// The memory, to be kept until the submission has run.

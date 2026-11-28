@@ -68,6 +68,11 @@ pub(super) struct Tables {
     buffers: Vec<(usize, ID3D12Resource, *mut u8, usize)>,
 }
 
+// SAFETY: D3D12 objects (free-threaded) and persistent mappings, used under
+// the lock `CardWork` keeps them in (lists recorded on the send thread too,
+// `card_rec`).
+unsafe impl Send for Tables {}
+
 impl Tables {
     /// The command signature, made the first time.
     fn signature(&mut self, device: &ID3D12Device, root: &ID3D12RootSignature) -> Option<&ID3D12CommandSignature> {
