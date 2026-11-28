@@ -246,10 +246,11 @@ Also in, on by default:
     translated shader containers, oversized fetch buffers and list tables;
     pipelines share equal graphics states; a submitted list gets its next
     host list at its reset (`VICTORY_LIST_AT_RESET=0`: at once, as before).
-  - memory, second pass, after a research report on trustno1-coder's tree (not
-    measured in game yet; [CHANGES.md](../CHANGES.md)): host lists' command
-    allocators are made again at a reset once 30 s old
-    (`VICTORY_ALLOCATOR_TRIM_S`, 0: never); a full scratch pool lets its oldest
+  - memory, second pass, after a research report on trustno1-coder's tree
+    ([CHANGES.md](../CHANGES.md)): host lists' command allocators are made
+    again at a reset once 30 s old (`VICTORY_ALLOCATOR_TRIM_S`, 0: never;
+    about 250 MB less of the PC's memory for about 0.5 fps on an RTX 5070
+    with 31 GB); a full scratch pool lets its oldest
     chunks go (`VICTORY_SCRATCH_EVICT=0`: as before) and PCs with 32 GB or
     less keep 128 MiB of spare scratch (`VICTORY_LIMITED_RAM`); indirect
     budgets share 64 KiB slabs (`VICTORY_BUDGET_PACK=0`); commit headroom
@@ -258,15 +259,15 @@ Also in, on by default:
     (`VICTORY_PIPELINE_COMMIT_GATE=0`); at the commit limit the title's commit
     is tried again after the layer lets go of its spare memory; the log warns
     of a missing or small page file.
-  - memory, third pass (not measured in game yet): a texture's staging memory
+  - memory, third pass (with the second, about 180 MB less texture staging
+    and some card memory, at no fps cost apart from the allocator trim, on an
+    RTX 5070 with 31 GB): a texture's staging memory
     goes once the texture has not changed for 10 s, 60 s over 8 MB
     (`VICTORY_STAGING_QUIET_S`, 0: kept while sampled); empty texture blocks past those made ahead go
     after a minute (`VICTORY_TEXTURE_BLOCK_IDLE_S`, 0: kept); PCs with under
     24 GB get 64 KiB windows with tails (`VICTORY_SMALL_RAM_WINDOWS=0`: not);
     lists' indirect-argument and batch buffers are trimmed with their
-    allocators; shader containers waiting untranslated, and translations no
-    pipeline asked for in a minute, are packed on a background thread
-    (`VICTORY_SHADER_PACK=0`: not); over the card's line, dead
+    allocators; over the card's line, dead
     render-target copies go before live textures (`VICTORY_DEAD_TARGETS=0`:
     not).
 

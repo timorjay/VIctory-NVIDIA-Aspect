@@ -8,6 +8,37 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## The RAM and VRAM branch, measured and merged (2026-11-28)
+
+The three RAM passes below were made without a Windows PC. Measured here
+before the merge (RTX 5070, Ryzen 7 7700, 31 GB, Windows 10 19044, Series S
+1080p, warm cache, `scripts/ab.ps1`, 3 pairs of 300 s runs against `main`,
+`VICTORY_PIPELINE_BOOK=0` on both sides):
+
+| Build | fps against main (95% interval) | Private memory | Card memory |
+|---|---|---|---|
+| The branch as it came | -1.1 (-1.8 to -0.4) | no measurable change | no measurable change |
+| The branch, `VICTORY_SHADER_PACK=0` | -0.7 (-1.2 to -0.2), about 0.2 of it main's CPU commits | -373 MB | -327 MB |
+| Merged, packing and allocator trim off | +0.1 (-0.3 to 0.5) | about -140 MB (runs vary by 300 MB) | about -80 MB |
+| `main` as merged (`30e7d5d`: packing removed, trim on), against `4d19562` | -0.5 (-1.5 to 0.6); preparing +0.7 ms (0.2 to 1.3) | +80 MB (-7 to 167): no saving measured | no change measured |
+
+Two changes made every allocation of the process slower after them, mostly
+on the submitting thread: they free and remake many blocks past the
+low-fragmentation heap's sizes, and the holes stay on the process heap's free
+list. Shader packing (`57020f8`, `70fead9`, `5f815e4`) is removed in
+`30e7d5d`: it gave back about 80 MB and cost about 1.1 fps. Allocator trim
+(`e0b654f`, `2692ac1`, `0abdae3`) stays on: about 250 MB of the PC's memory
+for about 0.5 fps here; `VICTORY_ALLOCATOR_TRIM_S=0` turns it off.
+
+What the rest gave here: texture staging 107-180 MB less (staging release),
+card memory less by the idle texture blocks and lists' indirect buffers in
+some runs. The total of private memory varies by about 300 MB from launch to
+launch, more than these savings, and in the last A/B it showed none; the
+allocator trim's 250 MB showed in one A/B and not in the other. Not
+tried here: the defaults for PCs under 24 GB, the small shared memory
+defaults and the commit-limit changes, which act only on smaller or fuller
+PCs. No errors, device losses or warnings that only one build logs.
+
 ## A CPU pass: write faults without the guards' lock (2026-11-28)
 
 The second round of the CPU list (`target/reports/cpu-list-2026-11-28.md`,
@@ -67,8 +98,8 @@ the texture pool's rule by its tests, run on their own. Each has a switch back.
 | `eb6b750` | The title can be told its own memory as what it uses (victory-tapin: an 8 GB card over budget 0 of 292 s, against 155 of 272) | | `VICTORY_XMEM_USED=title` (off) |
 | `314198c` | Idle lists of the card copies' sync and check pools past eight go after 30 s | the PC's memory of their allocators | |
 | `2692ac1` | An idle host list in the pool gets a fresh allocator once its allocator is 30 s old (a few a recycle) | the PC's memory of idle lists' allocators | with `VICTORY_ALLOCATOR_TRIM_S` |
-| `57020f8` | Shader containers that waited a minute untranslated (about four in five) are packed (zlib) on a background thread; a translation unpacks first | the untranslated containers less their packed size | `VICTORY_SHADER_PACK` (on) |
-| `70fead9` | A translation's code is packed while no pipeline has asked for it in a minute; a pipeline made later unpacks it (the same bytes) | the idle translations less their packed size | `VICTORY_SHADER_PACK` (on) |
+| `57020f8` | Shader containers that waited a minute untranslated (about four in five) are packed (zlib) on a background thread; a translation unpacks first | the untranslated containers less their packed size | removed in `30e7d5d` (it slowed the process heap) |
+| `70fead9` | A translation's code is packed while no pipeline has asked for it in a minute; a pipeline made later unpacks it (the same bytes) | the idle translations less their packed size | removed in `30e7d5d` |
 | `d467059` | A host pipeline's state summary is made in diagnostics builds only | some 250 bytes a pipeline | |
 | `6126e09` | Over the card's line, render-target copies that are dead (placed, title memory unmapped, unused 30 s, held by nothing) go before live textures are evicted | the card's memory of dead targets (run 197: targets 2,319 to 3,075 MB, never shrinking) | `VICTORY_DEAD_TARGETS` (on) |
 
