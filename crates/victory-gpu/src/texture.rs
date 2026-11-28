@@ -113,6 +113,32 @@ struct Last {
     turn_hashed: u64,
 }
 
+/// How many frames apart a guarded texture the guard saw no write to is
+/// hashed, by turns (`VICTORY_TEXTURE_HASH_EVERY`, 8; with `VICTORY_AB`
+/// naming it, 64 or the variable's value, and 8 while the title runs).
+///
+/// The hash finds what the guard cannot see: a write to the same pages
+/// through another view. Every 8th frame such a change shows within 8
+/// frames; every 64th, within 64 (about 3 s at 20 fps). VIctory-lap went to
+/// 64 (hashed bytes 37 -> 4 MB a frame, 20.7 -> 21.0-21.9 fps); here
+/// [`turn_once`] already cut the turn hashes to about 7.5 MB a frame, so less
+/// is to be had (research 2026-11-28, `docs/cpu-research.md`).
+fn hash_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).max(1)
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_HASH_EVERY") {
+        return match (on, every) {
+            (false, _) => 8,
+            (true, 8) => 64,
+            (true, every) => every,
+        };
+    }
+    every
+}
+
 /// Whether a guarded texture the guard saw no write to is hashed on its turn
 /// once that frame, not at every refresh of it that frame
 /// (`VICTORY_TURN_ONCE=0`: at every one, as before; also by `VICTORY_AB`).
@@ -1315,13 +1341,12 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every());
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
