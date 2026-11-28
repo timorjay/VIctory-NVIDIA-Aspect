@@ -107,6 +107,8 @@ fn build() -> [u8; 32] {
             "VICTORY_EARLY_DEPTH",
             // trustno1-coder/VIctory-NVIDIA 89cfae29: no meetings where LDS order does not count.
             "VICTORY_WAVE_MEETINGS_LEAN",
+            // stellarr-studio/kelvaroq 0041: mesh shaders declare the launch stage's payload.
+            "VICTORY_MESH_LAUNCH",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

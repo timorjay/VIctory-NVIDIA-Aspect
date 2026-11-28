@@ -1,4 +1,4 @@
-//! A DXIL vertex, pixel, compute or mesh shader under construction: the module,
+//! A DXIL vertex, pixel, compute, mesh or amplification shader under construction: the module,
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
@@ -12,6 +12,26 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// The bytes of payload a translated mesh shader declares, and never reads,
+/// with [`mesh_launch`]: the host puts an amplification shader of its own
+/// in front of it ([`super::launch_stage`]), whose payload must have the
+/// size the mesh shader declares.
+pub const MESH_PAYLOAD_BYTES: u32 = 4;
+/// Where the host's amplification shader ([`super::launch_stage`]) is
+/// bound: `b0`, `t0` and `u0` in this space, which no translated shader
+/// uses.
+pub const LAUNCH_SPACE: u32 = 9;
+
+/// Whether mesh draws are launched by an amplification shader of the
+/// host's (`VICTORY_MESH_LAUNCH=1`; off by default): then every translated
+/// mesh shader declares [`MESH_PAYLOAD_BYTES`] of payload. Read once, by
+/// the host and the translator alike: the translations differ with it, so
+/// the shader cache keys it (`victory-gpu`'s `shader_cache`), and it cannot
+/// change while the title runs.
+pub fn mesh_launch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_LAUNCH").is_some_and(|v| v != "0"))
+}
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -226,6 +246,15 @@ pub(crate) struct Shader {
     pub mesh: Option<Mesh>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
+    /// An amplification shader (the host's launch stage, `launch.rs`) whose
+    /// payload has this many bytes; `threads` is its thread-group size.
+    pub amplification: Option<u32>,
+    /// The register space of the root CBVs, SRVs and UAVs
+    /// ([`ROOT_CBV_SPACE`], or [`LAUNCH_SPACE`] for the launch stage).
+    pub root_space: u32,
+    /// The bytes the root CBVs are declared with (64 KiB; the launch
+    /// stage's is one root constant).
+    pub root_cbv_bytes: u32,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
@@ -289,6 +318,9 @@ impl Shader {
             prims: Vec::new(),
             mesh: None,
             geometry: None,
+            amplification: None,
+            root_space: ROOT_CBV_SPACE,
+            root_cbv_bytes: 65536,
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
@@ -370,7 +402,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
+        let bind = [r, r, self.m.i32(self.root_space), self.m.i8(2)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -382,7 +414,7 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 13, 65536);
+        let h = self.annotate(block, h, 13, self.root_cbv_bytes);
         self.root_cbvs.push((slot, h));
         h
     }
@@ -393,7 +425,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = [r, r, self.m.i32(self.root_space), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -418,7 +450,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
+        let bind = [r, r, self.m.i32(self.root_space), self.m.i8(1)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -633,7 +665,8 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
-            let blob = self.m.array(16384, self.t.i32);
+            let (space, cbv_bytes) = (self.root_space, self.root_cbv_bytes);
+            let blob = self.m.array(cbv_bytes / 4, self.t.i32);
             let ty = self.m.named_struct("RootCbv", vec![blob]);
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
@@ -642,16 +675,16 @@ impl Shader {
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
                     Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                    Some(i32c(&mut self, space)),
                     Some(i32c(&mut self, u32::from(slot))),
                     Some(i32c(&mut self, 1)),
-                    Some(i32c(&mut self, 65536)),
+                    Some(i32c(&mut self, cbv_bytes)),
                     None,
                 ];
                 cbv_list.push(Some(self.m.md_node(ops)));
                 bindings.push(Binding {
                     kind: 2,
-                    space: ROOT_CBV_SPACE,
+                    space,
                     register: u32::from(slot),
                     dxil_kind: 13,
                 });
@@ -672,7 +705,7 @@ impl Shader {
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, space)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
@@ -682,7 +715,7 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
-                        space: ROOT_CBV_SPACE,
+                        space,
                         register: u32::from(slot),
                         dxil_kind: 11,
                     });
@@ -707,7 +740,7 @@ impl Shader {
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, space)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
@@ -719,7 +752,7 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,
-                        space: ROOT_CBV_SPACE,
+                        space,
                         register: u32::from(slot),
                         dxil_kind: 11,
                     });
@@ -838,23 +871,29 @@ impl Shader {
         if let Some(threads) = self.threads {
             let t = threads.map(|n| Some(i32c(&mut self, n)));
             let t = self.m.md_node(t.to_vec());
-            match self.mesh {
+            match (self.mesh, self.amplification) {
                 // Mesh state (tag 9): threads, maximum vertices and
-                // primitives, topology, payload bytes.
-                Some(mesh) => {
+                // primitives, topology, payload bytes (`mesh_launch`).
+                (Some(mesh), _) => {
                     props.push(i32c(&mut self, 9));
                     let state = [
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        if mesh_launch() { MESH_PAYLOAD_BYTES } else { 0 },
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];
                     node.extend(state);
                     props.push(self.m.md_node(node));
                 }
-                None => {
+                // Amplification state (tag 10): threads, payload bytes.
+                (None, Some(payload)) => {
+                    props.push(i32c(&mut self, 10));
+                    let payload = Some(i32c(&mut self, payload));
+                    props.push(self.m.md_node(vec![Some(t), payload]));
+                }
+                (None, None) => {
                     props.push(i32c(&mut self, 4));
                     props.push(t);
                 }
@@ -881,9 +920,11 @@ impl Shader {
         let version = self.m.md_node(vec![Some(one), Some(six)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
-        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
+        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh,
+        // 14 amplification.
         let (name, kind) = match (self.threads, self.pixel) {
             _ if self.mesh.is_some() => ("ms", 13u32),
+            _ if self.amplification.is_some() => ("as", 14),
             _ if self.geometry.is_some() => ("gs", 2),
             (Some(_), _) => ("cs", 5u32),
             (None, true) => ("ps", 0),
@@ -960,6 +1001,11 @@ impl Shader {
             outputs: &self.outputs,
             prims: &self.prims,
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            payload: match (self.mesh, self.amplification) {
+                (Some(_), _) if mesh_launch() => MESH_PAYLOAD_BYTES,
+                (None, Some(payload)) => payload,
+                _ => 0,
+            },
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),

@@ -58,6 +58,9 @@ mod heap_marks;
 mod host;
 #[cfg(windows)]
 mod indirect;
+// Mesh draws launched by an amplification stage of ours (VICTORY_MESH_LAUNCH).
+#[cfg(windows)]
+mod launch;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
