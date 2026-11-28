@@ -1594,11 +1594,65 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut pages = Vec::new();
+    let now = writes_into(start, end, guarded, &mut pages)?;
+    Some((now, pages))
+}
+
+/// Whether [`with_writes`] answers into a buffer of the thread's, kept from
+/// one refresh to the next (`VICTORY_REFRESH_SCRATCH=1`; off by default;
+/// with `VICTORY_AB` naming it, on and off while the title runs); and whether
+/// a submission's flushes leave the ranges for [`ask_ahead`] ungathered while
+/// the submission's one asking stands ([`asking_stands`]), as they did only
+/// with `VICTORY_NOTHING_NEW_BATCH`: `ask_ahead` would ask nothing for them.
+///
+/// After stellarr-studio/kelvaroq patch 0053 (`VICTORY_REFRESH_SCRATCH`, on
+/// there; their approach after XCL c55783e): their profile of the submitting
+/// thread found vectors growing while asking which pages each copy needs,
+/// and a second list of ranges built and sorted at every flush only to be
+/// dropped under the journal's lock. (This tree already took that list's
+/// sort out with `VICTORY_REFRESH_SKIP`, and the guards' clean ranges are
+/// counted without a list.) The same answers: the pages and numbers are
+/// those [`writes`] gives.
+pub(crate) fn refresh_scratch() -> bool {
+    crate::asked!("VICTORY_REFRESH_SCRATCH")
+}
+
+/// [`writes`] of `[start, end)` handed to `use_pages`, with [`refresh_scratch`]
+/// in a buffer the thread keeps (a call made inside `use_pages` gets one of
+/// its own).
+pub(crate) fn with_writes<T>(start: usize, end: usize, guarded: bool, use_pages: impl FnOnce(u64, &[(usize, u64)]) -> T) -> Option<T> {
+    thread_local! {
+        static PAGES: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if refresh_scratch() {
+        return PAGES.with(|pages| match pages.try_borrow_mut() {
+            Ok(mut pages) => {
+                let now = writes_into(start, end, guarded, &mut pages)?;
+                Some(use_pages(now, &pages))
+            }
+            Err(_) => writes(start, end, guarded).map(|(now, pages)| use_pages(now, &pages)),
+        });
+    }
+    writes(start, end, guarded).map(|(now, pages)| use_pages(now, &pages))
+}
+
+/// [`writes`], the pages into `out` (emptied first; left as it was where
+/// `None`).
+fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal, out: &mut Vec<(usize, u64)>| {
+        out.clear();
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+    };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, of(j)));
-    if let Some(known) = ahead(&journal()) {
+    let ahead = |j: &Journal, out: &mut Vec<(usize, u64)>| {
+        j.ahead.holds(first, last).then(|| {
+            of(j, out);
+            j.ahead_asked
+        })
+    };
+    if let Some(known) = ahead(&journal(), out) {
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
@@ -1609,12 +1663,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        let now = next_asking();
+        of(&j, out);
+        return Some(now);
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
+    if let Some(known) = ahead(&journal(), out) {
         return Some(known);
     }
     let mut guards_asked = false;
@@ -1659,7 +1715,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         // from now on, `ask_shared`.)
         stamps_publish();
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        let now = next_asking();
+        of(&j, out);
+        return Some(now);
     }
     let answer = {
         let mut j = journal_mut();
@@ -1667,7 +1725,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        (now, of(&j))
+        of(&j, out);
+        now
     };
     // Its pages noted: known as asked from now on (`ask_shared`).
     stamps_publish();
