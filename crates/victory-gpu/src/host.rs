@@ -1576,6 +1576,9 @@ pub(crate) struct HostList {
     /// Its allocator, and when it was made ([`now_ms`]): one made again at a
     /// reset once it is [`allocator_trim_ms`] old.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    /// Whether the allocator took a recording since it was made
+    /// ([`HostList::trim_idle`] makes one again only then).
+    allocator_used: std::sync::atomic::AtomicBool,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -4706,6 +4709,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
+                allocator_used: std::sync::atomic::AtomicBool::new(false),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6954,9 +6958,12 @@ impl HostList {
             }
         }
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // (A full reset: the allocator holds a recording.)
+        let made = allocator.0.as_raw();
         if trim_allocator(&mut allocator) {
             self.trim_indirect();
         }
+        self.allocator_used.store(allocator.0.as_raw() == made, Ordering::Relaxed);
         // SAFETY: the list is not executing.
         let reset = unsafe {
             allocator
@@ -7776,14 +7783,19 @@ impl HostList {
     /// recordings since the last trim took, for as long as it waited (the
     /// pool keeps 256 however long). The list is closed and reset onto the
     /// new allocator; the old one is retired.
-    pub(crate) fn trim_idle(&self) {
+    ///
+    /// Only an allocator that took a recording since it was made: one made
+    /// for a list that has waited since holds nothing. Whether the list is
+    /// still fit for the pool (`false`: open on no allocator, to be let go).
+    pub(crate) fn trim_idle(&self) -> bool {
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
         let ms = allocator_trim_ms();
         let now = now_ms();
-        if ms == 0 || now.saturating_sub(allocator.1) < ms {
-            return;
+        if ms == 0 || now.saturating_sub(allocator.1) < ms || !self.allocator_used.load(Ordering::Relaxed) {
+            return true;
         }
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { return true };
+        let mut fit = true;
         // SAFETY: plain object creation; the list is idle (open, empty), and
         // its old allocator's last list has run.
         let swapped = unsafe {
@@ -7793,7 +7805,9 @@ impl HostList {
                     Ok(()) => Ok(new),
                     Err(e) => {
                         // Back onto the old one: the list stays usable.
-                        self.list.Reset(&allocator.0, None)?;
+                        if self.list.Reset(&allocator.0, None).is_err() {
+                            fit = false;
+                        }
                         Err(e)
                     }
                 }
@@ -7802,10 +7816,12 @@ impl HostList {
         allocator.1 = now;
         if let Ok(new) = swapped {
             retire(std::mem::replace(&mut allocator.0, new));
+            self.allocator_used.store(false, Ordering::Relaxed);
             ALLOCATORS_TRIMMED.fetch_add(1, Ordering::Relaxed);
         }
         drop(allocator);
         self.trim_indirect();
+        fit
     }
 
     /// At a reset where the allocator was made again ([`trim_allocator`],

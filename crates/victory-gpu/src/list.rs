@@ -403,50 +403,44 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 }
 
 /// The most idle lists looked at by one [`recycle`] ([`trim_idle_lists`]):
-/// each may make an allocator, outside the pool's lock.
+/// each may make an allocator, with the pool held.
 #[cfg(windows)]
 const IDLE_TRIMS: usize = 8;
 
-/// Gives the oldest idle lists that waited 30 s or more a fresh allocator
-/// (`HostList::trim_idle`; it does nothing to one made less than 30 s ago):
-/// a few at a time, taken out of the pool and put back where they were.
+/// Gives the idle lists that waited 30 s or more a fresh allocator if theirs
+/// took a recording and is 30 s old (`HostList::trim_idle`), a few each
+/// call, round the pool from the bottom (the oldest), in their places. A
+/// list the trim left unfit is let go.
 #[cfg(windows)]
 fn trim_idle_lists() {
     const WAITED_MS: u64 = 30_000;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let now = crate::host::now_ms();
-    let taken: Vec<(usize, Idle)> = {
+    let mut unfit = Vec::new();
+    {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        // Round the pool from the bottom (the oldest), a few a call.
         let len = idle.0.len();
         if len == 0 {
             return;
         }
-        let from = NEXT.load(std::sync::atomic::Ordering::Relaxed) % len;
-        let mut out = Vec::new();
-        let mut i = from;
-        while i < len && out.len() < IDLE_TRIMS {
+        let mut i = NEXT.load(std::sync::atomic::Ordering::Relaxed) % len;
+        let mut looked = 0;
+        while i < idle.0.len() && looked < IDLE_TRIMS {
             if now.saturating_sub(idle.0[i].2) >= WAITED_MS {
-                out.push(i);
+                looked += 1;
+                if !idle.0[i].0.trim_idle() {
+                    let gone = idle.0.remove(i);
+                    idle.1 -= gone.1;
+                    unfit.push(gone);
+                    continue;
+                }
             }
             i += 1;
         }
-        NEXT.store(if i >= len { 0 } else { i }, std::sync::atomic::Ordering::Relaxed);
-        // Taken from the top down, so that the places stay right.
-        out.iter().rev().map(|&i| (i, idle.0.remove(i))).collect()
-    };
-    if taken.is_empty() {
-        return;
+        NEXT.store(if i >= idle.0.len() { 0 } else { i }, std::sync::atomic::Ordering::Relaxed);
     }
-    for (_, idle) in &taken {
-        idle.0.trim_idle();
-    }
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    // Back in their places (lowest first), within what the pool has now.
-    for (at, list) in taken.into_iter().rev() {
-        let at = at.min(idle.0.len());
-        idle.0.insert(at, list);
-    }
+    // (Let go outside the pool's lock.)
+    drop(unfit);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
