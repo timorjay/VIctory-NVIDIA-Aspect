@@ -8,6 +8,31 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## The submitting thread: research and switches (2026-11-28, branch `CPU-WORK`)
+
+A research pass on what keeps the submitting thread busy (19 reports on this tree, the VIctory forks and
+other emulators; findings and sources in [docs/cpu-research.md](docs/cpu-research.md)). **None of these was
+run in the title:** this pass was made on a PC without Windows or a card. Each was checked with `cargo check`
+and `cargo clippy` for `x86_64-pc-windows-msvc`, with and without diagnostics; the helper pool also ran its
+new test 200 times on Linux in a copy of it. New behaviour is behind switches `VICTORY_AB` can flip.
+
+| Commit | What it does | Switch (default) |
+|---|---|---|
+| `a2c6922` | A caller of the helper pool (`shadow::wide`) runs only its own call's jobs, not the relay's or an outer call's (Victory-Blueyes caada68); the join waits on a counter of its own; textures due in a refresh go largest first. Off-by-default: a probe before waking helpers (Kemerd), the caller from the back (VIctory-lap 6a3fef39), a caller-only spin (El1xr 65acbc8a), helper priority seen per job and switchable in-run (upstream 80c70b7), and a deliberate delay to measure the critical path. A frame line gives the time waited for helpers | `VICTORY_WIDE_OWN` (on), `VICTORY_WIDE_PROBE_US`, `VICTORY_WIDE_TWO_ENDS`, `VICTORY_WIDE_WAIT_SPIN`, `VICTORY_HELPER_PRIORITY` (now 0-3), `VICTORY_PAD_US` (off) |
+| `38f3794` | `VICTORY_ASK_EARLY` can be switched by `VICTORY_AB` (it could not, and the launchers clear it unless given with `-More`: the 0 pieces of the last run); its count is settable and the frame line says why pieces were left | `VICTORY_ASK_EARLY`, `VICTORY_ASK_EARLY_MIN` (16) |
+| `b9e066c` | The turn-hash interval of guarded textures is settable (VIctory-lap went to 64) | `VICTORY_TEXTURE_HASH_EVERY` (8) |
+| `baaf811` | Resetting write-watch askings one at a time, for a race reported on upstream pull request 38 (not seen here) | `VICTORY_ASK_SERIAL` (off) |
+| `39c1e63` | A late submission's lists and signals are sent by `victory-send`; every other use of the drawing queue (the present, `card_before`'s sync list, the waited copy-back and submission, the relay's drawing-queue fetch, tile mappings, the up-copy check, `ResizeBuffers`) waits for it first (El1xr a8c53e9740, tapin d86d0ebb) | `VICTORY_SEND_THREAD` (off) |
+
+The research's largest items not done yet are, by estimate:
+- write-combined copy-back skipped above 1 MiB (El1xr `SKIP_WC_BACK`, prep -7 ms there);
+- Neo's lazy compare of big card copies (upstream PR 501, submitting thread 49.5 -> 45.8 ms);
+- card lists recorded on the send thread (El1xr `CARD_RECORD_SEND`);
+- a lock-free "nothing new" check;
+- hot pages left out of the write-watch asking.
+
+The order to measure them in is in the research page.
+
 ## A CPU pass: write faults without the guards' lock (2026-11-28)
 
 The second round of the CPU list (`target/reports/cpu-list-2026-11-28.md`,
