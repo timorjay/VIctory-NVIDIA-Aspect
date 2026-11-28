@@ -30,6 +30,9 @@ mod census;
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+// The busiest threads every sixth memory line (list item P1).
+#[cfg(all(windows, feature = "diagnostics"))]
+mod threadmeter;
 #[cfg(windows)]
 mod cores;
 // The runtime's own heap: mimalloc, or VICTORY_ALLOCATOR=system (list item B10).

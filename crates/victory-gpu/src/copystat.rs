@@ -763,6 +763,11 @@ fn log_memory() {
             WALKING.store(false, Relaxed);
         }
     }
+    // Whose the processor time is, with every 6th line.
+    static THREAD_LINES: AtomicU64 = AtomicU64::new(0);
+    if crate::threadmeter::on() && THREAD_LINES.fetch_add(1, Relaxed) % 6 == 0 {
+        crate::threadmeter::log();
+    }
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
