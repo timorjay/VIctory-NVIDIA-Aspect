@@ -10,6 +10,15 @@
 //! is scaled down). shortcut: the planes' placement and source rectangles
 //! are not read; both cover the screen. The interface's alpha is taken as
 //! straight (`VICTORY_PLANE_PREMULTIPLIED=1`: premultiplied).
+//!
+//! The scaled-down interface is filtered by alpha (list item Q2): the four
+//! texels a bilinear sample blends are fetched (`Gather`), each colour is
+//! weighted by its alpha, then blended, and the result laid over the game
+//! as premultiplied. A plain bilinear sample of straight-alpha texels
+//! blends the colour of transparent texels (black, mostly) into the edge
+//! of every letter and icon: dark fringes. At the usual 2:1 the sample
+//! falls between four texels, so this is their alpha-weighted mean.
+//! `VICTORY_PLANE_WEIGHTED=0`: a plain bilinear sample, as before.
 
 use std::sync::Mutex;
 
@@ -23,8 +32,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 const SLOTS: u32 = 16;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-cbuffer Size : register(b0) { uint w; uint h; uint premultiplied; };
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Size : register(b0) { uint w; uint h; uint premultiplied; uint weighted; };
 Texture2D<float4> game : register(t0);
 Texture2D<float4> ui : register(t1);
 RWTexture2D<float4> outp : register(u0);
@@ -35,8 +44,27 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= w || id.y >= h) return;
     float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
     float4 g = game.Load(int3(id.xy, 0));
-    float4 u = ui.SampleLevel(linear_clamp, uv, 0);
-    float3 c = premultiplied != 0 ? g.rgb * (1.0 - u.a) + u.rgb : lerp(g.rgb, u.rgb, u.a);
+    float3 c;
+    if (premultiplied == 0 && weighted != 0) {
+        // The 2x2 texels a bilinear sample at uv blends, in Gather's order
+        // (x: lower left, y: lower right, z: upper right, w: upper left),
+        // with the bilinear weights of each.
+        uint uw, uh;
+        ui.GetDimensions(uw, uh);
+        float2 f = frac(uv * float2(uw, uh) - 0.5);
+        float4 wt = float4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y));
+        float4 r = ui.GatherRed(linear_clamp, uv);
+        float4 gr = ui.GatherGreen(linear_clamp, uv);
+        float4 b = ui.GatherBlue(linear_clamp, uv);
+        float4 a = ui.GatherAlpha(linear_clamp, uv);
+        float4 wa = wt * a;
+        float alpha = dot(wa, 1.0);
+        float3 colour = float3(dot(wa, r), dot(wa, gr), dot(wa, b));
+        c = g.rgb * (1.0 - alpha) + colour;
+    } else {
+        float4 u = ui.SampleLevel(linear_clamp, uv, 0);
+        c = premultiplied != 0 ? g.rgb * (1.0 - u.a) + u.rgb : lerp(g.rgb, u.rgb, u.a);
+    }
     outp[id.xy] = float4(c, 1.0);
 }
 "#;
@@ -117,6 +145,13 @@ fn rgba8(format: DXGI_FORMAT) -> bool {
     matches!(format.0, 27 | 28)
 }
 
+/// Whether straight-alpha interface texels are weighted by their alpha when
+/// filtered (`VICTORY_PLANE_WEIGHTED=0`: not).
+fn weighted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_WEIGHTED").is_none_or(|v| v != "0"))
+}
+
 fn premultiplied() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_PREMULTIPLIED").is_some_and(|v| v == "1"))
@@ -147,7 +182,11 @@ pub(crate) fn record(
     if kept.is_none() {
         *kept = Some(match make(device) {
             Ok(p) => {
-                tracing::info!(premultiplied = premultiplied(), "present planes: the interface is laid over the game");
+                tracing::info!(
+                    premultiplied = premultiplied(),
+                    weighted = weighted(),
+                    "present planes: the interface is laid over the game"
+                );
                 Some(p)
             }
             Err(e) => {
@@ -223,7 +262,7 @@ pub(crate) fn record(
         before.push(t(ui, ui_state, read));
         after.push(t(ui, read, ui_state));
     }
-    let constants: [u32; 3] = [w as u32, h, u32::from(premultiplied())];
+    let constants: [u32; 4] = [w as u32, h, u32::from(premultiplied()), u32::from(weighted())];
     // SAFETY: an open list (the present's); slots of our heap; live
     // resources and objects (the pass's own live as long as the process,
     // the texture is kept by the present's list).
@@ -235,7 +274,7 @@ pub(crate) fn record(
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pso);
-        list.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, gpu);
         list.Dispatch((w as u32).div_ceil(8), h.div_ceil(8), 1);
         list.ResourceBarrier(&after);
