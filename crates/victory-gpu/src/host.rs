@@ -8460,6 +8460,50 @@ fn split_line(frames: f64) {
     card_rec::line(frames);
     crate::texture::card::line(frames);
     merge::line(frames);
+    memory_stack_line();
+}
+
+/// What the three memory switches gave back since the start, for the
+/// frame-rate line: textures let go with their slots
+/// (`crate::resource::slot_evict`, `VICTORY_SLOT_EVICT`), allocators taken
+/// anew ([`allocator_trim`]), budgets packed ([`budget_pack`]). Said only
+/// once one of them did something.
+#[cfg(feature = "diagnostics")]
+fn memory_stack_line() {
+    use crate::resource::{SLOT_EVICT, SLOT_STATE};
+    let e: Vec<u64> = SLOT_EVICT.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    let state: Vec<u64> = SLOT_STATE.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    let [lists, preludes] = [0, 1].map(|i| ALLOCATOR_TRIMS[i].load(Ordering::Relaxed));
+    let packed = BUDGETS_PACKED.load(Ordering::Relaxed);
+    let slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner()).0.len() as u64;
+    if e.iter().all(|&n| n == 0) && lists + preludes + packed + slabs == 0 && state[0] == 0 {
+        return;
+    }
+    // (The tenths of a second the copies made again were away, on average.)
+    let away_s = if e[3] > 0 { e[5] as f64 / 10.0 / e[3] as f64 } else { 0.0 };
+    tracing::info!(
+        "memory switches since the start: {} host copies of textures let go with their slots under pressure ({} MB, {} slots \
+         put back to waiting, {} gave up for a use meanwhile), {} of them made again ({} within 2 s, {away_s:.1} s away on \
+         average); evicting now {}, of the {} idle-looking copies at the last look {} kept for a table's recent use and {} \
+         shown by a slot that may not go (VICTORY_SLOT_EVICT is {}); {lists} host list allocators and {preludes} prelude \
+         allocators taken anew (VICTORY_ALLOCATOR_TRIM is {}); {packed} indirect budgets packed in {slabs} shared buffers of \
+         64 KiB ({} KiB, against {} KiB in buffers of their own; VICTORY_BUDGET_PACK is {})",
+        e[0],
+        e[1] >> 20,
+        e[2],
+        e[6],
+        e[3],
+        e[4],
+        if state[0] != 0 { "yes" } else { "no" },
+        state[3],
+        state[1],
+        state[2],
+        if crate::asked!("VICTORY_SLOT_EVICT") { "on" } else { "off" },
+        if allocator_trim().is_some() { "on" } else { "off" },
+        slabs * (BUDGET_SLAB >> 10),
+        packed * (BUDGET_SLAB >> 10),
+        if budget_pack() { "on" } else { "off" },
+    );
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
