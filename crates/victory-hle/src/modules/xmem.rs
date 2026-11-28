@@ -1120,7 +1120,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = victory_gpu::title_memory_remapping_in(|| remapping_extent(&physical, base, n.checked_mul(PAGE)?));
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1210,7 +1210,7 @@ fn alias_as(to: u64, from: u64, len: u64, lazy: bool) -> bool {
     let _busy = Busy::begin();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = victory_gpu::title_memory_remapping_in(|| remapping_extent(&physical, to, len));
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1266,7 +1266,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = victory_gpu::title_memory_remapping_in(|| ops_extent(&physical, &ops));
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1304,7 +1304,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = victory_gpu::title_memory_remapping_in(|| ops_extent(&physical, &ops));
         ok &= change(&mut physical, ops);
     }
     ok
@@ -1765,6 +1765,40 @@ fn commit_limit_message(
         "Close other applications or increase the Windows paging file size, then retry.\n",
     );
     message
+}
+
+/// The title memory a change of `[base, base + len)` may take away for its
+/// moment ([`unmap`]: the views it reaches into, whole), for texture reads by
+/// range (`victory_gpu::title_memory_remapping_in`); `None` if not known.
+/// Views do not overlap, so only the views at the two ends reach past it.
+/// Ported from stellarr-studio/kelvaroq patch 0037 (GPL-3.0-or-later).
+fn remapping_extent(physical: &Physical, base: usize, len: usize) -> Option<std::ops::Range<usize>> {
+    if len == 0 || !base.is_multiple_of(PAGE) {
+        return None;
+    }
+    let mut end = base.checked_add(len.checked_next_multiple_of(PAGE)?)?;
+    let mut start = base;
+    if let Some((&at, &(size, _))) = physical.views.range(..=base).next_back()
+        && at.checked_add(size)? > base
+    {
+        start = at;
+    }
+    if let Some((&at, &(size, _))) = physical.views.range(..end).next_back() {
+        end = end.max(at.checked_add(size)?);
+    }
+    Some(start..end)
+}
+
+/// [`remapping_extent`] of the pages [`change`] changes: from the first to
+/// the end of the last.
+fn ops_extent(physical: &Physical, ops: &[Op]) -> Option<std::ops::Range<usize>> {
+    ops.iter().try_fold(None::<std::ops::Range<usize>>, |all, op| {
+        let one = remapping_extent(physical, op.at, PAGE)?;
+        Some(Some(match all {
+            Some(all) => all.start.min(one.start)..all.end.max(one.end),
+            None => one,
+        }))
+    })?
 }
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
@@ -2620,6 +2654,19 @@ mod tests {
         assert!(!a.is_null() && !b.is_null());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
         assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        // What a change of the middle page takes away for its moment: the
+        // whole view it lies in; not known off the page grid or past the
+        // top of the address space.
+        {
+            let table = physical();
+            let base = a as usize;
+            let (&view, &(size, _)) = table.views.range(..=base + PAGE).next_back().unwrap();
+            assert!(view <= base + PAGE && base + 2 * PAGE <= view + size);
+            assert_eq!(remapping_extent(&table, base + PAGE, 1), Some(view..view + size));
+            assert_eq!(remapping_extent(&table, base + 1, PAGE), None);
+            assert_eq!(remapping_extent(&table, usize::MAX - PAGE + 1, PAGE), None);
+            assert_eq!(remapping_extent(&table, base, 0), None);
+        }
 
         // The same page at a second address shows the same bytes.
         assert_eq!(

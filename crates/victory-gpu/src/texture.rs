@@ -717,6 +717,42 @@ fn exact_no_wait() -> bool {
     crate::asked!("VICTORY_EXACT_NO_WAIT")
 }
 
+/// Whether a texture refresh that copies the texture's memory under the
+/// lock that keeps title memory mapped (`crate::watch::title_memory_reading`)
+/// lets go of it as soon as the copy is made, not after hashing and
+/// detiling the copy (`VICTORY_SHORT_REMAP_LOCK=1`; off by default; also by
+/// `VICTORY_AB`). The runtime waits for that lock to remap title memory, and
+/// the refreshes queued behind a waiting remap wait too. The bytes hashed and
+/// detiled are the same copy either way.
+///
+/// The copies: a partly mapped texture, one read through the copy
+/// (`VICTORY_TEXTURE_COPY=1`) or with views in the runtime's books alone.
+/// Not a texture with levels on demand: its detiling asks which levels are
+/// mapped, which has to agree with the bytes it was given. A texture read in
+/// place (the usual way, and the write-watched ones with
+/// `VICTORY_TEXTURE_IN_PLACE_READ=1`) makes no copy, so the lock is held to
+/// the end of its detiling as before: an extra copy to let go sooner would
+/// cost the submitting thread about 0.6 ms a megabyte, the time in-place
+/// reads save. A refresh that reads through the kernel without the lock
+/// ([`exact_no_wait`], [`no_wait`]) holds nothing to let go of.
+///
+/// stellarr-studio/kelvaroq patch 0004 (`SHORT_REMAP_LOCK`; GPL-3.0-or-later):
+/// a synthetic 2048x1024 texture hashed and detiled while a remap waited,
+/// 4,803 us of waiting before, 1,069 after (the number given for their
+/// patches 0004 and 0037). Tried in the title by a tester with no gain; to
+/// measure.
+fn short_remap_lock() -> bool {
+    crate::asked!("VICTORY_SHORT_REMAP_LOCK")
+}
+
+/// Since the last frame line: refreshes that let go of the lock after the
+/// copy ([`short_remap_lock`]).
+static SHORT_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn short_counted() {
+    SHORT_RELEASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Since the last frame line, with [`exact_no_wait`] and the runtime
 /// remapping title memory: refreshes read through the kernel without
 /// waiting, reads that found a page away (and waited), write-watched
@@ -1587,6 +1623,21 @@ impl Staging {
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
+    /// Leave to read the first `size` bytes of the texture's memory in
+    /// place (`crate::watch::title_memory_reading`; by range with
+    /// `VICTORY_TEXTURE_SCOPED_REMAP`, `crate::watch::scoped_remap`).
+    fn reading(&self, size: usize) -> crate::watch::Reading {
+        let start = self.memory as usize;
+        // (Always given when waited for; the lock for all is never wrong.)
+        crate::watch::texture_reading(start, start.saturating_add(size), true).unwrap_or_else(crate::watch::title_memory_reading)
+    }
+
+    /// [`Staging::reading`] if it can be had at once.
+    fn reading_now(&self, size: usize) -> Option<crate::watch::Reading> {
+        let start = self.memory as usize;
+        crate::watch::texture_reading(start, start.saturating_add(size), false)
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(self: &Arc<Self>) {
@@ -1619,9 +1670,9 @@ impl Staging {
         let size = self.read;
         let seen = 'seen: {
             let mapped = if no_wait() {
-                crate::watch::title_memory_reading_now()
+                self.reading_now(size)
             } else if exact_no_wait() {
-                match crate::watch::title_memory_reading_now() {
+                match self.reading_now(size) {
                     Some(mapped) => Some(mapped),
                     None => {
                         // Read whole through the kernel ([`exact_no_wait`]);
@@ -1634,11 +1685,11 @@ impl Staging {
                             break 'seen seen;
                         }
                         exact_counted(1);
-                        Some(crate::watch::title_memory_reading())
+                        Some(self.reading(size))
                     }
                 }
             } else {
-                Some(crate::watch::title_memory_reading())
+                Some(self.reading(size))
             };
             match mapped {
                 Some(_mapped) if committed(self.memory, size) && !in_books(self.memory, size) => {
@@ -1760,26 +1811,35 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() {
+        let mapped = if no_wait() {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+            let Some(mapped) = self.reading_now(size) else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else if exact_no_wait() {
             // Not waited for while it can be read whole through the kernel
             // (`exact_no_wait`).
-            match crate::watch::title_memory_reading_now() {
+            match self.reading_now(size) {
                 Some(mapped) => mapped,
                 None => match self.refresh_exact_unlocked(last, size, why, blind, skip) {
                     Some(read) => return read,
-                    None => waited(2, crate::watch::title_memory_reading),
+                    None => waited(2, || self.reading(size)),
                 },
             }
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            waited(2, || self.reading(size))
+        };
+        // Where the bytes are copied first, let go of as soon as they are
+        // ([`short_remap_lock`]).
+        let mut mapped = Some(mapped);
+        let short = short_remap_lock() && !self.on_demand;
+        let copied = |mapped: &mut Option<crate::watch::Reading>| {
+            if short && mapped.take().is_some() {
+                short_counted();
+            }
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
@@ -1799,6 +1859,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                copied(&mut mapped);
                 let hash = digest(read);
                 let unhashed = std::mem::take(&mut last.unhashed);
                 if last.hash == Some(hash) && !unhashed {
@@ -1822,15 +1883,21 @@ impl Staging {
         }
         // (A texture with pages in views the runtime keeps in its books
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
-        // bytes come from the pages, through the copy. `_mapped` is held: no
+        // bytes come from the pages, through the copy. `mapped` is held: no
         // view becomes one of those before the read in place below is done.)
         if through_copy() || in_books(self.memory, size) {
-            return with_title(self.memory, size, |tiled| self.judge(last, tiled, why, blind, skip));
+            return with_title(self.memory, size, |tiled| {
+                copied(&mut mapped);
+                self.judge(last, tiled, why, blind, skip)
+            });
         }
         // SAFETY: committed memory of the texture's layout size, and it
-        // stays committed while `_mapped` is held.
+        // stays committed while `mapped` is held (to the end: read in place,
+        // nothing is copied to let go of it after).
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        self.judge(last, tiled, why, blind, skip)
+        let read = self.judge(last, tiled, why, blind, skip);
+        drop(mapped);
+        read
     }
 
     /// A change the guard did not see: hashed at every check for a while.
@@ -1918,17 +1985,17 @@ impl Staging {
         let reading = if !in_place_read() {
             None
         } else if no_wait() {
-            crate::watch::title_memory_reading_now()
+            self.reading_now(size)
         } else if exact_no_wait() {
             // Not waited for ([`exact_no_wait`]): while the runtime remaps,
             // read through the copy below, as with `in_place_read` off.
-            let reading = crate::watch::title_memory_reading_now();
+            let reading = self.reading_now(size);
             if reading.is_none() {
                 exact_counted(2);
             }
             reading
         } else {
-            Some(waited(2, crate::watch::title_memory_reading))
+            Some(waited(2, || self.reading(size)))
         };
         if let Some(_mapped) = reading.filter(|_| committed(self.memory, size) && !in_books(self.memory, size)) {
             switched(6, 1);
