@@ -1568,9 +1568,48 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
+        PLACED if placed_local() => placed_local_of(i, generation),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// Whether a placed view is made from this thread's copy of the shapes
+/// (`VICTORY_SHAPES_LOCAL=0`: from the table, under its read lock, as before;
+/// also by `VICTORY_AB`). Shapes are only ever added to, so a copy of those
+/// seen stays right; the lock is taken only for a shape the copy has not
+/// got yet. Every placed view a draw reads went through the table's read
+/// lock, from five recording threads at once (list review RC-3).
+fn placed_local() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SHAPES_LOCAL") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHAPES_LOCAL").is_none_or(|v| v != "0"))
+}
+
+/// [`Views::placed_of`] from this thread's copy of the shapes.
+fn placed_local_of(i: u32, generation: u32) -> Option<View> {
+    thread_local! {
+        static SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let payload = payload(i, generation);
+    let at = (payload >> PLACED_ADDRESS_BITS) as usize;
+    SHAPES.with_borrow_mut(|shapes| {
+        if at >= shapes.len() {
+            let views = views_read();
+            let have = shapes.len();
+            shapes.extend_from_slice(views.shapes.get(have..)?);
+        }
+        let &(unordered, resource, rest) = shapes.get(at)?;
+        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&rest[..10]);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        desc[12..].copy_from_slice(&rest[10..]);
+        Some(View::Placed(unordered, resource, desc))
+    })
 }
 
 /// The words of the record at `handle`, if they are a view's.
