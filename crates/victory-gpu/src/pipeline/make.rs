@@ -654,6 +654,40 @@ fn next(screens_only: bool) -> Arc<Pending> {
     }
 }
 
+/// Before worker `i` takes a pipeline: while the system's commit headroom
+/// (with what page files can still grow by, [`crate::pagefile::commit_left`])
+/// is under 2 GiB and 512 MiB more for each worker before this one, it
+/// waits. The driver's compiles take memory of their own, and a cold cache
+/// queues hundreds at once: two workers alone took a PC without a page file
+/// to its commit limit while loading (the research report on
+/// trustno1-coder/VIctory-NVIDIA, its windows-memory.md; fxceless proposed
+/// throttling them by commit headroom). Worker 0 never waits, so pipelines
+/// are still made, one at a time. `VICTORY_PIPELINE_COMMIT_GATE=0`: never.
+fn commit_gate(i: usize) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if i == 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMMIT_GATE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    const MIB: u64 = 1 << 20;
+    let needed = 2048 * MIB + i as u64 * 512 * MIB;
+    let mut said = false;
+    while let Some((left, _)) = crate::pagefile::commit_left()
+        && left < needed
+    {
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        if !said && TIMES.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                worker = i,
+                commit_left_mb = left >> 20,
+                needed_mb = needed >> 20,
+                "a pipeline worker waits: the system is near its commit limit"
+            );
+        }
+        said = true;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
 /// 64), else two thirds of the logical processors, 2 to 16. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
@@ -700,6 +734,9 @@ fn workers() -> bool {
                         }
                     }
                     loop {
+                        if !screens_only {
+                            commit_gate(i);
+                        }
                         let p = next(screens_only);
                         if i < WORKER_THREADS.len() {
                             p.maker.store(i + 1, Ordering::Relaxed);
