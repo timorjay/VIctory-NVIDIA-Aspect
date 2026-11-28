@@ -88,6 +88,68 @@ unsafe impl GlobalAlloc for Heap {
     }
 }
 
+/// Seconds between trims of the process heap (`VICTORY_HEAP_TRIM_S`, 0: none,
+/// the default): the heap keeps the pages of blocks let go committed for
+/// reuse, and after loading and long runs that is private memory no one
+/// uses. `HeapSetInformation(HeapOptimizeResources)` gives the free pages
+/// back (list item R5). It holds the heap's lock while it works, so every
+/// thread that allocates meanwhile waits: the log says how long it took.
+fn trim_seconds() -> u64 {
+    std::env::var("VICTORY_HEAP_TRIM_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// The process's private bytes.
+fn private_bytes() -> usize {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process, into a structure of the size given.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb) };
+    counters.PrivateUsage
+}
+
+/// Starts the trimming thread once, if [`trim_seconds`] asks for one.
+pub(crate) fn start_trimming() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let seconds = trim_seconds();
+    if seconds == 0 || choice() != SYSTEM {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-heap-trim".into()).spawn(move || {
+            /// `HEAP_OPTIMIZE_RESOURCES_INFORMATION`, version 1.
+            #[repr(C)]
+            struct Optimize {
+                version: u32,
+                flags: u32,
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(seconds));
+                let before = private_bytes();
+                let began = std::time::Instant::now();
+                let info = Optimize { version: 1, flags: 0 };
+                // SAFETY: the process heap, with the structure the class takes.
+                let ok = unsafe {
+                    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
+                    HeapSetInformation(GetProcessHeap(), HeapOptimizeResources, (&raw const info).cast(), size_of::<Optimize>())
+                } != 0;
+                let ms = began.elapsed().as_secs_f64() * 1e3;
+                let after = private_bytes();
+                tracing::info!(
+                    ok,
+                    ms = format_args!("{ms:.1}"),
+                    before_mb = before >> 20,
+                    after_mb = after >> 20,
+                    "the process heap's free pages given back (VICTORY_HEAP_TRIM_S)"
+                );
+            }
+        });
+    });
+}
+
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: Heap = Heap;
