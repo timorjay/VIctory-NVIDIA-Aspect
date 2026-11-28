@@ -61,6 +61,32 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {
     ask(what, 2);
+    raise_helper();
+}
+
+/// Raises the calling thread, one of the helpers a submission's preparing
+/// joins (the refreshes' `victory-wide`, the landings' and records' pools,
+/// the heap sync), when `VICTORY_HELPER_PRIORITY` asks: 1 above normal, 2
+/// highest (unset or 0: as made, normal). The thread that prepares is the
+/// title's at time-critical, and the title runs 13 threads at "highest" on
+/// processors 0-12: a helper of normal priority taken off its processor in
+/// the middle of its part holds up the join, and the frame with it. The
+/// helpers only run when a submission hands them work (list review L-3).
+pub(crate) fn raise_helper() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let level = *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    let priority = match level {
+        1 => THREAD_PRIORITY_ABOVE_NORMAL,
+        2 => THREAD_PRIORITY_HIGHEST,
+        _ => return,
+    };
+    // SAFETY: the calling thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
 /// [`keep_on_fast_cores`] for one of many threads whose work is ahead of what
