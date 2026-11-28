@@ -1416,6 +1416,16 @@ fn let_go_idle_snapshots() {
     drop(gone);
 }
 
+/// Lets go of every snapshot buffer [`POOL`] keeps, for a commit the system
+/// refused ([`crate::free_spare_memory`]); the bytes let go.
+pub(crate) fn let_go_snapshot_pool() -> u64 {
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        trim_pool(&mut pool, 0)
+    };
+    gone.iter().map(|v| v.capacity() as u64).sum()
+}
+
 /// How many bytes of snapshot buffers [`POOL`] may keep: none once idle,
 /// [`POOL_PRESSURED_KEPT`] while the host is short of memory, otherwise
 /// what [`give_back`] keeps (`None`: nothing to do).

@@ -137,23 +137,37 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    let mut allocate = || {
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
     };
+    let mut at = allocate();
+    if at.is_null() && kind & MEM_COMMIT != 0 {
+        // At the commit limit: once more after the layer lets go of what it
+        // keeps only for reuse.
+        let error = std::io::Error::last_os_error();
+        if at_limit(&error) && victory_gpu::free_spare_memory() > 0 {
+            at = allocate();
+            if !at.is_null() {
+                tracing::warn!(size, "title memory committed once the layer let go of its spare memory");
+            }
+        }
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -1681,11 +1695,24 @@ fn commit(base: usize, len: usize) -> bool {
         return true; // sections are committed whole there
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let try_commit = || !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null();
+    if try_commit() {
         return true;
     }
-    commit_refused(len, "physical pages", std::io::Error::last_os_error());
+    let error = std::io::Error::last_os_error();
+    // At the commit limit: once more after the layer lets go of what it
+    // keeps only for reuse.
+    if at_limit(&error) && victory_gpu::free_spare_memory() > 0 && try_commit() {
+        tracing::warn!(len, "physical pages committed once the layer let go of its spare memory");
+        return true;
+    }
+    commit_refused(len, "physical pages", error);
     false
+}
+
+/// Whether `error` is the system's commit limit.
+fn at_limit(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32)
 }
 
 /// Reports memory the host would not give: at the Windows commit limit to

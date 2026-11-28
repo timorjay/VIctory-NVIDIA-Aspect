@@ -178,6 +178,13 @@ fn send_min() -> u64 {
     })
 }
 
+/// Lets go of all spare send memory, for a commit the system refused
+/// ([`crate::free_spare_memory`]); the bytes let go.
+pub(crate) fn let_go_spare() -> u64 {
+    let gone = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+    gone.iter().map(|m| m.size).sum()
+}
+
 /// The submission has run.
 pub(super) fn give_back(mut memory: Memory) {
     let now = crate::host::now_ms();

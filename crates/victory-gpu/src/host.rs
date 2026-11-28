@@ -2289,6 +2289,27 @@ fn scratch_spare_ms() -> u64 {
     })
 }
 
+/// Lets go of all spare send memory ([`send::let_go_spare`]).
+pub(crate) fn let_go_spare_sends() -> u64 {
+    send::let_go_spare()
+}
+
+/// Lets go of every spare scratch chunk, for a commit the system refused
+/// ([`crate::free_spare_memory`]); the bytes let go.
+pub(crate) fn let_go_spare_chunks() -> u64 {
+    let gone = SPARE.lock().unwrap_or_else(|e| e.into_inner()).stale(0, 0, now_ms());
+    let bytes: u64 = gone.iter().map(|(_, size)| size).sum();
+    for (_, size) in &gone {
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(*size, Ordering::Relaxed);
+        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(*size, Ordering::Relaxed);
+    }
+    // Freed outside the lock.
+    drop(gone);
+    bytes
+}
+
 /// Lets go of the scratch chunks past [`SPARE_MOST`] that waited longer
 /// than [`scratch_spare_ms`] ([`SPARE`]). Called by the once-a-second sweep.
 fn let_go_stale_chunks() {
