@@ -3959,6 +3959,7 @@ mod place;
 mod send;
 pub(crate) mod sender;
 pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::sends_copied;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -4664,6 +4665,9 @@ impl Host {
                     list.Close()?;
                     // Behind every submission handed over (`sender`).
                     sender::drain();
+                    if let Some(own) = &own {
+                        own.wait(&self.queue)?;
+                    }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -7861,6 +7865,7 @@ fn split_line(frames: f64) {
         e[3],
         e[4],
     );
+    send::log(frames);
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
     let sends = sender::stats();

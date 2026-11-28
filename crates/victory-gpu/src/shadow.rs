@@ -759,6 +759,21 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     }
 }
 
+/// [`copy_all`] into write-combined memory (the sends' memory,
+/// `crate::host::send`) by streaming stores ([`crate::safecopy::stream`]).
+pub(crate) fn copy_all_streamed(copies: Vec<(usize, usize, usize)>) {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes > 4 << 20 {
+        wide(copy_jobs_with(copies, true));
+        return;
+    }
+    for (src, dst, len) in copies {
+        // SAFETY: the caller's ranges.
+        unsafe { crate::safecopy::stream_copy(dst as *mut u8, src as *const u8, len) };
+    }
+    crate::safecopy::stream_fence();
+}
+
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
@@ -2056,36 +2071,65 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut group: Vec<(usize, usize, usize)> = Vec::new();
-    let mut bytes = 0;
-    let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if !group.is_empty() {
-            jobs.push(Box::new(move || {
+    copy_jobs_with(copies, false)
+}
+
+/// [`copy_jobs`]; `streamed`: by [`crate::safecopy::stream_copy`], each
+/// piece of work with its own fence at the end ([`job_groups`]).
+fn copy_jobs_with(copies: Vec<(usize, usize, usize)>, streamed: bool) -> Vec<Job> {
+    job_groups(copies, streamed)
+        .into_iter()
+        .map(|group| -> Job {
+            Box::new(move || {
                 for (src, dst, len) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    unsafe {
+                        if streamed {
+                            crate::safecopy::stream_copy(dst as *mut u8, src as *const u8, len);
+                        } else {
+                            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
+                        }
+                    }
                 }
-            }));
-        }
-    };
+                if streamed {
+                    crate::safecopy::stream_fence();
+                }
+            })
+        })
+        .collect()
+}
+
+/// The copies of each piece of work of [`copy_jobs_with`]: long ones cut,
+/// short ones together; `streamed`: a long one cut where its destination is
+/// on a line of 64 bytes, and the piece of work ends there, so that no two
+/// threads write parts of one line of write-combined memory there.
+fn job_groups(copies: Vec<(usize, usize, usize)>, streamed: bool) -> Vec<Vec<(usize, usize, usize)>> {
+    let mut groups = Vec::new();
+    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+    let mut bytes = 0;
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let mut n = (WIDE_JOB - bytes).min(len - at);
+            let cut = streamed && n < len - at;
+            if cut {
+                let (from, end) = (dst + at, dst + at + n);
+                n = if end & !63 > from { (end & !63) - from } else { (end.next_multiple_of(64) - from).min(len - at) };
+            }
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+            if bytes >= WIDE_JOB || cut {
+                groups.push(std::mem::take(&mut group));
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    jobs
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    groups
 }
 
 /// With [`wide_back`]: for each of `work` (a copy not in the card's memory
@@ -2224,7 +2268,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_each};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_with, find_pieces, job_groups, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2294,6 +2338,29 @@ mod wide_tests {
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
+    }
+
+    /// Streamed, too, and each long copy is cut where its destination is on
+    /// a line of 64 bytes (no two threads write one line).
+    #[test]
+    fn streamed_copies_cut_into_jobs_copy_the_same_bytes() {
+        let len = 3 * WIDE_JOB + 12345;
+        let src: Vec<u8> = (0..len).map(|i| (i * 31 + i / 977) as u8).collect();
+        let mut dst = vec![0u8; len + 128];
+        let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+        let d = d + (d.wrapping_neg() & 63) + 5;
+        let cuts = [0, 1, 1, 4096, 70_000, WIDE_JOB + 3, 2 * WIDE_JOB + 3, 2 * WIDE_JOB + 9, len];
+        let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
+        for group in job_groups(copies.clone(), true) {
+            let (_, dst, n) = group[group.len() - 1];
+            let whole = copies.iter().any(|c| c.1 + c.2 == dst + n);
+            assert!(whole || (dst + n) % 64 == 0, "a cut off the line");
+        }
+        let jobs = copy_jobs_with(copies, true);
+        assert!(jobs.len() >= 3);
+        wide(jobs);
+        let at = d - dst.as_ptr() as usize;
+        assert!(src[..] == dst[at..at + len]);
     }
 
     /// The pieces found on several threads are the ones a walk piece by
@@ -4032,6 +4099,9 @@ impl Shadow {
             if stale.is_empty() {
                 continue;
             }
+            if self.card.is_some() {
+                crate::host::sends_copied();
+            }
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -4559,6 +4629,9 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        if self.card.is_some() {
+            crate::host::sends_copied();
+        }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
@@ -4606,6 +4679,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if self.card.is_some() {
+            crate::host::sends_copied();
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -4686,6 +4762,7 @@ impl Shadow {
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
+            crate::host::sends_copied();
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -4843,6 +4920,7 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        crate::host::sends_copied();
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -4908,6 +4986,7 @@ impl Shadow {
         if at + gpu.len() > self.len as usize {
             return 0;
         }
+        crate::host::sends_copied();
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
@@ -5011,6 +5090,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        crate::host::sends_copied();
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
