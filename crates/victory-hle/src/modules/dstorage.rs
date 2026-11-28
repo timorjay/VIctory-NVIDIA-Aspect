@@ -837,11 +837,27 @@ pub(crate) mod stream_log {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
+    // Whether this worker ran a request since it last let go of its
+    // buffers ([`release_scratch`]).
+    let mut holding = false;
     loop {
         let Some(job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            if !holding {
+                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let (back, waited) = scheduler.work.wait_timeout(lanes, SCRATCH_IDLE).unwrap_or_else(|e| e.into_inner());
+            lanes = back;
+            if waited.timed_out() {
+                // Given back to the system without the lock.
+                drop(lanes);
+                release_scratch();
+                holding = false;
+                lanes = scheduler.lock();
+            }
             continue;
         };
+        holding = true;
         drop(lanes);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
@@ -1469,12 +1485,6 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    thread_local! {
-        /// A compressed request's source read from its file, and its zlib
-        /// output before BCPack: this worker's, from one request to the next.
-        static SOURCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        static PACKED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     SOURCE.with_borrow_mut(|source_buffer| {
         PACKED.with_borrow_mut(|packed_buffer| {
             let done = (|| {
@@ -1615,6 +1625,33 @@ fn read_source<'a>(request: &Request, buffer: &'a mut Vec<u8>) -> Result<&'a [u8
 /// A worker's buffer kept between requests up to this many bytes; a larger
 /// one is let go after its request, so each worker keeps a few MiB at most.
 const KEEP: usize = 4 << 20;
+
+thread_local! {
+    /// A compressed request's source read from its file, and its zlib
+    /// output before BCPack: this worker's, from one request to the next.
+    static SOURCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PACKED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How long a worker waits with nothing to start before it lets go of the
+/// buffers it keeps between requests ([`release_scratch`]).
+const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Lets go of the buffers this worker keeps from one request to the next:
+/// the source and zlib buffers (up to [`KEEP`] each) and BCPack's records
+/// (up to 8 MiB). Kept, they were up to 16 MiB of every worker's for the
+/// rest of the run once loading was over (a worker a physical core). The
+/// next request takes new ones from the system, as the first one did.
+fn release_scratch() {
+    for buffer in [&SOURCE, &PACKED] {
+        let _ = buffer.try_with(|b| {
+            if let Ok(mut b) = b.try_borrow_mut() {
+                *b = Vec::new();
+            }
+        });
+    }
+    bcpack::release_scratch();
+}
 
 /// `buffer` as `len` zero bytes, as a new `vec![0; len]` would be. Kept from
 /// request to request, a buffer of a MiB or more is not taken from the

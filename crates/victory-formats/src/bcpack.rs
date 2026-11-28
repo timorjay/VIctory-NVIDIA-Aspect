@@ -259,6 +259,28 @@ impl Tables {
     }
 }
 
+thread_local! {
+    /// The lanes' records, 1.5 to 2 times the texture: this thread's,
+    /// from one texture to the next, rather than taken from the system
+    /// and given back for each (most are over a MiB).
+    static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records kept between textures up to this many bytes.
+const KEEP: usize = 8 << 20;
+
+/// Lets go of this thread's records buffer ([`decode`] keeps up to 8 MiB of
+/// it from one texture to the next): for a thread that will decode nothing
+/// for a while. The next [`decode`] takes a new one from the system.
+pub fn release_scratch() {
+    // (A thread already ending has nothing to let go.)
+    let _ = RECORDS.try_with(|buffer| {
+        if let Ok(mut buffer) = buffer.try_borrow_mut() {
+            *buffer = Vec::new();
+        }
+    });
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
@@ -281,14 +303,6 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    thread_local! {
-        /// The lanes' records, 1.5 to 2 times the texture: this thread's,
-        /// from one texture to the next, rather than taken from the system
-        /// and given back for each (most are over a MiB).
-        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    /// Records kept between textures up to this many bytes.
-    const KEEP: usize = 8 << 20;
     RECORDS.with_borrow_mut(|buffer| {
         // Zeroed, as a new buffer was.
         buffer.clear();
@@ -1197,6 +1211,15 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn released_records_give_their_memory_back() {
+        super::RECORDS.with_borrow_mut(|b| b.resize(1 << 20, 0));
+        super::release_scratch();
+        assert_eq!(super::RECORDS.with_borrow(|b| b.capacity()), 0);
+        // A release with nothing held, or a second one, does nothing.
+        super::release_scratch();
+    }
+
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
