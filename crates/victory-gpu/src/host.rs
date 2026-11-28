@@ -8559,6 +8559,7 @@ fn split_line(frames: f64) {
     card_table::line(frames);
     card_rec::line(frames);
     fetch_runs::line(frames);
+    crate::launch::line(frames);
     crate::texture::card::line(frames);
     merge::line(frames);
     place::snapshot_line(frames);

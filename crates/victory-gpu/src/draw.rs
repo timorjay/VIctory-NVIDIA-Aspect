@@ -405,6 +405,13 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Mesh records launched by the card (`crate::launch`): nothing that
+    /// may write arguments was recorded since our last wait for every
+    /// shader write (where a batch would have been opened anew).
+    launch_ordered: bool,
+    /// A dispatch since the title's last wait, which under
+    /// `VICTORY_INDIRECT_BATCH=2`'s reading counts from that wait on.
+    launch_wrote: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -3323,8 +3330,15 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    match self.launch_stage() {
+                        // The pipeline's launch stage runs the groups
+                        // (`crate::launch`): the count as a root constant.
+                        Some(launch) => {
+                            crate::launch::record(list, launch.roots, crate::launch::Launch::Direct(x.min(65_535)));
+                        }
+                        // SAFETY: an open list with everything set.
+                        None => unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) },
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.add(1);
@@ -4003,6 +4017,11 @@ impl State {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
         }
+        if batches() == 2 {
+            self.launch_wrote = true;
+        } else {
+            self.launch_ordered = false;
+        }
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
@@ -4010,6 +4029,7 @@ impl State {
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+            self.launch_ordered = false;
         }
     }
 
@@ -4017,6 +4037,7 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.launch_ordered = false;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -4024,6 +4045,77 @@ impl State {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
+        if std::mem::take(&mut self.launch_wrote) {
+            self.launch_ordered = false;
+        }
+    }
+
+    /// The launch stage of the pipeline the next draw binds
+    /// (`crate::launch`), if it has one.
+    fn launch_stage(&self) -> Option<&'static crate::pipeline::host::Launch> {
+        crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)?.launch.as_ref()
+    }
+
+    /// Before a launched record: our wait for every earlier shader write,
+    /// where a batch of clamps would have been opened anew (something that
+    /// may write arguments since the last one, or a host list of its own).
+    fn launch_order(&mut self, list: &HostList) {
+        const LAUNCH_USE: usize = usize::MAX - 0x79;
+        let fresh = list.first_use(LAUNCH_USE);
+        if fresh || !self.launch_ordered {
+            crate::launch::wait(list);
+            self.launch_ordered = true;
+        }
+    }
+
+    /// Indirect mesh records without a count buffer launched by the
+    /// pipeline's stage (`crate::launch`): `max` records `stride` bytes
+    /// apart at `offset` of the copy `args`, each read by its draw where
+    /// the title wrote it. `None` if they go the clamp's way instead (no
+    /// stage, more records than are launched one by one, or not 4-byte
+    /// aligned).
+    #[allow(clippy::too_many_arguments)]
+    fn launched(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        offset: u64,
+        (stride, max, len): (u32, u32, u64),
+        p: &HostPipeline,
+    ) -> Option<bool> {
+        /// The most records of one call launched one by one.
+        const MOST: u32 = 64;
+        let launch = self.launch_stage()?;
+        if max > MOST || !offset.is_multiple_of(4) || !stride.is_multiple_of(4) {
+            return None;
+        }
+        self.window = None;
+        // As for the clamp: the title's CPU side of the records, at the
+        // submission; the list holds the copy from here on.
+        args.refresh(list, arguments, len);
+        if !self.prepare_for(list, false, true) {
+            return Some(false);
+        }
+        self.launch_order(list);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect kind 10 max {max} at {arguments:#x} launched"), false));
+        #[cfg(feature = "diagnostics")]
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, max, &self.user);
+        // SAFETY: a live buffer.
+        let base = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+        self.mesh_scissor(list, true);
+        let mut ran = true;
+        for i in 0..max {
+            let at = base + u64::from(i) * u64::from(stride);
+            ran &= crate::launch::record(list, launch.roots, crate::launch::Launch::Record(at));
+        }
+        self.mesh_scissor(list, false);
+        self.drew(Some(p));
+        if ran {
+            DRAWN.add(1);
+        }
+        Some(ran)
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
@@ -4153,6 +4245,19 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // Mesh records without a count buffer, of a pipeline with the launch
+        // stage: each draw reads its record itself (`crate::launch`), no
+        // clamp of ours before it.
+        if kind == MESH
+            && count.is_none()
+            && crate::launch::on()
+            && let Some(ran) = self.launched(list, &args, arguments, args.offset(arguments), (stride, max, len), p)
+        {
+            if !ran {
+                why("prepare failed, or no budget for the launch");
+            }
+            return ran;
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -4253,6 +4358,23 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // A mesh call the launch stage does not take (a count buffer, more
+        // records than are launched one by one): the same pipeline without
+        // the stage (`crate::launch`).
+        if kind == MESH
+            && let Some(launch) = self.launch_stage()
+        {
+            let Some(plain) = launch.plain() else {
+                why("no host pipeline without the launch stage");
+                return false;
+            };
+            // SAFETY: an open list and a live pipeline of the same root
+            // signature; the list keeps it.
+            unsafe { list.list.SetPipelineState(plain) };
+            list.keep(plain);
+            self.host_pipeline = plain.as_raw() as usize;
+            crate::launch::plain();
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
