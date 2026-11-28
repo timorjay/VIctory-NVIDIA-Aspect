@@ -204,9 +204,23 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        // A cache that cannot be used for this shader (its file held by
+        // another process for a moment: os error 32, seen after the warm-up
+        // processes of an earlier run were ended) was the shader's error,
+        // and every draw with it was dropped for the whole run. It is
+        // translated without the cache then (a translation that fails fails
+        // the same way again, and that error is the shader's).
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            Err(e) => {
+                let translated = (converter.translate)(container);
+                if translated.is_ok() {
+                    tracing::warn!(error = %format!("{e:#}"), "the shader cache could not be used for a shader: translated without it");
+                }
+                MISSES.fetch_add(1, Ordering::Relaxed);
+                return translated;
+            }
+        };
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
