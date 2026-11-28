@@ -91,6 +91,13 @@
 //!   runs over (under the side's lock) as on the submitting thread; every
 //!   one is joined before the steps that write title memory and before the
 //!   plan takes the runs (`Host::card_before`), as for the CPU's copies.
+//! - `VICTORY_SEND_DMA`: such a copy's sends are taken by the CPU, not the
+//!   copy engine (`send::take` gives way): the copy queue does not wait for
+//!   the drawing queue, where a pass writes the CPU side. What the CPU takes
+//!   was written by the CPU after its waits here ([`copy_writing`]).
+//!   `VICTORY_SEND_FUSED`: the refresh's arena is written only on the CPU's
+//!   way (`Shadow::take` hands its runs over first); [`Shadow::refresh_on_cpu`]
+//!   drops the records over what it writes, as every CPU-side writer does.
 //! - `VICTORY_WC_NO_BACK`: ranges left on the card are not declared, so the
 //!   pass may be given them; it then puts title memory's pages over the
 //!   shaders' bytes there exactly as the CPU's send did.
