@@ -8166,13 +8166,27 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        // With [`trim_submit_clocks`]: when the timed steps in a row began.
+        let trim = trim_submit_clocks();
+        let mut chain: Option<std::time::Instant> = None;
+        let clock = |chain: &mut Option<std::time::Instant>| {
+            if trim { *chain.get_or_insert_with(std::time::Instant::now) } else { std::time::Instant::now() }
+        };
         for (i, step) in self.deferred().copies.iter().enumerate() {
+            // A step that is not timed ends the timed ones before it, before
+            // its own work.
+            if trim
+                && !(matches!(step, Step::Copy(..) | Step::Placed(_)) || matches!(step, Step::Fill(..)) && !wide_fills())
+                && let Some(began) = chain.take()
+            {
+                us += began.elapsed();
+            }
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
-                    let started = std::time::Instant::now();
+                    let started = clock(&mut chain);
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
@@ -8205,12 +8219,12 @@ impl HostList {
                         bytes += len as u64;
                         continue;
                     }
-                    let started = std::time::Instant::now();
+                    let started = clock(&mut chain);
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     (started, len)
                 }
                 Step::Placed(p) => {
-                    let started = std::time::Instant::now();
+                    let started = clock(&mut chain);
                     if crate::heap_marks::kept() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
@@ -8300,8 +8314,13 @@ impl HostList {
                     continue;
                 }
             };
-            us += started.elapsed();
+            if !trim {
+                us += started.elapsed();
+            }
             bytes += copied as u64;
+        }
+        if let Some(began) = chain {
+            us += began.elapsed();
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
@@ -8487,6 +8506,7 @@ fn split_line(frames: f64) {
     one_join_line(frames);
     crate::shadow::checks::line(frames);
     crate::watch::hot_log(frames);
+    crate::watch::reservation_line(frames);
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
     let sends = sender::stats();
@@ -8941,6 +8961,25 @@ mod written_spans_tests {
 fn wide_fills() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
+}
+
+/// Whether a list's steps at submission ([`HostList::run_deferred`]) read the
+/// clock once for each row of timed steps (copies, fills, placed copies),
+/// not twice for each step (`VICTORY_TRIM_SUBMIT_CLOCKS=1`; off by default;
+/// with `VICTORY_AB` naming it, on and off while the title runs). Some 13,000
+/// such steps a frame lie between 20,000 refreshes, mostly in rows; a row
+/// ends at the first step that is not timed, before that step's work, so the
+/// time counted (the frame line's copies ms) is the same but for the few
+/// instructions between the steps of a row (copies done on the card, skipped,
+/// among them). The bytes and the steps are as before.
+///
+/// After stellarr-studio/kelvaroq patch 0053 (`VICTORY_TRIM_SUBMIT_CLOCKS`,
+/// on there): clock reads showed in their profile of the submitting thread
+/// for steps whose time was thrown away (a read for every step, refreshes
+/// and declarations too). This tree already read the clock only for timed
+/// steps; what is left to save is one read of two in a row of them.
+fn trim_submit_clocks() -> bool {
+    crate::asked!("VICTORY_TRIM_SUBMIT_CLOCKS")
 }
 
 /// Whether a submission's textures are brought up to date on several
@@ -9587,7 +9626,7 @@ impl Batch {
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         // (While the submission's asking stands `ask_ahead` asks nothing.)
-        let ahead = spans.len() > 1 && !(batched && crate::watch::asking_stands());
+        let ahead = spans.len() > 1 && !((batched || crate::watch::refresh_scratch()) && crate::watch::asking_stands());
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
@@ -9874,7 +9913,7 @@ impl Batch {
         // One write-watch asking for the copies that lie close together,
         // not one per copy. (While the submission's asking stands
         // `ask_ahead` asks nothing.)
-        let ahead = self.refreshes.len() > 1 && !(batched && crate::watch::asking_stands());
+        let ahead = self.refreshes.len() > 1 && !((batched || crate::watch::refresh_scratch()) && crate::watch::asking_stands());
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
