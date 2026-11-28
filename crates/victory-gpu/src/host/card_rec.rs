@@ -333,10 +333,107 @@ pub(super) struct CheckList {
     pso: ID3D12PipelineState,
     differs: ID3D12Resource,
     table: Arc<Mutex<card_table::Tables>>,
+    /// No range compared is of a copy opened in place: what the title's
+    /// shaders wrote there went through the copies' own buffers
+    /// ([`scoped`]).
+    own_buffers: bool,
 }
 
 // SAFETY: as `SyncList`.
 unsafe impl Send for CheckList {}
+
+/// Whether the compare's first barrier names the buffers the compare reads
+/// and writes (`VICTORY_SCOPED_CARD_BARRIERS=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// The compare's list begins with an unordered-access barrier on every
+/// resource, a wait for every shader write before it: what the
+/// submission's shaders wrote to the copies must be there when the compare
+/// hashes them. With the switch it is one barrier per buffer the compare
+/// touches instead: each copy's card side it reads, the hashes the sync
+/// list's passes stored for it, and the results (`differs`). Every shader
+/// write the compare depends on is to one of those, since the title's
+/// shaders reach a copy only through its own buffer (by its views, or by
+/// address through the views of `SLOT_MEMORY`): a list with a range of a
+/// copy opened in place (`crate::inplace`, its placed buffers alias title
+/// memory) keeps the barrier on everything, as does a list that would name
+/// more than [`SCOPED_MOST`] buffers (a long list of barriers may cost what
+/// the one wait does).
+///
+/// From stellarr-studio/kelvaroq (GPL-3.0-or-later), patch 0030
+/// (`scoped-card-barriers`): there the barrier between the compare and
+/// the fetch in the same list is on the results buffer alone; its first
+/// barrier stays on everything ("the title may use dynamically indexed or
+/// aliased UAVs"). This tree has no fetch in the compare's list, so the
+/// barrier scoped here is the first one, on the reasoning above. Not
+/// measured there or here; a driver may wait for everything at any
+/// unordered-access barrier, so the card's time may not change. To check
+/// in the title: the picture with `VICTORY_REFRESH_CHECK=1` and `upcheck`
+/// (no piece the compare missed), and the card's time per frame
+/// (`card_clock_line`) with `VICTORY_AB=23,VICTORY_SCOPED_CARD_BARRIERS`.
+pub(super) fn scoped() -> bool {
+    crate::asked!("VICTORY_SCOPED_CARD_BARRIERS")
+}
+
+/// The most buffers a scoped first barrier names ([`scoped`]).
+const SCOPED_MOST: usize = 32;
+
+/// Since the last frame-rate line: compare lists begun with barriers on
+/// their own buffers, the barriers, lists that kept the barrier on
+/// everything with the switch on.
+static SCOPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// An unordered-access barrier on `resource`, or on every resource.
+fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer, never released through the
+                // barrier (`ManuallyDrop`); the caller holds the resource.
+                pResource: std::mem::ManuallyDrop::new(resource.map(|r| unsafe { std::mem::transmute_copy(r) })),
+            }),
+        },
+    }
+}
+
+/// The buffers a compare over `passes` (as [`CheckList`] keeps them) and
+/// into `differs` reads and writes, each once; `None` if they are more than
+/// `most`.
+fn scoped_buffers<'a>(
+    passes: impl IntoIterator<Item = (&'a ID3D12Resource, &'a ID3D12Resource)>,
+    differs: &'a ID3D12Resource,
+    most: usize,
+) -> Option<Vec<&'a ID3D12Resource>> {
+    let mut all: Vec<&ID3D12Resource> = vec![differs];
+    for (now, hashes) in passes {
+        for b in [now, hashes] {
+            if !all.iter().any(|a| a.as_raw() == b.as_raw()) {
+                if all.len() == most {
+                    return None;
+                }
+                all.push(b);
+            }
+        }
+    }
+    Some(all)
+}
+
+/// The frame-rate line's (diagnostics), with the switch on or anything
+/// counted.
+#[cfg(feature = "diagnostics")]
+fn scoped_line(frames: f64) {
+    let [lists, barriers, everything] = std::array::from_fn(|i| SCOPED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    if lists + everything == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "compare lists per frame begun with barriers on their own buffers: {lists:.1}, {barriers:.0} barriers; {everything:.1} kept the \
+         barrier on everything (a copy opened in place, or more than {SCOPED_MOST} buffers) (VICTORY_SCOPED_CARD_BARRIERS is {})",
+        if scoped() { "on" } else { "off" },
+    );
+}
 
 impl CheckList {
     /// Of a plan's `ranges` (`flown`: its submission is sent ahead with the
@@ -362,6 +459,7 @@ impl CheckList {
             pso: work.pso.clone(),
             differs: work.differs.0.clone(),
             table: work.table.clone(),
+            own_buffers: !ranges.iter().any(|r| r.compared && r.shadow.in_place()),
         }
     }
 
@@ -380,16 +478,26 @@ impl CheckList {
         unsafe {
             allocator.Reset()?;
             list.Reset(allocator, None)?;
-            // What the submission's shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+            // What the submission's shaders wrote, first: on every
+            // resource, or (`scoped`) on the buffers the compare touches.
+            let asked = scoped();
+            let named = (asked && self.own_buffers)
+                .then(|| scoped_buffers(self.passes.iter().map(|p| (&p.0, &p.1)), &self.differs, SCOPED_MOST))
+                .flatten();
+            match &named {
+                Some(named) => {
+                    let barriers: Vec<D3D12_RESOURCE_BARRIER> = named.iter().map(|b| uav_barrier(Some(b))).collect();
+                    list.ResourceBarrier(&barriers);
+                    SCOPED[0].fetch_add(1, Ordering::Relaxed);
+                    SCOPED[1].fetch_add(barriers.len() as u64, Ordering::Relaxed);
+                }
+                None => {
+                    list.ResourceBarrier(&[uav_barrier(None)]);
+                    if asked {
+                        SCOPED[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetComputeRootUnorderedAccessView(3, self.differs.GetGPUVirtualAddress());
@@ -425,6 +533,7 @@ impl CheckList {
 /// was recorded behind a plan.
 #[cfg(feature = "diagnostics")]
 pub(super) fn line(frames: f64) {
+    scoped_line(frames);
     let [handed, inline, compares, ns] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
     if handed + inline + compares == 0 && !on() {
         return;
