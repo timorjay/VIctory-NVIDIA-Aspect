@@ -189,6 +189,58 @@ pub(crate) fn total_physical_ram() -> Option<u64> {
     })
 }
 
+/// `VICTORY_KEEP_RAM_GB=<n>` (off): the process keeps at least `n` GB of
+/// its memory in the PC's memory (a hard minimum working set). On a PC with
+/// 32 GB, Windows paged the world out from under the title and frames fell
+/// from 22 to 5-10 a second until it was paged back in; with 14 it stayed
+/// at 21-23 GB in memory and those episodes stopped (the research report on
+/// trustno1-coder/VIctory-NVIDIA, its pull request 568). It saves no
+/// memory: other programs are paged out instead, so leave room for them.
+/// At most three quarters of the PC's memory is asked for; if Windows
+/// refuses, that is said and the run goes on.
+fn keep_ram() {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Some(gb) = std::env::var("VICTORY_KEEP_RAM_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|gb| *gb > 0.0)
+    else {
+        return;
+    };
+    let total = total_physical_ram().unwrap_or(0);
+    let asked = (gb * (1u64 << 30) as f64) as u64;
+    let most = total / 4 * 3;
+    let min = asked.min(most);
+    if min == 0 {
+        return;
+    }
+    // SAFETY: our own process's pseudo-handle; plain sizes.
+    let ok = unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            min as usize,
+            total.max(min) as usize,
+            QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        )
+    } != 0;
+    if ok {
+        tracing::info!(
+            kept_mb = min >> 20,
+            asked_mb = asked >> 20,
+            "the process keeps at least this much in the PC's memory (VICTORY_KEEP_RAM_GB)"
+        );
+    } else {
+        tracing::warn!(
+            kept_mb = min >> 20,
+            error = %std::io::Error::last_os_error(),
+            "Windows refused the minimum working set (VICTORY_KEEP_RAM_GB): the run goes on without it"
+        );
+    }
+}
+
 /// Whether the PC has 32 GB of memory or less (`VICTORY_LIMITED_RAM=1` or
 /// `0` decides instead): the 18-25 GB the layer and the title commit
 /// in the world leave such a PC little room, and memory kept for reuse goes
@@ -1031,6 +1083,7 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         tracing::info!(allocator = crate::heap::name(), "the runtime's heap");
+        keep_ram();
         console_title("victory: making the host device");
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
