@@ -526,6 +526,12 @@ It needs a save that has been through the first start. A new save stops at the
 title's legal terms, which you accept yourself; the script never clicks through
 them. The player stands where the save left them: it does not walk a route.
 
+`scripts\watch-run.ps1` watches such runs and prints a line only when one looks
+stuck: the title runs but its log stops growing (STALL), the same while it keeps a
+core busy (SPIN), nothing has run or changed for 15 minutes (QUIET, a step of
+`ab.ps1` that does not end), or the title ended before its summary was written
+(GONE); plus a heartbeat every 10 minutes. It only reads.
+
 The parts can be used on their own in a diagnostics build:
 - `VICTORY_KEYS` presses keys at set times.
 - `VICTORY_KEYS_UNTIL_WORLD=<seconds>` stops those keys once every frame has run 500
