@@ -152,6 +152,10 @@ Both are in the shader cache's key, so each setting has its own cache. Measure w
   - Never compiled by FXC; it logs and stays off if the compile fails.
   - Level 2, GPU atomics on system memory, and a copy given back after a remap are untested.
   - Its default rule keeps today's bytes. The research's "shader wins" rule is `VICTORY_CARD_MERGE_KEEP`.
+  - It was reviewed against every other package after the merge (`cpu/L2`). With the send thread its pass is
+    handed over behind the sync list. With the lazy compare its pieces are held back as the compare's are. Title
+    writes and copies at their place also wait for passes reading other views of their pages. Its own hash
+    passes are recorded one by one even with `VICTORY_CARD_INDIRECT`.
 - **`VICTORY_HEAP_WARM`:** ported from descriptions of El1xr's code; the pass could not fetch the source itself.
 - **A single sparse mirror of title memory on the card (Xenia's model): not attempted.** It is a rewrite of the
   copy model, not a change behind a switch.
