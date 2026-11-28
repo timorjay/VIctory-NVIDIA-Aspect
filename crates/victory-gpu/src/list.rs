@@ -205,10 +205,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and since when it waits (ms).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -234,6 +234,38 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Seconds a host list waits idle before it is let go, past the
+/// [`IDLE_KEEP`] kept anyway (`VICTORY_LIST_IDLE_S`, 30; 0: never, as before).
+/// The pool fills to its 512 in the burst of lists made while the world
+/// loads and stayed full: lists are taken newest first, so the oldest were
+/// never used again, each with its allocators and its prelude's (about
+/// 0.76 MB of private memory a list made; list review M-1, item E2).
+#[cfg(windows)]
+fn idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_LIST_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30) * 1000)
+}
+
+/// Idle host lists kept however long they wait: more than a frame's worth
+/// in gameplay, so that none is made again for want of one.
+#[cfg(windows)]
+const IDLE_KEEP: usize = 256;
+
+/// Lets go of the idle lists that waited longer than [`idle_ms`], oldest
+/// first, down to [`IDLE_KEEP`]. Called with the pool held; the lists are
+/// dropped by the caller after it is let go.
+#[cfg(windows)]
+fn idle_too_long(idle: &mut (Vec<Idle>, u64), now: u64) -> Vec<Idle> {
+    let ms = idle_ms();
+    if ms == 0 || idle.0.len() <= IDLE_KEEP {
+        return Vec::new();
+    }
+    let old = idle.0.iter().take(idle.0.len() - IDLE_KEEP).take_while(|i| now.saturating_sub(i.2) > ms).count();
+    let gone: Vec<Idle> = idle.0.drain(..old).collect();
+    idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+    gone
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -249,13 +281,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, ..)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -282,10 +314,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
             idle.1 += bytes;
         }
     }
+    // Those idle too long go, outside the pool's lock.
+    let gone = idle_too_long(&mut IDLE.lock().unwrap_or_else(|e| e.into_inner()), crate::host::now_ms());
+    drop(gone);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
