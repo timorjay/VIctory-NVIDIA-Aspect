@@ -47,6 +47,54 @@ pub(crate) fn on_wine() -> bool {
     *WINE
 }
 
+/// The title's own memory, as far as the runtime sees it: pages of its
+/// physical-page sections committed (each counted once, whichever view;
+/// [`Section::committed`]), and private memory `XMemVirtualAlloc` committed
+/// less what the title's `VirtualFree` let go (counted only with
+/// `VICTORY_XMEM_USED=title`). For [`XMemGetWorkingSetStatistics`].
+static TITLE_SECTION_BYTES: AtomicUsize = AtomicUsize::new(0);
+static TITLE_PRIVATE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets a section page's committed bit; counts the page if it was not set.
+fn mark_committed(word: &std::sync::atomic::AtomicU64, bit: u64) {
+    if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+        TITLE_SECTION_BYTES.fetch_add(PAGE, Ordering::Relaxed);
+    }
+}
+
+/// Committed private bytes in `[address, address + size)`, or with `size`
+/// 0 in the whole allocation `address` begins (as `MEM_RELEASE` frees it).
+fn committed_private(address: usize, size: usize) -> usize {
+    use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+    let end = if size == 0 { usize::MAX } else { address.saturating_add(size) };
+    let (mut at, mut sum) = (address, 0usize);
+    while at < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own process into a sized structure.
+        let got = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if got == 0 || info.RegionSize == 0 || (size == 0 && info.AllocationBase as usize != address) {
+            break;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+            sum += region_end.min(end) - at.max(info.BaseAddress as usize);
+        }
+        at = region_end;
+    }
+    sum
+}
+
+/// Whether the title is told its own memory as what it uses
+/// (`VICTORY_XMEM_USED=title`) rather than all the process has committed
+/// (the default, as before).
+fn xmem_used_title() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_XMEM_USED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("title")));
+    *ON
+}
+
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
@@ -156,6 +204,10 @@ pub extern "system" fn XMemVirtualAlloc(
             )
         }
     };
+    // What of the range was committed before, to count only what this adds.
+    // (Counted only when the title is to be told: the queries cost.)
+    let counting = xmem_used_title() && kind & MEM_COMMIT != 0;
+    let before = if counting && !base.is_null() { committed_private(base as usize, size) } else { 0 };
     let mut at = allocate();
     if at.is_null() && kind & MEM_COMMIT != 0 {
         // At the commit limit: once more after the layer lets go of what it
@@ -193,6 +245,10 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && counting {
+        let added = if base.is_null() { size.next_multiple_of(4096) } else { committed_private(at as usize, size).saturating_sub(before) };
+        TITLE_PRIVATE_BYTES.fetch_add(added, Ordering::Relaxed);
     }
     // Views and holes only: the GPU side need not ask the kernel what was
     // written there (it would refuse).
@@ -454,7 +510,7 @@ impl Section {
                 return None;
             }
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                mark_committed(&self.committed[p / 64], 1 << (p % 64));
             }
             page += run;
         }
@@ -483,7 +539,7 @@ impl Section {
         }
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            mark_committed(word, bit);
         }
         true
     }
@@ -508,6 +564,10 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        let pages: u32 = self.committed.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
+        let _ = TITLE_SECTION_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+            Some(b.saturating_sub(pages as usize * PAGE))
+        });
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
@@ -1852,9 +1912,10 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let own = TITLE_SECTION_BYTES.load(Ordering::Relaxed) + TITLE_PRIVATE_BYTES.load(Ordering::Relaxed);
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: if xmem_used_title() { own } else { counters.PagefileUsage },
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -1874,7 +1935,10 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
-            "the title asks how much memory it uses"
+            process_mb = counters.PagefileUsage >> 20,
+            own_mb = own >> 20,
+            told = if xmem_used_title() { "its own" } else { "the process's" },
+            "the title asks how much memory it uses (VICTORY_XMEM_USED=title: told its own)"
         );
     }
     // SAFETY: checked non-null; the title passes room for the structure.
@@ -1911,8 +1975,19 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    // What the title's own memory loses ([`TITLE_PRIVATE_BYTES`]).
+    const MEM_DECOMMIT: u32 = 0x4000;
+    let freeing = if xmem_used_title() && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 && !address.is_null() {
+        committed_private(address as usize, if kind & MEM_RELEASE != 0 { 0 } else { size })
+    } else {
+        0
+    };
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let done = unsafe { VirtualFree(address, size, kind) };
+    if done != 0 && freeing > 0 {
+        let _ = TITLE_PRIVATE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(freeing)));
+    }
+    done
 }
 
 pub(crate) fn module() -> HleModule {
