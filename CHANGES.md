@@ -59,7 +59,7 @@ tests. Each has a switch back.
 | `e583c93` | PCs with 32 GB or less keep 128 MiB of spare scratch, not 1 GiB | `limited_host_ram` | `VICTORY_LIMITED_RAM` (by the PC) |
 | `f97db46` | An opt-in hard minimum working set | 568 | `VICTORY_KEEP_RAM_GB` (off) |
 | `2e7c1bc` | Commit headroom counts what page files can still grow by (the registry's `PagingFiles`, `REG_MULTI_SZ` or `REG_SZ`), for the library's pressure rule | 339 | `VICTORY_PAGEFILE_GROWTH` (on) |
-| `c57234a` | With under 10 GiB of shared memory and CPU-mapped card memory, windows (3,072 MiB, at most a quarter of the card) and sends go to card memory the CPU maps, for every launcher | 6, 293 | `VICTORY_SMALL_SHARED` (by the PC) |
+| `c57234a` | With under 10 GiB of shared memory and CPU-mapped card memory, windows (3,072 MiB, at most a quarter of the card) go to card memory the CPU maps, for every launcher (sends too at first; taken back for the submitting thread's 5 ms a frame) | 6, 293 | `VICTORY_SMALL_SHARED` (by the PC) |
 | `d9d77fb` | At the commit limit, the title's commit is tried again after the layer lets go of its spare scratch, sends and snapshot pool | 1118, 953 | |
 | `68c4851` | Indirect budgets are 256-byte slots of shared 64 KiB slabs (about 37 MB) | memory stack, `VICTORY_BUDGET_PACK` | `VICTORY_BUDGET_PACK` (on) |
 | `33e62bb` | The start warns of no page file, or one that can grow to under 8 GB | configuration (windows-memory.md) | |

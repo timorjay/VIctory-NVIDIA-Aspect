@@ -531,6 +531,13 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// card's budget (8 GB cards also need room for frame generation).
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&most) = MOST.get() {
+        return most;
+    }
+    // (Asked before the device is made: not decided yet.)
+    if host().is_none() {
+        return 0;
+    }
     *MOST.get_or_init(|| {
         if let Some(mb) = std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             return mb << 20;

@@ -246,7 +246,7 @@ fn keep_ram() {
 /// (`VICTORY_SMALL_SHARED=1` or `0` decides instead). On such PCs the shared
 /// segment, not the PC's memory, is what runs out first: a 16 GB PC's
 /// filled within a minute of the world and the run died (0x8007000E). With
-/// windows of title memory and send memory in card memory the CPU maps, the
+/// windows of title memory (and send memory) in card memory the CPU maps, the
 /// research report on trustno1-coder/VIctory-NVIDIA (its pull requests 6 and
 /// 293) saw a 16 GB PC with a 4070 Ti SUPER go from out of memory to 3.0-3.8
 /// GB of shared memory in use. Decided once the device is made, and logged.
@@ -268,8 +268,8 @@ pub(crate) fn small_shared() -> bool {
         tracing::info!(
             small,
             shared_budget_mb = shared >> 20,
-            "the PC's memory the card shares (VICTORY_SMALL_SHARED): when small, windows of title memory and send memory \
-             go to card memory the CPU maps unless VICTORY_WINDOWS_BAR_MB or VICTORY_SEND_BAR say otherwise"
+            "the PC's memory the card shares (VICTORY_SMALL_SHARED): when small, windows of title memory go to card \
+             memory the CPU maps unless VICTORY_WINDOWS_BAR_MB says otherwise"
         );
         small
     })

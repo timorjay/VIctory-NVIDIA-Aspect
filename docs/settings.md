@@ -404,8 +404,9 @@ What to expect:
   takes precedence. Every other launcher now gets the same from the runtime:
   when the memory the card may share is under 10 GiB and the card has
   CPU-mapped memory, windows go there (3,072 MiB, at most a quarter of the
-  card's budget) and so does send memory (`VICTORY_SEND_BAR`), unless set
-  (`VICTORY_SMALL_SHARED=0` turns the rule off).
+  card's budget), unless set (`VICTORY_SMALL_SHARED=0` turns the rule off).
+  Send memory stays in the PC's (`VICTORY_SEND_BAR=1` moves it too, at some
+  5 ms a frame of the submitting thread).
 
 ### More than one card, and other cards
 
