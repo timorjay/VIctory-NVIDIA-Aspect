@@ -129,6 +129,10 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<SentRuns>,
+    /// With `VICTORY_UNDER_MASKS` ([`crate::masked`]): the title's words
+    /// under flights' writes by mask, not taken yet, and sent. Locked inside
+    /// `dirty`'s lock.
+    masks: Mutex<crate::masked::Masks>,
     /// Whether something was put into `dirty` since it was last taken.
     /// Shared with the copy's entry in [`CARDED`], so that [`card_dirty`]
     /// can pass over a copy with nothing to go up without making it alive.
@@ -675,10 +679,15 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                     sent.forget(fetched);
                     sent.note_joined(sent_as, ranges.clone());
                 }
-                ranges
+                // The masks with them, numbered as they are (a copy with
+                // masks alone is there with no range): the send takes their
+                // words by that number (`Shadow::card_masks_of`).
+                let masked = !c.masks.lock().unwrap_or_else(|e| e.into_inner()).take(sent_as, relay(), fetched).is_empty();
+                (ranges, masked)
             })
             .unwrap_or_default();
-        if !ranges.is_empty() {
+        let (ranges, masked) = ranges;
+        if !ranges.is_empty() || masked {
             out.push((shadow, ranges));
         }
         true
@@ -4213,6 +4222,24 @@ impl Shadow {
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            if self.card.is_some() && crate::host::words_under() && relay() && crate::masked::on() && at.is_multiple_of(4) && n.is_multiple_of(4) {
+                // The words that differ, by mask, 4 KiB at a time
+                // ([`crate::masked`]): the CPU side takes the title's (where
+                // they are the same it holds them already), and no run.
+                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let mut masks = Vec::new();
+                for (k, (title, held)) in title.chunks(crate::masked::WORDS * 4).zip(held.chunks_mut(crate::masked::WORDS * 4)).enumerate() {
+                    if let Some(mask) = crate::masked::Masked::of(at + k * crate::masked::WORDS * 4, title, held) {
+                        held.copy_from_slice(title);
+                        masks.push(mask);
+                    }
+                }
+                if let Some(was) = was.filter(|_| !masks.is_empty()) {
+                    crate::host::upcheck::note(self.id, at, &was, held);
+                }
+                self.card_masked(masks);
+                return Ok(Some(Vec::new()));
+            }
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
@@ -4723,6 +4750,39 @@ impl Shadow {
         self.card_changed_runs(std::iter::once((from, to)));
     }
 
+    /// Pages of the title's words under flights' writes, by mask, to go to
+    /// the card's side with its changed runs ([`crate::masked`]).
+    fn card_masked(&self, pages: Vec<crate::masked::Masked>) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if pages.is_empty() {
+            return;
+        }
+        crate::masked::EVER.store(true, Ordering::Relaxed);
+        crate::masked::MADE[0].fetch_add(pages.len() as u64, Ordering::Relaxed);
+        crate::masked::MADE[1].fetch_add(pages.iter().map(|p| u64::from(p.count())).sum(), Ordering::Relaxed);
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        card.masks.lock().unwrap_or_else(|e| e.into_inner()).put(pages);
+        // (Under the lock: what takes the list sees them or finds it set.)
+        card.touched.store(true, Ordering::Release);
+    }
+
+    /// The masks [`card_dirty`] took for the send numbered `sent_as`
+    /// ([`crate::masked`]; with the relay).
+    pub(crate) fn card_masks_of(&self, sent_as: u64) -> Vec<crate::masked::Masked> {
+        self.card.as_ref().map_or_else(Vec::new, |c| c.masks.lock().unwrap_or_else(|e| e.into_inner()).taken_as(sent_as))
+    }
+
+    /// [`Shadow::card_masks_of`] as ranges of the copy, for its pieces to be
+    /// hashed again after the store.
+    pub(crate) fn card_masked_spans(&self, sent_as: u64) -> Vec<(usize, usize)> {
+        if !crate::masked::EVER.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.card.as_ref().map_or_else(Vec::new, |c| c.masks.lock().unwrap_or_else(|e| e.into_inner()).taken_spans(sent_as))
+    }
+
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {
@@ -5004,6 +5064,8 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < at + n && b > at).collect();
             sent.near(fetched_after, at, at + n, &mut skip);
+            // (And the words of masks, which are the title's.)
+            card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, at, at + n, &mut skip);
             skip
         };
         title.clear();
@@ -5039,6 +5101,7 @@ impl Shadow {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                masks: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
@@ -5100,6 +5163,8 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
+            // (And the words of masks, which are the title's.)
+            card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, from, to, &mut skip);
             skip
         };
         let mut put = 0;
@@ -5196,6 +5261,7 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
+            masks: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
         });
@@ -5617,6 +5683,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
+                    masks: Mutex::default(),
                 touched: Default::default(),
                     size,
                 };
@@ -5854,6 +5921,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
+        masks: Mutex::default(),
         touched: Default::default(),
         size: len,
     });
@@ -5951,6 +6019,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                masks: Mutex::default(),
                 touched: Default::default(),
                 size: len,
             };

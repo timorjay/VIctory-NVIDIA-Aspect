@@ -59,6 +59,8 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod masked;
 pub mod list;
 pub mod object;
 pub mod pipeline;
