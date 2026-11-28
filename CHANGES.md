@@ -334,6 +334,87 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## Easy, low-risk items from the list (2026-11-28)
+
+Every item rated easy and low-risk (E/L) on the research list, one commit each.
+Picked commits keep their authors and name their sources; where a source had
+to be adapted, its message says how. Nothing here changes the picture.
+
+| Item | Commit | From | What it does | Switch (default) |
+|---|---|---|---|---|
+| B12 | `567974d` | harrisotiropoulos-jpg (trustno1-coder pull request 81) | The pipeline library is saved at most every 180 s while pipelines are still being made, and every 600 s while the PC is short of memory (a local check with trustno1's thresholds stands in for its `residency` module) | `VICTORY_LIBRARY_SAVE_BUSY_S` (180; 20 as before) |
+| B13 | `0616998`, `bc9e697` | ours | autotest closes the title as its close button does (the library is saved on the way out) and takes its frames through `VICTORY_CAPTURE_TRIGGER` at set seconds outside the measured window | `VICTORY_CAPTURE_TRIGGER`, `VICTORY_CAPTURE_POWERS_UNTIL` |
+| B9 | `ae3defa` | ours | Thin LTO for release and diag builds (build time unchanged here) | |
+| B10 | `9c5162c`, `96450e7` | ours | mimalloc as an option for the runtime's own heap; off by default (see below) | `VICTORY_ALLOCATOR=mimalloc` (off) |
+| C10 | `c9ce659` | notquiteog d305c18, ec3bd56 | Objects let go are queued per thread, not in one locked list | `VICTORY_RETIRE_SHARDS` (on) |
+| C2 | `f6d10a7` | PiloteCode ad64182 | Card copies with nothing to send are passed over by their mark alone | `VICTORY_CARD_DIRTY_FLAGS` (on) |
+| C8 | `c6817de` | Dastano 2218714 | Card-step fills next to each other are read by one copy | `VICTORY_HEAVY_CARD_RUNS` (on) |
+| C9, C4 | `12398e0` | Dastano 37c75f2 (its `host.rs` half needs code we lack) | Refreshes that copy nothing, and ranges asked ahead, found by binary search; ZigZagBoi1's change for C4 did the same and was dropped | `VICTORY_REFRESH_SKIP` (on) |
+| C13 | `e7991d1` | readmet3xt-lab 769fe52, 96dfd9b | Heap-record sync in place, spans' lock spared, finer jobs. Measured only on AMD | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_SYNC_FINE` (off) |
+| B8 | `8895bc6` | readmet3xt-lab 8c1fa5d, 2de963d | Helpers woken only for the jobs there are; the texture queue sorted outside its lock | |
+| A12 | `7c21c45` | beloooo (Belobug) e942896, by hand | Card memory by address counted right; array views of held copies show the right levels | |
+| B6 | `150b39d`, `2fae3b5`, `0cf9607` | Esteban Viera 74eda3b, ca7e76a, c9ce62f | Cheaper per-draw map hashing; the early texture pass's frame looked at before swapping; placed texture sizes without filler words | |
+| B7 | `ae7d01e`, `364923a` | Pavel ee0338a; FADZIII deee2d4 (its keep part) | A list keeps each object once; descriptor slots take a reference only when they view another resource | |
+| C7 | `1ae1a27` | Henrique Bueno aaf98d7 | Dynamic descriptor slots searched a word at a time | |
+| B3 | `73a3aa6`, `570541d` | ours; f36a0fc (its meter half) | Memory map walked every 60th memory line (was 6th); the frame meter's lines written on a thread of ours | `VICTORY_METER_THREAD` (on) |
+| B4 | `0981acd` | Esteban Viera a96549d | DirectStorage walls-trace list kept only with the trace; compressed bytes let go once inflated | |
+| B5 | `9943a3c` | Esteban Viera (cool_fox pull request 47) | Title memory reads zero only the bytes no run covers | |
+| D1 | `ec581a7` | Gooseman (NitricAcidDev) c9c31c7 | The guards' lock is spun on for 200 µs before sleeping | `VICTORY_GUARD_SPIN` (200) |
+| E3 | `d8e4d51`, `01a104d` | welisonzika14-jpg df6447c; soldsawn (pull request 5) e3da461 | The idle snapshot pool let go; texture read scratch capped at 32 MiB a thread; a heap's buffer ranges live and die with the heap | |
+
+Not done, and why:
+- **A10** (`!reserved` for levels on demand, ZigZagBoi1): in our tree it
+  would switch levels on demand on, and when the card has no room that drops levels
+  a draw samples (our own `tiles.rs` test shows it). Not picture-neutral.
+- **C12** (threads off the title's processors, Biskwit): it moves only threads that
+  exist with `VICTORY_THIN=1`, which the launchers turn off.
+- **A3** (`VICTORY_BVH_MISS=0` against the late banding): tested separately below.
+
+### Measured
+
+RTX 5070, Series S 540p, the default launcher set, `scripts\ab.ps1` (60 s runs
+measured once no pipeline is left to make, alternating, warm caches).
+
+This batch against `4dc8595` (5 pairs, the process heap):
+
+| | paired mean (95% interval) |
+|---|---|
+| fps | +0.3 (−0.4 to 1.0) |
+| fps, lowest 5% | +1.0 (−0.4 to 2.4) |
+| ms/frame p95 | −3.7 (−8.9 to 1.5) |
+| preparing ms | −1.4 (−2.9 to 0.1) |
+| cores busy | +0.3 (0.0 to 0.7) |
+| private MB at start | −56 (−213 to 102) |
+| private MB a minute | −40 (−113 to 34) |
+
+Within noise: the gains the source forks measured do not show above this setup's
+spread of about 0.5 fps, and nothing got worse. No warning kind is new, and the
+frames match. The fixes among them (card memory counted right, array views,
+destroyed heaps no longer keeping their copies) count on their own.
+
+mimalloc, on the same build against the process heap (3 pairs each):
++0.5 fps (0.0 to 1.0) and 2.5 ms less preparing (1.3 to 3.8), but 1,068 MB more
+private memory (942 to 1,194). With `MIMALLOC_PURGE_DELAY=0` and
+`MIMALLOC_ARENA_EAGER_COMMIT=0` still 1,095 MB more and no fps gain. So it is an
+opt-in.
+
+The guards' lock spin (D1), on the same build against `VICTORY_GUARD_SPIN=0`
+(3 pairs): +1.0 fps (−1.3 to 3.2), CPU a frame −4 ms (−53 to 45); cores busy
++0.4 (−0.2 to 0.9), in step with the frames. Kept on.
+
+### Notes for whoever builds this
+
+- Adding the mimalloc crate changed `Cargo.lock`, which is part of the shader
+  translator's fingerprint (`crates/victory-gpu/build.rs`): the first launch
+  translates every shader again and makes its pipelines anew, once.
+- After any rebuild of `victory.exe`, the first launch made about 900 early
+  pipelines again (NVIDIA's own cache did not serve them for the new executable),
+  for several minutes; the next launch of the same build was ready at once.
+  autotest waits for that and `ab.ps1` warms each build first.
+- `ab.ps1` builds a commit in `%TEMP%\victory-ab-target\<sha>`: in
+  `%LOCALAPPDATA%\victory\ab` the build failed every time with os error 32 (files
+  rustc had just written held open by something else).
+
 ## Faster, fairer testing (2026-11-28)
 
 An A/B on 2026-11-27 took about three hours, less than half of it measuring.
