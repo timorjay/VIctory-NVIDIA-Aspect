@@ -2102,15 +2102,24 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back. `now` is when ([`now_ms`]).
-    fn give(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
-        if self.bytes + size > most {
-            return Some(thing);
+    /// Keeps `thing` (`size` bytes); `now` is when ([`now_ms`]). What does
+    /// not fit under `most` comes back for the caller to let go: with
+    /// `evict`, the oldest things kept, as many as make room (the newest,
+    /// of the sizes asked for now, stay); without, or if `thing` alone is
+    /// past `most`, `thing` itself.
+    fn give(&mut self, thing: T, size: u64, most: u64, now: u64, evict: bool) -> Vec<(T, u64)> {
+        if size > most || (!evict && self.bytes + size > most) {
+            return vec![(thing, size)];
+        }
+        let mut out = Vec::new();
+        while self.bytes + size > most {
+            let (old, old_size, _) = self.kept.remove(0);
+            self.bytes -= old_size;
+            out.push((old, old_size));
         }
         self.bytes += size;
         self.kept.push((thing, size, now));
-        None
+        out
     }
 
     /// The things kept past the first `keep` bytes that were given `ms` or
@@ -2172,24 +2181,50 @@ fn let_go_stale_chunks() {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// Whether a full [`SPARE`] lets go of its oldest chunks for one given back
+/// (on by default; `VICTORY_SCRATCH_EVICT=0`: the one given back is let go,
+/// as before). Refused, the chunk a list just gave back was freed while the
+/// oldest stayed: once the pool was full of chunks of a size nobody asked
+/// for any more, every chunk a list asked for was a new upload buffer (the
+/// research report on trustno1-coder/VIctory-NVIDIA, its pull request 973:
+/// 415 MB/s of new buffers to none, 7.5 to 14.1 fps on a PC under memory
+/// pressure). The oldest is also the one least likely to be read by a
+/// shader that runs past its view (`keep_freed`).
+fn scratch_evicts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_EVICT").is_none_or(|v| v != "0"))
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+/// A list's small first chunk ([`SCRATCH_FIRST`]) may be a kept chunk of
+/// the full size when no small one is kept: no new buffer is made for it.
+fn take_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    if scratch_pool() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = match spare.take(size) {
+            Some(chunk) => Some((chunk, size)),
+            None if size == SCRATCH_FIRST => spare.take(SCRATCH_CHUNK).map(|c| (c, SCRATCH_CHUNK)),
+            None => None,
+        };
+        drop(spare);
+        if let Some((chunk, size)) = taken {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some((chunk, size));
+        }
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
-        buffer,
-        data: data as usize,
-    })
+    Some((
+        Chunk {
+            buffer,
+            data: data as usize,
+        },
+        size,
+    ))
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -2203,22 +2238,24 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let now = now_ms();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let most = if keep_freed() { SPARE_KEPT } else { SPARE_MOST };
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                spare.give(chunk, size, if keep_freed() { SPARE_KEPT } else { SPARE_MOST }, now)
-            } else {
-                Some(chunk)
-            };
-            match back {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
+            if !scratch_pool() {
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                freed.push(chunk);
+                continue;
+            }
+            // Kept: counted as spare; what comes back (this one or older
+            // ones) is spare no more, and alive no more.
+            ALIVE[3].fetch_add(1, Ordering::Relaxed);
+            ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            for (gone, gone_size) in spare.give(chunk, size, most, now, scratch_evicts()) {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(gone_size, Ordering::Relaxed);
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(gone_size, Ordering::Relaxed);
+                freed.push(gone);
             }
         }
     }
@@ -7295,7 +7332,7 @@ impl HostList {
                 SCRATCH_CHUNK
             };
             let chunk = take_chunk(host, size)?;
-            s.chunks.push((chunk, size));
+            s.chunks.push(chunk);
             s.used = 0;
         }
         let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
@@ -10279,12 +10316,12 @@ mod spare {
     fn kept_things_come_back_by_size_within_the_limit() {
         let mut spare: Spare<u32> = Spare::new();
         assert_eq!(spare.take(4), None);
-        assert_eq!(spare.give(1, 4, 10, 0), None);
-        assert_eq!(spare.give(2, 1, 10, 0), None);
-        assert_eq!(spare.give(3, 4, 10, 0), None);
+        assert_eq!(spare.give(1, 4, 10, 0, false), vec![]);
+        assert_eq!(spare.give(2, 1, 10, 0, false), vec![]);
+        assert_eq!(spare.give(3, 4, 10, 0, false), vec![]);
         assert_eq!(spare.bytes, 9);
         // Past the limit: handed back, nothing changes.
-        assert_eq!(spare.give(4, 4, 10, 0), Some(4));
+        assert_eq!(spare.give(4, 4, 10, 0, false), vec![(4, 4)]);
         assert_eq!(spare.bytes, 9);
         assert_eq!(spare.take(2), None, "no thing of that size");
         assert_eq!(spare.take(4), Some(3));
@@ -10300,9 +10337,9 @@ mod spare {
     #[test]
     fn stale_things_past_the_floor_go_oldest_first() {
         let mut spare: Spare<u32> = Spare::new();
-        assert_eq!(spare.give(1, 4, 100, 0), None);
-        assert_eq!(spare.give(2, 4, 100, 10), None);
-        assert_eq!(spare.give(3, 4, 100, 50), None);
+        assert_eq!(spare.give(1, 4, 100, 0, false), vec![]);
+        assert_eq!(spare.give(2, 4, 100, 10, false), vec![]);
+        assert_eq!(spare.give(3, 4, 100, 50, false), vec![]);
         // Nothing is old enough yet.
         assert!(spare.stale(0, 60, 59).is_empty());
         // 1 and 2 are; with 4 bytes kept anyway, both go.
@@ -10312,10 +10349,28 @@ mod spare {
         assert!(spare.stale(4, 60, 1_000).is_empty());
         // Taken and given again: young again.
         assert_eq!(spare.take(4), Some(3));
-        assert_eq!(spare.give(3, 4, 100, 1_000), None);
+        assert_eq!(spare.give(3, 4, 100, 1_000, false), vec![]);
         assert!(spare.stale(0, 60, 1_050).is_empty());
         assert_eq!(spare.stale(0, 60, 1_060), vec![(3, 4)]);
         assert_eq!(spare.bytes, 0);
+    }
+
+    /// Full, a pool that evicts keeps the thing given back and lets go of
+    /// the oldest, as many as make room; one past the limit alone comes
+    /// back.
+    #[test]
+    fn a_full_pool_lets_go_of_its_oldest() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.give(1, 1, 10, 0, true), vec![]);
+        assert_eq!(spare.give(2, 4, 10, 1, true), vec![]);
+        assert_eq!(spare.give(3, 4, 10, 2, true), vec![]);
+        // 9 kept: a 4 needs 1 and 2 gone (5 bytes) to fit.
+        assert_eq!(spare.give(4, 4, 10, 3, true), vec![(1, 1), (2, 4)]);
+        assert_eq!(spare.bytes, 8);
+        assert_eq!(spare.give(5, 11, 10, 4, true), vec![(5, 11)]);
+        assert_eq!(spare.bytes, 8);
+        assert_eq!(spare.take(4), Some(4));
+        assert_eq!(spare.take(4), Some(3));
     }
 }
 
