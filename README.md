@@ -198,6 +198,35 @@ Also in, on by default:
   library once and builds it again: expect the first-launch hitches once more.
 - `scripts/play-nvidia.ps1` sets `VICTORY_D3D12_DRED=faults`: device-removed
   data records only the faulting address, without per-submission breadcrumbs.
+- CPU and memory work from other forks (2026-11-28; [CHANGES.md](CHANGES.md)).
+  Each does the same work in less time or holds less, with no change to the
+  picture; the ones with a switch can be turned off with it:
+  - release and diag builds use thin LTO;
+  - objects let go are queued per thread (`VICTORY_RETIRE_SHARDS=0`: one
+    locked list);
+  - card copies with nothing to send are passed over by their mark
+    (`VICTORY_CARD_DIRTY_FLAGS=0`), and card-step fills next to each other
+    are read by one copy (`VICTORY_HEAVY_CARD_RUNS=0`);
+  - refreshes that copy nothing are found by a binary search
+    (`VICTORY_REFRESH_SKIP=0`);
+  - the guards' lock is spun on for 200 µs before sleeping
+    (`VICTORY_GUARD_SPIN=0`);
+  - the frame meter's lines are written on a thread of ours
+    (`VICTORY_METER_THREAD=0`), and the memory map is walked every 60th memory
+    line instead of every 6th;
+  - the pipeline library is saved at most every 180 s while pipelines are
+    still being made (`VICTORY_LIBRARY_SAVE_BUSY_S=20`: as before), and every
+    600 s while the PC is short of memory;
+  - dynamic descriptor slots are searched a word at a time, a list keeps each
+    object once, descriptor slots take a reference only when they view another
+    resource, per-draw maps use a cheaper hash, helpers are woken only for the
+    jobs there are, and the texture queue is sorted outside its lock;
+  - memory held for good is let go: the idle snapshot pool, texture read
+    scratch over 32 MiB a thread, the ranges of destroyed heaps, the
+    DirectStorage walls-trace list, compressed bytes once inflated;
+  - title memory reads zero only the bytes no run covers, card memory by
+    address is counted right, and array views of held copies show the right
+    levels.
 
 Also in, off by default:
 
@@ -230,6 +259,15 @@ Also in, off by default:
 - `VICTORY_HEAP_SAMPLE=<KiB>` (diagnostics builds): one allocation in every
   that many KiB is noted with its call stack, and the memory line names the
   stacks holding the most heap (tuffn3ss/victory-plus).
+- `VICTORY_ALLOCATOR=mimalloc`: the runtime's own heap is mimalloc instead of
+  Windows' process heap. About 0.5 fps more and 2.5 ms less on the submitting
+  thread here, but about 1.1 GB more private memory, so it is off by default.
+- `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_SPANS_QUICK=1`, `VICTORY_SYNC_FINE=1`
+  (readmet3xt-lab): the heaps' records read where they are, the spans' lock
+  spared, finer jobs. Measured only on an AMD fork: compare them with `-More`.
+- `VICTORY_CAPTURE_TRIGGER=<file>` (diagnostics builds): the next frame is
+  captured when that file appears, as with F9; `VICTORY_CAPTURE_POWERS_UNTIL=<n>`
+  leaves out the powers of two above frame n. `scripts\autotest.ps1` uses both.
 
 ---
 
@@ -464,7 +502,9 @@ To compare two builds, `scripts\ab.ps1` runs both through `autotest.ps1`:
 .\scripts\ab.ps1 -Exe 'D:\Games\Example\game.exe' -Old origin/main -New .
 ```
 
-`-Old` and `-New` are commits, or `.` for this clone as it is built now. A commit gets
+`-Old` and `-New` are commits, or `.` for this clone as it is built now.
+`-OldMore` and `-NewMore` add settings to one side, so one build can be compared
+under two settings (`-Old . -New . -NewMore @{VICTORY_ALLOCATOR='mimalloc'}`). A commit gets
 a worktree and a diagnostics build under `%LOCALAPPDATA%\victory\ab`, made once and
 kept, and each build gets its own copy of your cache, so a build that changes the
 shaders does not overwrite yours. Each build is warmed up first, then the runs
