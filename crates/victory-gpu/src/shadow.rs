@@ -2652,6 +2652,31 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Of those, the ones of under 64 KiB, each a committed buffer of 64 KiB
+/// at least, and the bytes of title memory they copy (list review N8: what
+/// packing small copies into shared buffers could save, counted first).
+static SMALL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A committed buffer's least size.
+const COMMITTED: u64 = 64 << 10;
+
+/// [`SMALL`]: count, bytes copied.
+pub(crate) fn small_copies() -> [u64; 2] {
+    SMALL.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+fn count_small(len: u64, up: bool) {
+    if len < COMMITTED {
+        if up {
+            SMALL[0].fetch_add(1, Ordering::Relaxed);
+            SMALL[1].fetch_add(len, Ordering::Relaxed);
+        } else {
+            SMALL[0].fetch_sub(1, Ordering::Relaxed);
+            SMALL[1].fetch_sub(len, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -2661,6 +2686,7 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        count_small(self.len, false);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -3116,6 +3142,7 @@ impl Shadow {
         // title wrote there.
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        count_small(len, false);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
@@ -3139,6 +3166,7 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        count_small(len, true);
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),

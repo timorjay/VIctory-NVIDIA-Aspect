@@ -768,6 +768,15 @@ fn log_memory() {
     if crate::threadmeter::on() && THREAD_LINES.fetch_add(1, Relaxed) % 6 == 0 {
         crate::threadmeter::log();
     }
+    let small = crate::shadow::small_copies();
+    if small[0] > 0 {
+        tracing::info!(
+            "memory of small host copies: {} of under 64 KiB alive, copying {:.1} MB of title memory in at least {:.0} MB of buffers",
+            small[0],
+            mb(small[1]),
+            mb(small[0] << 16),
+        );
+    }
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
