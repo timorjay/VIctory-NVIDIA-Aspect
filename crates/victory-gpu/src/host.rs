@@ -1337,6 +1337,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// The prelude was reset with the list and left open and empty
+    /// ([`reset_aside`]): its next recording begins without a reset.
+    prelude_open: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1397,6 +1400,30 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a host list's reset ([`HostList::reset`]) resets its prelude too,
+/// and leaves it open and empty, so that the submission that next records
+/// it (`HostList::prelude`, on the submitting thread, for every list with a
+/// texture transition or a twin copy) does not reset it
+/// (`VICTORY_RESET_ASIDE=1`; off by default; also by `VICTORY_AB`).
+///
+/// The reset runs where the list's own does: on `victory-reaper`
+/// ([`reaper`]) for landed lists, or on the title's thread that resets the
+/// list. Every submission of the list has run then, its prelude's with it.
+/// A prelude left open and not needed by the next submission stays open
+/// (it is not executed). The switch decides only whether a reset opens the
+/// prelude; `prelude` always honours what it finds, so it can flip while
+/// the title runs.
+///
+/// Ported from kylepelham/El1xr 5875dfcc88df (`VICTORY_RESET_ASIDE`, the
+/// prelude half: `run_wait::reset_ahead` and `run_wait::open`). Our landed
+/// lists were already reset on `victory-reaper`. El1xr measured, for both
+/// halves together, prep -1.0 ms and run_other -0.57 ms a frame (batch 5M,
+/// RTX 5090 / Ryzen 9 9950X3D); the prelude reset alone moved run_other
+/// -1.1 ms (5g).
+fn reset_aside() -> bool {
+    crate::asked!("VICTORY_RESET_ASIDE")
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -2209,8 +2236,8 @@ struct CardWork {
     /// When a fetch last needed much of `fetched` ([`fetch_room`]).
     fetched_big: u64,
     /// The dwords of `differs` taken by plans whose results were not read
-    /// yet.
-    taken: u32,
+    /// yet: as a counter, or as a ring ([`ring`]).
+    results: ring::Ring,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
     /// With [`card_table`]: the passes' command signature and record
@@ -2431,6 +2458,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// The dwords of the compare's results it took ([`ring::Ring::took`]).
+    results: (u32, u32),
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4007,6 +4036,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod beside;
 mod card_steps;
 mod card_table;
 pub(crate) mod indirects;
@@ -4014,6 +4044,7 @@ mod lazy;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+mod ring;
 mod send;
 pub(crate) mod sender;
 pub(crate) use send::{goes_as_words, words_under};
@@ -4023,6 +4054,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
+pub(crate) mod warm;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -4435,6 +4467,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                prelude_open: std::sync::atomic::AtomicBool::new(false),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -4566,7 +4599,7 @@ impl Host {
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 fetched_big: 0,
-                taken: 0,
+                results: ring::Ring::new((RESULTS / 4) as u32),
                 out: 0,
                 table: card_table::Tables::default(),
             })
@@ -4751,10 +4784,12 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            results: (0, 0),
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        let (mut at, limit) = work.results.room(work.out, ring::on());
+        let first = at;
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -4781,7 +4816,7 @@ impl Host {
                             continue;
                         }
                         let span = shadow.card_run(lo, hi);
-                        let compared = u64::from(at + span.pieces) * 4 <= work.differs.2;
+                        let compared = at + span.pieces <= limit;
                         plan.ranges.push(CardRange {
                             shadow: shadow.clone(),
                             declared: (start + lo, start + hi),
@@ -4801,7 +4836,7 @@ impl Host {
                     // (`lazy` gone off: compared whole, as before.)
                     lazy::compared_whole(shadow, &span);
                 }
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let compared = twin && at + span.pieces <= limit;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
@@ -4831,7 +4866,7 @@ impl Host {
         for shadow in swept {
             let start = shadow.span().0 as usize;
             for span in lazy::sweep(shadow, !lazy::big(shadow, lazy_min)) {
-                let compared = u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let compared = at + span.pieces <= limit;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (start + span.from as usize, start + span.to as usize),
@@ -4850,7 +4885,7 @@ impl Host {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
+                && at + span.pieces <= limit
             {
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
@@ -4864,7 +4899,7 @@ impl Host {
                 at += span.pieces;
             }
         }
-        work.taken = at;
+        plan.results = work.results.took(first, at);
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -4920,14 +4955,15 @@ impl Host {
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
-    /// plans in the air. It starts from the beginning only when no plan is
-    /// out, so the caller lets the flights land first.
+    /// plans in the air (three quarters held, as a [`ring`]). It starts from
+    /// the beginning only when no plan is out, so the caller lets the
+    /// flights land first.
     fn card_results_low(&self) -> bool {
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| work.results.wants_landing(work.out, ring::on()))
     }
 
     /// The plan's submission has run and its results were read
@@ -4950,10 +4986,9 @@ impl Host {
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !relay() || work.out == 0 {
-            work.taken = 0;
-        }
+        // not read yet: the area starts again only when none is out (as a
+        // [`ring`], the plan's stretch is free now).
+        work.results.give(plan.results, !relay() || work.out == 0);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
@@ -6036,17 +6071,29 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        for list in runs {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+        // Each list after its prelude, if it has one; with [`beside`] all
+        // the preludes are recorded during the last flush.
+        let beside = beside::on();
+        let mut put = |list: &HostList| {
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+        };
+        for list in runs {
+            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            if !beside {
+                put(list);
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
-        batch.flush();
+        if beside {
+            batch = beside::flush(std::mem::take(&mut batch), || runs.iter().for_each(|list| put(list)));
+        } else {
+            batch.flush();
+        }
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -6072,6 +6119,8 @@ impl Host {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
+            #[cfg(feature = "diagnostics")]
+            ring::settled(settling.elapsed());
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
@@ -6765,8 +6814,31 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        if reset_aside() {
+            self.prelude_ahead();
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// [`reset_aside`]: the prelude, if the list has one that is not open
+    /// already, is reset and left open. Only from [`HostList::reset`].
+    fn prelude_ahead(&self) {
+        let Some(Some((allocator, list))) = self.prelude.get() else {
+            return;
+        };
+        if self.prelude_open.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: every submission of the list has run, its prelude's
+        // with it; the prelude is closed (it is open only when marked).
+        let reset = unsafe { allocator.Reset().and_then(|()| list.Reset(allocator, None)) };
+        match reset {
+            Ok(()) => self.prelude_open.store(true, Ordering::Release),
+            Err(e) => fail(format_args!("a host state prelude did not reset ({e})")),
+        }
+        #[cfg(feature = "diagnostics")]
+        beside::PRELUDES[0].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -7115,11 +7187,20 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // Reset and left open by the list's reset ([`reset_aside`]): as a
+        // reset here would leave it.
+        let open = self.prelude_open.swap(false, Ordering::AcqRel);
+        #[cfg(feature = "diagnostics")]
+        if open {
+            beside::PRELUDES[1].fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            (if open { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                if !open {
+                    list.Reset(allocator, None)?;
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -7958,6 +8039,7 @@ impl Split {
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
     crate::wc::line(frames);
+    beside::line(frames);
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
