@@ -88,6 +88,12 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Whether what shaders wrote in it was ever left on the card
+    /// (`crate::wc`): title memory does not hold it, so the copy is not let
+    /// go ([`let_go_idle`]).
+    left_on_card: std::sync::atomic::AtomicBool,
+    /// What it found of the write-combined title memory (`crate::wc`).
+    wc: crate::wc::Seen,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -3313,6 +3319,7 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
+                    && !s.left_on_card.load(Ordering::Relaxed)
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
@@ -3479,6 +3486,8 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            left_on_card: Default::default(),
+            wc: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -3518,6 +3527,18 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // Big ranges of write-combined title memory, which the title's CPU
+        // does not read (`VICTORY_WC_NO_BACK`, `crate::wc`): what shaders
+        // write stays on the card, with no snapshot, compare, fetch or
+        // merge. Only while the memory is watched: a copy whose memory is
+        // not is copied whole at every refresh, over what they wrote.
+        if self.card.is_some()
+            && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            && crate::wc::left_on_card(&self.wc, self.start, self.len, address, len)
+        {
+            self.left_on_card.store(true, Ordering::Relaxed);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
