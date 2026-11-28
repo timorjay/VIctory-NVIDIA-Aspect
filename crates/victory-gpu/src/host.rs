@@ -4372,6 +4372,7 @@ mod beside;
 mod card_steps;
 mod card_rec;
 mod card_table;
+mod fetch_runs;
 pub(crate) mod indirects;
 mod lazy;
 pub(crate) mod merge;
@@ -5464,8 +5465,10 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let copies = check.as_ref().map_or(&pieces, |c| &c.copies);
+                let keyed = copies.iter().map(|(shadow, lo, hi, at)| (std::sync::Arc::as_ptr(shadow), *lo, *hi, *at));
+                for (i, lo, hi, at) in fetch_runs::runs(keyed, fetch_runs::on()) {
+                    list.CopyBufferRegion(&buffer, at, &copies[i].0.buffer, lo as u64, (hi - lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5785,8 +5788,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                    let keyed = pieces.iter().map(|&(i, lo, hi, at)| (std::sync::Arc::as_ptr(&plan.ranges[i].shadow), lo, hi, at));
+                    for (k, lo, hi, at) in fetch_runs::runs(keyed, fetch_runs::on()) {
+                        list.CopyBufferRegion(fetched, at, &plan.ranges[pieces[k].0].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
                     sender::drain();
@@ -8554,6 +8558,7 @@ fn split_line(frames: f64) {
     lazy::line(frames);
     card_table::line(frames);
     card_rec::line(frames);
+    fetch_runs::line(frames);
     crate::texture::card::line(frames);
     merge::line(frames);
     place::snapshot_line(frames);
