@@ -319,6 +319,57 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// Whether a submitted title list is given its next host list at its reset
+/// (on by default; `VICTORY_LIST_AT_RESET=0`: at its submission, as before).
+/// Given at the submission, the host list (one that has run, from the pool,
+/// with its allocators as large as the largest recording they took) waited
+/// in the title's list until the title reset it: for the run, for a list
+/// the title submitted once while loading and never again. At the reset it
+/// is taken when the title records again, and the pool lets go of the ones
+/// nobody takes ([`idle_too_long`]).
+#[cfg(windows)]
+fn host_at_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_AT_RESET").is_none_or(|v| v != "0"))
+}
+
+/// The host list a title list is given for its next recording: one from
+/// the pool or new ([`fresh_list`]). The title's next call on its list is a
+/// reset, which wants it closed: left open and marked instead (the reset
+/// then has nothing to do), unless `VICTORY_PRISTINE_LISTS=0`.
+#[cfg(windows)]
+fn next_host() -> Option<crate::host::HostList> {
+    let fresh = fresh_list()?;
+    if pristine_lists() {
+        fresh.leave_pristine();
+    } else {
+        fresh.close();
+    }
+    Some(fresh)
+}
+
+/// What a submission leaves a title list it takes the host side of: its
+/// next host list, or none until its reset ([`host_at_reset`]). `None`
+/// outside: no host list could be had, and the list keeps its own.
+#[cfg(windows)]
+fn successor() -> Option<Option<crate::host::HostList>> {
+    if host_at_reset() {
+        return Some(None);
+    }
+    next_host().map(Some)
+}
+
+/// A title list was submitted without its host side: submitted again
+/// without a reset ([`host_at_reset`]), so it runs nothing, as one with the
+/// empty host list of its first submission did. Said once.
+#[cfg(windows)]
+fn resubmitted_without_host() {
+    if host_at_reset() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a command list was submitted again without a reset: it runs nothing"));
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -459,21 +510,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = successor() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed: left open and marked instead (the
-        // reset then has nothing to do), unless `VICTORY_PRISTINE_LISTS=0`.
-        if pristine_lists() {
-            fresh.leave_pristine();
-        } else {
-            fresh.close();
-        }
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = std::mem::replace(&mut list.host, fresh) else {
+            resubmitted_without_host();
             continue;
         };
         resubmitted(&host);
@@ -537,22 +581,15 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = successor() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed: left open and marked instead (the
-        // reset then has nothing to do), unless `VICTORY_PRISTINE_LISTS=0`.
-        if pristine_lists() {
-            fresh.leave_pristine();
-        } else {
-            fresh.close();
-        }
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = std::mem::replace(&mut (*list).host, fresh) else {
+                resubmitted_without_host();
                 continue;
             };
             resubmitted(&host);
@@ -752,6 +789,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // Its submission took its host list and left none
+        // ([`host_at_reset`]): the one it records into from here.
+        if list.host.is_none() && host_at_reset() && crate::host::host().is_some() {
+            list.host = next_host();
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
