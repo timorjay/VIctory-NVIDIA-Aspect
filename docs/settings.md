@@ -251,8 +251,20 @@ Also in, on by default:
     (`VICTORY_PIPELINE_COMMIT_GATE=0`); at the commit limit the title's commit
     is tried again after the layer lets go of its spare memory; the log warns
     of a missing or small page file.
+  - memory, third pass (not measured in game yet): a texture's staging memory
+    goes once the texture has not changed for 10 s (`VICTORY_STAGING_QUIET_S`,
+    0: kept while sampled); empty texture blocks past those made ahead go
+    after a minute (`VICTORY_TEXTURE_BLOCK_IDLE_S`, 0: kept); PCs with under
+    24 GB get 64 KiB windows with tails (`VICTORY_SMALL_RAM_WINDOWS=0`: not);
+    lists' indirect-argument and batch buffers are trimmed with their
+    allocators.
 
 Also in, off by default:
+
+- `VICTORY_XMEM_USED=title`: the title is told its own memory as what it uses
+  (its sections' committed pages and what it committed itself), not all the
+  process has committed. victory-tapin saw an 8 GB card stay under its budget
+  with it. The log's "the title asks how much memory it uses" line gives both.
 
 - `VICTORY_KEEP_RAM_GB=<n>`: the process keeps at least `n` GB in the PC's
   memory (a hard minimum working set). On a 32 GB PC with paging episodes

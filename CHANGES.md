@@ -8,6 +8,39 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## A third pass: RAM and the card's memory, with the addendum (2026-11-28)
+
+Further work on the same branch, partly after the addendum "RAM and
+video-memory findings from port-tracker-listed repositories". As before, **none
+was measured in game** (no Windows PC or card here): each was checked with
+`cargo check` for `x86_64-pc-windows-msvc`, with and without diagnostics, and
+the texture pool's rule by its tests, run on their own. Each has a switch back.
+
+| Commit | What it does | Memory | Switch (default) |
+|---|---|---|---|
+| `e3d61c3` | A texture's staging memory (the PC's, the texture's size) goes once the host copy holds it and the texture has not changed for 10 s; a change takes memory again from the pool | the staging of every unchanged texture in view (run 24: 2.1 GB of staging before the idle rule) | `VICTORY_STAGING_QUIET_S` (10; 0: kept while sampled) |
+| `649ed5a` | Empty 64 MB blocks of texture memory past those made ahead go after a minute empty (up to 64 were kept with `keep_freed`) | up to about 3.3 GB of the card's | `VICTORY_TEXTURE_BLOCK_IDLE_S` (60; 0: kept) |
+| `fe50f4a` | On PCs with under 24 GB, windows on a 64 KiB grid with tails (VIctory-Lite: shared 4.79 to 4.08 GB at the same fps) | shared memory on 16 GB PCs | `VICTORY_SMALL_RAM_WINDOWS` (by the PC) |
+| `d431c8a`, `cb16be6` | At the 30 s allocator trims, a list's indirect-argument buffer and batch buffers past what recent recordings needed go | the card's memory of lists that once ran large batches | with `VICTORY_ALLOCATOR_TRIM_S` |
+| `65a1d02` | The memory line counts host copies of placed textures sharing their memory with another of another description | (diagnostics) | |
+| `eb6b750` | The title can be told its own memory as what it uses (victory-tapin: an 8 GB card over budget 0 of 292 s, against 155 of 272) | | `VICTORY_XMEM_USED=title` (off) |
+
+### Looked at from the addendum, not done
+
+- `VICTORY_CARD_BLOCK_REUSE` (El1xr): its README calls it freed GPU memory
+  pieces "zeroed and reused instead of allocated again"; here card copies are
+  buffers of their own, and the texture pool already uses freed pieces again.
+- Window eviction under shared-memory pressure (VIctory-Lite) and tiled
+  residency (Blueyes): larger changes that need runs on a card.
+- Heap size classes (TRIDENT): a second set of blocks made ahead would cost
+  the card's memory up front; the idle-block rule above gives back what the
+  churn empties.
+- `VICTORY_TEXTURE_POOL=0`: each texture an allocation of its own again,
+  which slowed making the world's textures (the pool's reason).
+- Card copies' "before" twins: hashes, 16 bytes a 64 KiB piece.
+- Quality trades (mip drops, top-level demotion) left out, as the addendum
+  advises.
+
 ## A second RAM pass, from a research report on trustno1-coder's tree (2026-11-28)
 
 The report ("VIctory-NVIDIA: RAM usage optimization research") read
