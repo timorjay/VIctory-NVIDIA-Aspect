@@ -90,6 +90,7 @@ pub mod signature;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
+mod pagefile;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]

@@ -696,19 +696,15 @@ pub(crate) fn save_while_busy() {
 /// Whether the PC is short of memory: on below 3 GiB of free RAM or 4 GiB of
 /// commit headroom, off again above 5 and 6 GiB (the thresholds of
 /// trustno1-coder's `residency::next_pressure`, which this tree does not have).
+/// The commit headroom counts what page files the system manages can still
+/// grow by ([`crate::pagefile::commit_left`]).
 fn memory_pressured() -> bool {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     const GIB: u64 = 1 << 30;
     static PRESSURED: AtomicBool = AtomicBool::new(false);
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+    let (Some(physical), Some((commit, _))) = (crate::host::available_physical_ram(), crate::pagefile::commit_left()) else {
         return PRESSURED.load(Relaxed);
-    }
-    let (physical, commit) = (m.ullAvailPhys, m.ullAvailPageFile);
+    };
     let was = PRESSURED.load(Relaxed);
     let now = if was { physical < 5 * GIB || commit < 6 * GIB } else { physical <= 3 * GIB || commit <= 4 * GIB };
     if now != was {
