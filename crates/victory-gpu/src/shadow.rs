@@ -25,6 +25,7 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 pub(crate) mod checks;
+pub(crate) mod rebar;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -111,6 +112,10 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Of a copy in the card's memory whose card side lies in card memory the
+    /// CPU maps ([`rebar`]): that side's map, which is only written, never
+    /// read, on the CPU. Null otherwise.
+    bar: *mut u8,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -459,7 +464,8 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(w, _)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + rebar::BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
 }
@@ -617,6 +623,38 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     let (buffer, _) = host.shared_buffer(size)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
+}
+
+/// A copy of title memory `[start, start + len)`, `size` bytes of buffers
+/// (`window`: outside buffers), whose card side lies in card memory the CPU
+/// maps and whose CPU side is in the PC's memory ([`rebar`]), if that is
+/// asked for and there is room.
+fn rebar_copy(start: u64, len: u64, size: u64, window: bool) -> Option<Shadow> {
+    let (bar, at) = rebar::card_side(size)?;
+    let Some((staging, data)) = host().and_then(|h| h.shared_buffer(size)) else {
+        rebar::BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    let what = if window { "title memory" } else { "title buffer" };
+    crate::host::name(&staging, || format!("{what} {start:#x}+{len:#x}"));
+    crate::host::name(&bar, || format!("{what} {start:#x}+{len:#x} in card memory the CPU maps"));
+    let card = Card {
+        staging,
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        masks: Mutex::default(),
+        fused: Mutex::default(),
+        touched: Default::default(),
+        size,
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { bar.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(bar, data, gpu, start, len);
+    shadow.window = window;
+    shadow.card = Some(card);
+    shadow.bar = at;
+    Some(shadow)
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -3761,8 +3799,11 @@ impl Drop for Shadow {
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        let rebar = !self.bar.is_null();
         if let Some(card) = &mut self.card {
-            if window {
+            if rebar {
+                rebar::BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -4317,6 +4358,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            bar: std::ptr::null_mut(),
             place: None,
             stamp: Default::default(),
             merge: None,
@@ -4349,6 +4391,18 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
+        if self.mapped {
+            let n = rebar::MAPPED_WRITTEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    start = format_args!("{:#x}", self.start),
+                    len = self.len,
+                    so_far = n,
+                    "a shader is declared to write a window in card memory the CPU maps (VICTORY_WINDOWS_BAR_MB): its snapshot and \
+                     copy-back read that memory, slowly (VICTORY_REBAR_WINDOWS gives such windows a side in the PC's memory)"
+                );
+            }
+        }
         let len = len.min(self.left(address));
         // Big ranges of write-combined title memory, which the title's CPU
         // does not read (`VICTORY_WC_NO_BACK`, `crate::wc`): what shaders
@@ -4376,6 +4430,11 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
             return;
+        }
+        // (Ranges shaders pick are declared here alone, `crate::picked`: a
+        // copy whose card side the CPU writes, [`rebar`], is told too.)
+        if !self.bar.is_null() {
+            self.written.store(true, Ordering::Relaxed);
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -5582,7 +5641,9 @@ impl Shadow {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
                 }
-                if !runs.is_empty() && crate::host::send_fused() {
+                // (Not of a copy whose card side the CPU writes, [`rebar`]: its
+                // runs mostly do not go up.)
+                if !runs.is_empty() && crate::host::send_fused() && self.bar.is_null() {
                     self.card_fused_put(at - start, title, &runs);
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
@@ -5755,6 +5816,49 @@ impl Shadow {
             return;
         };
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
+        if runs.peek().is_none() {
+            return;
+        }
+        // With the card's side in card memory the CPU maps ([`rebar`]): written
+        // there now, and nothing to go up, unless shaders write the copy.
+        if !self.bar.is_null() {
+            let runs: Vec<(usize, usize)> = runs.collect();
+            if !self.rebar_through(&runs) {
+                self.card_dirty_add(card, runs.into_iter());
+            }
+            return;
+        }
+        self.card_dirty_add(card, runs);
+    }
+
+    /// Of a copy whose card side lies in card memory the CPU maps
+    /// ([`rebar`]): `runs` (offsets, in order and apart) of the CPU's side,
+    /// just written from title memory, go straight into the card's side,
+    /// while no shader was ever declared to write the copy and
+    /// `VICTORY_REBAR_QUEUED` is off. Returns whether they did; if not, they
+    /// go up by the queue as for any copy in the card's memory.
+    fn rebar_through(&self, runs: &[(usize, usize)]) -> bool {
+        if self.bar.is_null() || rebar::queued() {
+            return false;
+        }
+        // (Set when a list that writes it is recorded, before its
+        // submission's refreshes, or when a range shaders pick is declared,
+        // after them: from then on every run keeps the queue's order with
+        // the flights' writes. A declared range in the air says so too.)
+        if self.written() || self.pending_any.load(Ordering::Acquire) {
+            rebar::STATS[5].fetch_add(runs.len() as u64, Ordering::Relaxed);
+            return false;
+        }
+        // SAFETY: the runs lie in the copy, whose two maps are each
+        // `Card::size` bytes; the caller just wrote them on the CPU's side,
+        // and the parts of a refresh lie apart.
+        unsafe { rebar::through(self.data, self.bar, runs) };
+        true
+    }
+
+    /// `runs` (in order) of the CPU's side go up with the next submission.
+    fn card_dirty_add(&self, card: &Card, runs: impl Iterator<Item = (usize, usize)>) {
+        let mut runs = runs.peekable();
         if runs.peek().is_none() {
             return;
         }
@@ -6482,6 +6586,8 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// The title made it without unordered access ([`register_buffer`]).
+    read_only: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -6556,11 +6662,20 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_buffer(resource, start, len, false);
+}
+
+/// [`register`], saying whether the title made the buffer without unordered
+/// access (`read_only`: shaders do not write it through views of its own; a
+/// title copy done on the card, or a writable buffer placed over it, still
+/// may: [`rebar`]).
+pub(crate) fn register_buffer(resource: usize, start: u64, len: u64, read_only: bool) {
     let before = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            read_only,
         },
     );
     // A buffer made again at the same place and address: its old copy may
@@ -6715,6 +6830,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards() && (size >= card_limits().0 || card_all());
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
+        // Made without unordered access and below the size of copies in the
+        // card's own memory: two sides, the card's in card memory the CPU
+        // maps, if asked for and there is room ([`rebar`]).
+        if entry.read_only
+            && cards()
+            && size < card_limits().0
+            && let Some(shadow) = rebar_copy(key.0, len, size, false)
+        {
+            let shadow = Arc::new(shadow);
+            card_joins(&shadow);
+            entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
@@ -7062,6 +7190,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.window = true;
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
+    // Two sides, the card's in card memory the CPU maps, if asked for
+    // (`VICTORY_REBAR_WINDOWS`, [`rebar`]).
+    if rebar::windows()
+        && cards()
+        && let Some(shadow) = rebar_copy(start, len, len, true)
+    {
+        let shadow = Arc::new(shadow);
+        card_joins(&shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
