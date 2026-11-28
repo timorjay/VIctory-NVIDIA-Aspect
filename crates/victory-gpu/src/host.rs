@@ -241,6 +241,40 @@ fn keep_ram() {
     }
 }
 
+/// Whether the PC's memory the card may share is small (under 10 GiB: a PC
+/// with less than about 20 GB) and the card has memory the CPU maps
+/// (`VICTORY_SMALL_SHARED=1` or `0` decides instead). On such PCs the shared
+/// segment, not the PC's memory, is what runs out first: a 16 GB PC's
+/// filled within a minute of the world and the run died (0x8007000E). With
+/// windows of title memory and send memory in card memory the CPU maps, the
+/// research report on trustno1-coder/VIctory-NVIDIA (its pull requests 6 and
+/// 293) saw a 16 GB PC with a 4070 Ti SUPER go from out of memory to 3.0-3.8
+/// GB of shared memory in use. Decided once the device is made, and logged.
+pub(crate) fn small_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let forced = match std::env::var("VICTORY_SMALL_SHARED").as_deref().map(str::trim) {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    };
+    // (Asked before the device is made: not decided yet.)
+    let Some(host) = host() else { return forced.unwrap_or(false) };
+    *ON.get_or_init(|| {
+        let shared = host.video_memory_groups().map_or(0, |[_, shared]| shared[0]);
+        let small = forced.unwrap_or_else(|| shared > 0 && shared < 10 << 30 && host.mapped_card_memory());
+        tracing::info!(
+            small,
+            shared_budget_mb = shared >> 20,
+            "the PC's memory the card shares (VICTORY_SMALL_SHARED): when small, windows of title memory and send memory \
+             go to card memory the CPU maps unless VICTORY_WINDOWS_BAR_MB or VICTORY_SEND_BAR say otherwise"
+        );
+        small
+    })
+}
+
 /// Whether the PC has 32 GB of memory or less (`VICTORY_LIMITED_RAM=1` or
 /// `0` decides instead): the 18-25 GB the layer and the title commit
 /// in the world leave such a PC little room, and memory kept for reuse goes

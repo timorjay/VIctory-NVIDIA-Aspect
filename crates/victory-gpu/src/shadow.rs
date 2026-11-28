@@ -524,10 +524,24 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
+///
+/// Unset, on a PC whose memory the card shares is small
+/// ([`crate::host::small_shared`]): 3,072 MiB (what `play-nvidia.ps1` set
+/// under 24 GB of RAM, now for every launcher), at most a quarter of the
+/// card's budget (8 GB cards also need room for frame generation).
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        if let Some(mb) = std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return mb << 20;
+        }
+        if !crate::host::small_shared() {
+            return 0;
+        }
+        let card = host().and_then(|h| h.video_memory()).map_or(0, |[budget, ..]| budget);
+        let most = (3072u64 << 20).min(card / 4);
+        tracing::info!(most_mb = most >> 20, "windows of title memory in card memory the CPU maps, up to (VICTORY_WINDOWS_BAR_MB)");
+        most
     })
 }
 
