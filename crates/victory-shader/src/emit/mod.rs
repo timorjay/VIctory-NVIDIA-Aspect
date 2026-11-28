@@ -508,12 +508,21 @@ pub fn emit(
                 Some((p, st, io, res))
             })
         };
-        let forms = [
-            ("without early-outs", form(ir::without_early_outs(p))),
-            ("without skips", form(ir::without_skips(p, false))),
-        ];
-        for (name, f) in &forms {
-            if let Some((p, st, io, res)) = f {
+        // Each made when first tried (list review SH-6): most programs that
+        // move off 64 lanes do so in the first, and the second's
+        // structurisation and tracking are then not needed.
+        let made: [std::cell::OnceCell<Option<_>>; 2] = Default::default();
+        let names = ["without early-outs", "without skips"];
+        let forms = |i: usize| {
+            made[i]
+                .get_or_init(|| match i {
+                    0 => form(ir::without_early_outs(p)),
+                    _ => form(ir::without_skips(p, false)),
+                })
+                .as_ref()
+        };
+        for (i, name) in names.iter().enumerate() {
+            if let Some((p, st, io, res)) = forms(i) {
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
@@ -551,8 +560,8 @@ pub fn emit(
                 if wide_on {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
-                        forms[1].1.as_ref().map(|f| &f.0),
-                        forms[0].1.as_ref().map(|f| &f.0),
+                        forms(1).map(|f| &f.0),
+                        forms(0).map(|f| &f.0),
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
@@ -570,8 +579,8 @@ pub fn emit(
             if !local_on || exact_only {
                 continue;
             }
-            for (name, f) in &forms {
-                if let Some((p, st, io, res)) = f
+            for (i, name) in names.iter().enumerate() {
+                if let Some((p, st, io, res)) = forms(i)
                     && idiom(p, st) == exact
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
@@ -592,8 +601,8 @@ pub fn emit(
         if local_on && !exact_only {
             // Last: every mask and lane read per host wave.
             if !strict {
-                for (name, f) in &forms {
-                    if let Some((p, st, io, res)) = f {
+                for (i, name) in names.iter().enumerate() {
+                    if let Some((p, st, io, res)) = forms(i) {
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
