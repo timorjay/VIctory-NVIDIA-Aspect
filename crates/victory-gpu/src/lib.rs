@@ -109,6 +109,11 @@ mod texback;
 #[cfg(windows)]
 pub use host::on_failure;
 
+/// The title pinned one of its threads to processors (`VICTORY_HELPER_CPUS=auto`
+/// keeps helpers off them).
+#[cfg(windows)]
+pub use cores::title_affinity;
+
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -1630,6 +1630,14 @@ struct Workers {
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+    /// How many [`Hot`] stand: while one does, an idle helper waits awake
+    /// ([`passes_hot_us`]).
+    hot: std::sync::atomic::AtomicUsize,
+    /// [`crate::host::now_us`] of the last job begun or ended, or of the last
+    /// [`hot`] (with [`passes_hot_us`]).
+    busy_at: AtomicU64,
+    /// Wakes the helpers are to pass on ([`chain`]).
+    owed: std::sync::atomic::AtomicUsize,
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
@@ -1657,9 +1665,146 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the logical
+/// processors, 2 to 6 (4 on the 7700's 16), unless `VICTORY_WIDE_THREADS`
+/// says: a number (1 to 32), or `auto38` for three eighths of them, 2 to 8
+/// (6 on 16), as upstream has it now (trustno1-coder/VIctory-NVIDIA 64d4931:
+/// with 8 on its PC the opening's cutscenes had 13 seconds of 256 at 40 ms a
+/// frame or more in place of 28, and a stretch that streams a scene in 38.9
+/// ms a frame in place of 41.6; gameplay not measured). Read once: the
+/// threads are made once, so `VICTORY_AB` cannot change it.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok();
+        let n = threads_of(asked.as_deref(), std::thread::available_parallelism().ok().map(|n| n.get()));
+        if asked.is_some() {
+            tracing::info!(n, asked, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        n
+    })
+}
+
+/// [`wide_threads`] for the variable's text `asked`, with `logical` logical
+/// processors (`None`: not known).
+fn threads_of(asked: Option<&str>, logical: Option<usize>) -> usize {
+    let quarter = || logical.map_or(4, |n| n / 4).clamp(2, 6);
+    match asked.map(str::trim) {
+        Some("auto38") => logical.map_or(4, |n| n * 3 / 8).clamp(2, 8),
+        Some(n) => n.parse::<usize>().map_or_else(|_| quarter(), |n| n.clamp(1, 32)),
+        None => quarter(),
+    }
+}
+
+/// `VICTORY_PASSES_HOT` microseconds (0, the default: off; with `VICTORY_AB`
+/// naming it, 200 or the variable's value, and 0): while a submission is
+/// prepared ([`hot`], from the start of its asking to its end) the helpers
+/// are woken at its start, and an idle one waits awake for the next job, up
+/// to this long after the last job or the start, instead of sleeping, and
+/// gives way to other threads of its processor now and then (`yield_now`).
+/// A call of [`wide`] then finds them awake, and their waking overlaps the
+/// submission's asking. Only when the helpers start changes, not what they
+/// do. Between submissions they sleep as before.
+///
+/// Upstream trustno1-coder/VIctory-NVIDIA `VICTORY_PASSES_HOT` (shadow.rs
+/// `passes_hot_us`, `hot`; off there too). Measured there with `1` (RTX 4090,
+/// Ryzen 9 7950X3D, the walking route of the first boat mission at the 30
+/// fps cap): the longest frame walking 525 -> 145 ms, 29.1 -> 29.3 fps. In
+/// its `pass_overhead` bench 2000 cut a call's cost beyond its work from 18
+/// to 3 us on an idle machine, but with more threads busy than processors
+/// (40 on 32) it grew from 28 to 119 us: spinning helpers take processors
+/// the submitting thread and the title need. The title keeps some 8.5 of
+/// the 7700's cores busy.
+fn passes_hot_us() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    let most = match crate::ab::pick("VICTORY_PASSES_HOT") {
+        Some(true) if most == 0 => 200,
+        Some(true) => most,
+        Some(false) => 0,
+        None => most,
+    };
+    most
+}
+
+/// While held, the helpers of [`wide`] are kept awake ([`passes_hot_us`]).
+pub(crate) struct Hot(bool);
+
+/// Keeps the helpers awake for a while ([`passes_hot_us`]): taken where a
+/// submission's preparing begins, dropped where it ends.
+pub(crate) fn hot() -> Hot {
+    if passes_hot_us() == 0 {
+        return Hot(false);
+    }
+    let workers = workers();
+    workers.busy_at.store(crate::host::now_us(), Ordering::Relaxed);
+    if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
+        // Woken now, they are awake when the first call comes.
+        let _queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.more.notify_all();
+        #[cfg(feature = "diagnostics")]
+        HELPERS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    Hot(true)
+}
+
+impl Drop for Hot {
+    fn drop(&mut self) {
+        if self.0 {
+            workers().hot.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// With [`hot`]: whether an idle helper is to stay awake.
+fn stay_awake(workers: &Workers) -> bool {
+    let most = passes_hot_us();
+    most != 0
+        && workers.hot.load(Ordering::Acquire) > 0
+        && crate::host::now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
+}
+
+/// Whether the caller of [`wide`] wakes one helper and each helper woken
+/// wakes the next while jobs are left, instead of the caller making a wake
+/// call for each helper (`VICTORY_WIDE_CHAIN=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// A wake of a sleeping helper is a system call on the waking thread: up to
+/// four of them on the submitting thread at each of some 64 calls a frame;
+/// chained, one, and the others are made by helpers, each as it starts its
+/// job (wakes were 2.4% of the submitting thread's samples in upstream
+/// trustno1-coder 8c1fa5d's profile y-prof60, before it woke only as many as
+/// there are jobs; research `docs/cpu-research/03-blueyes-4gb.md` item 6).
+/// What a helper does is the same; the last helpers start a wake later.
+fn chain() -> bool {
+    crate::asked!("VICTORY_WIDE_CHAIN")
+}
+
+/// Whether a helper of [`wide_each`] that finds itself on the other half of
+/// the core its caller runs on takes no more items (`VICTORY_HELPER_OFF_SIBLING=1`;
+/// off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs). The caller does what is left. Two threads of one core share its
+/// caches and load ports: a helper copying memory beside the submitting
+/// thread slows it down, which the join then waits for. Where the caller
+/// runs is looked at when the call begins (it moves among the title's
+/// processors), where the helper runs before each item. Research
+/// `docs/cpu-research/11-thread-pools.md` section 5; not measured anywhere.
+fn off_sibling() -> bool {
+    crate::asked!("VICTORY_HELPER_OFF_SIBLING")
+}
+
+/// Since the last frame line: helpers woken at a submission's start
+/// ([`hot`]), wakes passed on by helpers ([`chain`]), items left to the
+/// caller by a helper on its core's other half ([`off_sibling`]).
+#[cfg(feature = "diagnostics")]
+static HELPERS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`HELPERS`], taken, with what the switches are now: helpers kept,
+/// [`passes_hot_us`], [`chain`], [`off_sibling`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn helper_stats() -> ([u64; 3], usize, u64, bool, bool) {
+    ([0, 1, 2].map(|i| HELPERS[i].swap(0, Ordering::Relaxed)), wide_threads(), passes_hot_us(), chain(), off_sibling())
 }
 
 /// Whether a caller of [`wide`] that has run out of work takes only its own
@@ -1795,6 +1940,9 @@ fn workers() -> &'static Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        hot: std::sync::atomic::AtomicUsize::new(0),
+        busy_at: AtomicU64::new(0),
+        owed: std::sync::atomic::AtomicUsize::new(0),
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -1802,24 +1950,59 @@ fn workers() -> &'static Workers {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let job = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        // While a submission is prepared: awake until work
+                        // comes ([`passes_hot_us`]).
+                        let mut turns = 0u32;
+                        while workers.there.load(Ordering::Acquire) == 0 && stay_awake(workers) {
+                            for _ in 0..32 {
+                                std::hint::spin_loop();
+                            }
+                            turns = turns.wrapping_add(1);
+                            if turns.is_multiple_of(16) {
+                                std::thread::yield_now();
+                            }
+                        }
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some((_, job)) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
+                                break 'found job;
+                            }
+                            if stay_awake(workers) {
+                                // (The lock let go: round again, awake.)
+                                break;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    // (`VICTORY_HELPER_PRIORITY` may change while the title
-                    // runs: the priority is seen to before each job.)
+                    // The next helper woken while jobs are left ([`chain`]).
+                    if workers.owed.load(Ordering::Relaxed) > 0 {
+                        if workers.there.load(Ordering::Acquire) == 0 {
+                            workers.owed.store(0, Ordering::Relaxed);
+                        } else if workers.owed.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                            workers.more.notify_one();
+                            #[cfg(feature = "diagnostics")]
+                            HELPERS[1].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    // (`VICTORY_HELPER_PRIORITY` and `VICTORY_HELPER_CPUS`
+                    // may change while the title runs: they are seen to
+                    // before each job.)
                     crate::cores::helper_priority_now();
+                    crate::cores::helper_place_now(i);
+                    let hot = passes_hot_us() > 0;
+                    if hot {
+                        workers.busy_at.store(crate::host::now_us(), Ordering::Relaxed);
+                    }
                     let _working = crate::timeline::span("a job for another thread");
                     job();
+                    if hot {
+                        workers.busy_at.store(crate::host::now_us(), Ordering::Relaxed);
+                    }
                 }
             });
         }
@@ -1883,7 +2066,11 @@ impl Spread {
                 ));
             }
         }
-        if wake >= wide_threads() {
+        if wake > 1 && chain() {
+            // One now; each helper that takes a job wakes the next.
+            workers.owed.fetch_add(wake - 1, Ordering::AcqRel);
+            workers.more.notify_one();
+        } else if wake >= wide_threads() {
             workers.more.notify_all();
         } else {
             (0..wake).for_each(|_| workers.more.notify_one());
@@ -2014,11 +2201,24 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     counted(0, 1);
     let back = two_ends();
     let helpers = if back { threads - 1 } else { threads };
+    // The caller's core, which a helper keeps off ([`off_sibling`]; none:
+    // `u32::MAX`). A loop job the caller runs itself never stops so.
+    let apart = off_sibling();
+    let caller = if apart { crate::cores::core_now() } else { u32::MAX };
+    let callers = std::thread::current().id();
     let jobs = (0..helpers)
         .map(|_| {
             let (ends, work) = (ends.clone(), work.clone());
             Box::new(move || {
-                while let Some(i) = take(&ends, false) {
+                loop {
+                    if caller != u32::MAX && std::thread::current().id() != callers && crate::cores::core_now() == caller {
+                        #[cfg(feature = "diagnostics")]
+                        HELPERS[2].fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    let Some(i) = take(&ends, false) else {
+                        break;
+                    };
                     work(i);
                 }
             }) as Job
@@ -2026,13 +2226,20 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         .collect();
     if !back {
         Spread::start(jobs, 1).finish();
-        return;
+    } else {
+        let spread = Spread::start(jobs, 0);
+        while let Some(i) = take(&ends, true) {
+            work(i);
+        }
+        spread.finish();
     }
-    let spread = Spread::start(jobs, 0);
-    while let Some(i) = take(&ends, true) {
-        work(i);
+    // What helpers on the caller's core left ([`off_sibling`]), if every
+    // loop job was taken by one: done here.
+    if apart {
+        while let Some(i) = take(&ends, false) {
+            work(i);
+        }
     }
-    spread.finish();
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -2224,9 +2431,24 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_each};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, threads_of, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `VICTORY_WIDE_THREADS`: a number, `auto38`, or a quarter as before.
+    #[test]
+    fn the_helpers_are_as_many_as_asked() {
+        assert_eq!(threads_of(None, Some(16)), 4);
+        assert_eq!(threads_of(None, Some(24)), 6);
+        assert_eq!(threads_of(None, None), 4);
+        assert_eq!(threads_of(Some("auto38"), Some(16)), 6);
+        assert_eq!(threads_of(Some(" auto38 "), Some(32)), 8);
+        assert_eq!(threads_of(Some("auto38"), Some(4)), 2);
+        assert_eq!(threads_of(Some("5"), Some(16)), 5);
+        assert_eq!(threads_of(Some("0"), Some(16)), 1);
+        assert_eq!(threads_of(Some("99"), Some(16)), 32);
+        assert_eq!(threads_of(Some("x"), Some(16)), 4);
+    }
 
     /// `wide_each` calls every number under `n` exactly once, also when its
     /// items call it again (a refresh's pieces do), and from several callers
