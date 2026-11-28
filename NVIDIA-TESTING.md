@@ -8,11 +8,11 @@ Cool Fox `30e54b4` is a valuable reference for texture synchronization and frame
 
 ## First run
 
-Use the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK. On Windows 10, follow the [Agility SDK setup](README.md#windows-10-setup) before building. Build a diagnostics executable and start with the upstream Quality preset at 720p internal resolution. The runtime uses your own game files.
+Use the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK. On Windows 10, follow the [Agility SDK setup](README.md#windows-10-setup) before building. Build a diagnostics executable and start with the launcher's default, Series S at 1080p (drawn 1,079 lines high), the baseline for tests and screenshots. The runtime uses your own game files.
 
 ```powershell
 cargo build --locked --profile diag -p victory --features diagnostics
-.\scripts\play-nvidia.ps1 -Exe 'D:\Games\Example\game.exe' -Quality -Resolution 720 -NoSmoothMotion
+.\scripts\play-nvidia.ps1 -Exe 'D:\Games\Example\game.exe' -NoSmoothMotion
 ```
 
 Compare against the same command without `-Quality` after establishing the baseline. Record the commit, GPU, driver, CPU, RAM, cache state, internal and output resolution, and render settings. Capture the opening close-up and a fixed city route on RTX 5070, 4080/4090 and 5080-class hardware where available. Compare median and p95 frame times, missing faces or geometry, and device losses. Keep generated frames separate from rendered FPS.

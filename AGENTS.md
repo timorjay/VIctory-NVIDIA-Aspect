@@ -14,12 +14,12 @@ Use this guide to set up the runtime with the user's own Xbox Series X|S title f
 cargo build --locked --profile diag -p victory --features diagnostics
 .\target\diag\victory.exe config
 $gameExe = 'D:\My Games\My Title\game.exe'
-.\scripts\play-nvidia.ps1 -Exe $gameExe -Quality -Resolution 720 -NoSmoothMotion
+.\scripts\play-nvidia.ps1 -Exe $gameExe -NoSmoothMotion
 ```
 
 Before launching, check the path with `Test-Path -LiteralPath $gameExe -PathType Leaf`. On Windows 10, check that `config` reports `app-local SDK 620`. The launcher expects a build in the clone's `target\diag`. See the [Windows 10 setup](README.md#windows-10-setup).
 
-Start with **Quality at 720p** on Series S. Try **540p** if GPU time is high. Keep **-NoSmoothMotion** for baseline tests and record generated display frames separately if testing Smooth Motion. Use **-Adapter** if the log shows the wrong GPU. See [NVIDIA testing](NVIDIA-TESTING.md).
+The baseline is **Series S at 1080p**, the launcher's default (drawn 1,079 lines high), for every test and screenshot. Add `-Quality` for fewer stretched bodies. Try `-Resolution 540` if RAM is short (1080p holds about 3 GB more). Keep **-NoSmoothMotion** for baseline tests and record generated display frames separately if testing Smooth Motion. Use **-Adapter** if the log shows the wrong GPU. See [NVIDIA testing](NVIDIA-TESTING.md).
 
 To run the title without the user pressing through its start screen, use `.\scripts\autotest.ps1 -Exe $gameExe` with the same switches (`-Quality`, `-Resolution`, `-Adapter`, `-More`) plus `-Seconds` and `-Captures`. It needs a save that has been through the first start and works on a copy of it. Read its summary (`summary.txt`, `summary.json`) and exit code, and look at the captured PNGs to check the picture. It measures only once no pipeline is left to make; a run reported as "warming" is not comparable. To compare two builds, use `.\scripts\ab.ps1 -Exe $gameExe -Old <commit> -New .` and read its `report.md`. Never accept the title's legal terms or other first-start screens for the user. See [Testing without anyone at the keyboard](README.md#testing-without-anyone-at-the-keyboard).
 

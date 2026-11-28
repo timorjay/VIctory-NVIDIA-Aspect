@@ -69,10 +69,11 @@ and the title behaviour described here come from the most-tested title, on an RT
    is resolution: the game image is 1920x1080 instead of the Series X's
    4K-class target. Menus, the HUD and subtitles are still drawn at 4K on a
    separate plane, so they stay sharp.
-2. **Half render scale** (`VICTORY_RENDER_SCALE=0.5`). A patch to the title's
-   1.0.2.1 executable pins its internal render scale: the 3D world is drawn at
-   half width and half height (960x540 on Series S), a quarter of the pixels,
-   then stretched back to 1080p. This is why the world is softer than the menus.
+2. **A pinned render scale** (`VICTORY_RENDER_SCALE`). A patch to the title's
+   1.0.2.1 executable pins its internal render scale. On Series S the default is
+   now its full 1080p output, drawn 1,079 lines high (0.999) and upscaled by a
+   line; until 2026-11-28 it was half width and half height (960x540, a quarter
+   of the pixels), which is why older screenshots are softer than the menus.
    Other resolutions: see [Picking a resolution](#picking-a-resolution).
 3. **The title's own upscaler** (`VICTORY_OWN_UPSCALER=1`). On Series S the
    title upscales with AMD FidelityFX (FSR), whose compute programs cannot be
@@ -335,7 +336,7 @@ cargo build --locked --profile diag -p victory --features diagnostics
 | Preset or switch | What it changes |
 | --- | --- |
 | `-Quality` | Keeps texture synchronization and uses conservative relay settings. Start here if faces or geometry look wrong. |
-| Default | Series S at 540p internal resolution, upscaled to 1080p. Faster submission settings can introduce visual glitches. |
+| Default | Series S at 1080p (drawn 1,079 lines high and upscaled by the title's own upscaler; see [Picking a resolution](#picking-a-resolution)). Faster submission settings can introduce visual glitches. |
 | `-SeriesX` | Raises the output to 4K and defaults to 1080p internal rendering. The upstream tests reported lower frame rates. |
 | `-NoSmoothMotion` | Launches `victory.exe` directly. Use it to measure rendered FPS or to isolate driver frame generation. |
 | `-Adapter` | Selects a GPU by name or index; the runtime log then names the card. Without it the runtime uses Windows' default card and does not name it, so pass it on a PC with two GPUs (an integrated one included). |
@@ -385,9 +386,9 @@ subtitles stay sharp either way. Series S outputs 1920x1080 and Series X
 
 | Script | Console | World drawn at | Render scale | Tested on the RTX 5070 |
 |---|---|---|---|---|
-| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | **crashes at start** (the title stops at a breakpoint; also reported on an RTX 2080) |
+| `play-S-1080p.ps1` | Series S | 1920x1079 | 0.999 | yes: the default, about 18-19 fps, about 21 GB private memory |
 | `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | not yet |
-| `play-S-540p.ps1` | Series S | 960x540 | 0.5 | yes: the default, about 18-22 fps |
+| `play-S-540p.ps1` | Series S | 960x540 | 0.5 | yes: the default until 2026-11-28, about 18 fps, about 18 GB private memory |
 | `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet |
 | `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
 | `play-X-1440p.ps1` | Series X | 2560x1440 | 0.667 | not yet |
@@ -410,9 +411,15 @@ What to expect:
 - **Lower is softer and smears more.** The title's temporal upscaler rebuilds
   detail from earlier frames. At low resolutions and low frame rates, fast
   camera moves (driving, turning quickly) leave visible trails.
-- **Series S at 1080p (render scale 1.0) does not work yet.** The title stops
-  at a breakpoint as soon as it starts, on a 12 GB card too, so it is not video
-  memory. Use 720p or lower on Series S.
+- **Series S at 1080p works since 2026-11-28, and is the default.** It used to
+  stop at a breakpoint as soon as it started: above Series S's own render scales
+  the title ran out of two of its own memory budgets, sized for the console's
+  lower resolutions. `play-nvidia.ps1` now gives those two Series X's sizes
+  (`VICTORY_SERIES_S_POOLS=targets`) whenever the Series S scale is above 0.667.
+  Series S's 1080 is drawn 1,079 lines high (render scale 0.999): drawn exactly
+  1,080 high, thin railings came out black. On this PC 1080p ran at about the same
+  frame rate as 540p (the CPU is the limit) and held about 3 GB more private
+  memory. On a 16 GB PC, `-Resolution 720` or `540` leaves more room.
 - Series S cannot go above 1080p: its output is 1080p, and the script says so
   and stops if asked for more.
 - **16 GB PCs: turned on for you, best with resizable BAR enabled.**
