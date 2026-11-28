@@ -174,6 +174,45 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// The PC's physical memory in bytes, from `GlobalMemoryStatusEx` (asked
+/// once).
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+        ok.then_some(m.ullTotalPhys)
+    })
+}
+
+/// Whether the PC has 32 GB of memory or less (`VICTORY_LIMITED_RAM=1` or
+/// `0` decides instead): the 18-25 GB the layer and the title commit
+/// in the world leave such a PC little room, and memory kept for reuse goes
+/// sooner. (After the research report on trustno1-coder/VIctory-NVIDIA,
+/// whose `limited_host_ram` keeps 128 MiB of spare scratch there instead of
+/// 1 GiB.) The line is a little above 32 GiB: Windows reports somewhat less
+/// than what is fitted.
+pub(crate) fn limited_ram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let limited = match std::env::var("VICTORY_LIMITED_RAM").as_deref().map(str::trim) {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => total_physical_ram().is_some_and(|total| total <= 33 << 30),
+        };
+        tracing::info!(
+            limited,
+            total_mb = total_physical_ram().unwrap_or(0) >> 20,
+            "the PC's memory (VICTORY_LIMITED_RAM): with 32 GB or less, less is kept for reuse"
+        );
+        limited
+    })
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -398,7 +437,8 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// 85 % of the card's budget, windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
 /// scratch chunks (past the first 128 MiB, for a minute that no list asks
-/// for them: [`scratch_spare_ms`]).
+/// for them: [`scratch_spare_ms`]; 128 MiB on PCs with 32 GB or less,
+/// [`limited_ram`]).
 pub(crate) fn keep_freed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
@@ -2066,8 +2106,15 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
-/// The same with [`keep_freed`].
+/// The same with [`keep_freed`], on a PC with more than 32 GB
+/// ([`limited_ram`]).
 const SPARE_KEPT: u64 = 1 << 30;
+
+/// The most bytes of spare chunks kept: [`SPARE_KEPT`] with [`keep_freed`]
+/// on a PC with room, else [`SPARE_MOST`].
+fn spare_most() -> u64 {
+    if keep_freed() && !limited_ram() { SPARE_KEPT } else { SPARE_MOST }
+}
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2159,8 +2206,8 @@ fn scratch_spare_ms() -> u64 {
 /// than [`scratch_spare_ms`] ([`SPARE`]). Called by the once-a-second sweep.
 fn let_go_stale_chunks() {
     let ms = scratch_spare_ms();
-    if ms == 0 || !keep_freed() {
-        // (Without `keep_freed` no more than `SPARE_MOST` is kept.)
+    if ms == 0 || spare_most() <= SPARE_MOST {
+        // (No more than `SPARE_MOST` is kept.)
         return;
     }
     let gone = SPARE.lock().unwrap_or_else(|e| e.into_inner()).stale(SPARE_MOST, ms, now_ms());
@@ -2238,7 +2285,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let now = now_ms();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let most = if keep_freed() { SPARE_KEPT } else { SPARE_MOST };
+        let most = spare_most();
         for (chunk, size) in chunks {
             if !scratch_pool() {
                 ALIVE[1].fetch_sub(1, Ordering::Relaxed);
