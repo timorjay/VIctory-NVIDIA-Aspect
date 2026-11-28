@@ -5742,6 +5742,8 @@ impl Host {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
+        // This thread's waits for the helpers count on the frame line.
+        let _waits = crate::shadow::Counted::here();
         for list in runs {
             list.close_pristine();
         }
@@ -5959,6 +5961,8 @@ impl Host {
         crate::descriptor::make_waiting();
         #[cfg(feature = "diagnostics")]
         split.part(15);
+        #[cfg(feature = "diagnostics")]
+        pad();
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -7735,6 +7739,40 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Diagnostics: microseconds the submitting thread spends doing nothing at
+/// the end of each submission's preparing (`VICTORY_PAD_US=<us>`; 0, the
+/// default; with `VICTORY_AB` naming it, 100 or the variable's value, and
+/// 0). A deliberate delay on the thread the frame is thought to wait for:
+/// if the frame grows by the delay's whole length (some 28 submissions a
+/// frame), the thread is the limit; if it grows by less, something else
+/// (the card, the title's own threads) takes over the difference. The
+/// reverse of a causal profiler's virtual speed-up (Coz, SOSP 2015;
+/// research 2026-11-28, `docs/cpu-research.md`). Never for play.
+#[cfg(feature = "diagnostics")]
+fn pad() {
+    static US: OnceLock<u64> = OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("VICTORY_PAD_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    let us = match crate::ab::pick("VICTORY_PAD_US") {
+        Some(true) if us == 0 => 100,
+        Some(true) => us,
+        Some(false) => 0,
+        None => us,
+    };
+    if us == 0 {
+        return;
+    }
+    let _pad = crate::timeline::span("submit: a delay asked for (VICTORY_PAD_US)");
+    let began = std::time::Instant::now();
+    while (began.elapsed().as_micros() as u64) < us {
+        std::hint::spin_loop();
+    }
+    PADDED.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Since the last frame-rate line: nanoseconds of [`pad`].
+#[cfg(feature = "diagnostics")]
+static PADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7796,6 +7834,26 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+    );
+    let w = crate::shadow::waits();
+    let wide = crate::shadow::wide_settings();
+    tracing::info!(
+        "the submitting thread's work spread over helpers per frame: {:.1} calls, {:.2} ms waiting for helpers after its own part \
+         (longest wait {} us since the last line, {:.1} waits over 100 us), {:.1} other threads' jobs run by it, {:.1} calls done \
+         alone (VICTORY_WIDE_OWN is {}, VICTORY_WIDE_TWO_ENDS {}, VICTORY_WIDE_PROBE_US {}, VICTORY_WIDE_WAIT_SPIN {}, \
+         VICTORY_HELPER_PRIORITY {}); {:.2} ms a frame of delay asked for (VICTORY_PAD_US)",
+        w[0] as f64 / frames,
+        w[1] as f64 / 1e6 / frames,
+        w[2],
+        w[3] as f64 / frames,
+        w[4] as f64 / frames,
+        w[5] as f64 / frames,
+        wide.0,
+        wide.1,
+        wide.2,
+        wide.3,
+        crate::cores::helper_level_now(),
+        PADDED.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames,
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -8365,6 +8423,9 @@ impl Batch {
                 }
             }
         }
+        // The longest pieces first, the textures largest first: the join
+        // waits for whichever piece is started last (research 2026-11-28).
+        due.sort_unstable_by_key(|staging: &std::sync::Arc<crate::texture::Staging>| std::cmp::Reverse(staging.memory().1));
         let found = front_spans(self.touches.drain(..));
         let spans: Vec<_> = found
             .into_iter()
@@ -8513,7 +8574,9 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
+        let mut due = std::mem::take(&mut self.due);
+        // Largest first ([`Batch::refresh_front`]).
+        due.sort_unstable_by_key(|staging| std::cmp::Reverse(staging.memory().1));
         crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);

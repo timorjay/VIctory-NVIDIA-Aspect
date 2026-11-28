@@ -1625,7 +1625,8 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    /// Each job with the number of the call of [`wide`] it belongs to.
+    jobs: Mutex<std::collections::VecDeque<(u64, Job)>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1661,6 +1662,132 @@ fn wide_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
 }
 
+/// Whether a caller of [`wide`] that has run out of work takes only its own
+/// call's jobs from the queue (`VICTORY_WIDE_OWN`, on; `0`: any job, as
+/// before).
+///
+/// The queue is the relay thread's too (its compares of what shaders wrote,
+/// `find_all`, and its merges), and a submission's refreshes call [`wide`]
+/// again inside a job (`take_all`'s pieces). A submitting thread that took any
+/// job ran the relay's copy-back work in the middle of its own preparing, and
+/// an inner call could run an outer call's long job before it returned
+/// (Victory-Blueyes caada68: a caller runs its own jobs only; research
+/// 2026-11-28, `docs/cpu-research.md`). The helpers still take every job.
+fn own_only() -> bool {
+    crate::toggled!("VICTORY_WIDE_OWN")
+}
+
+/// How long a caller of [`wide`] waits awake for the last of its jobs before
+/// it sleeps: `VICTORY_WIDE_WAIT_SPIN` microseconds (0, the default: it sleeps
+/// at once; with `VICTORY_AB` naming it, 50 or the variable's value, and 0).
+///
+/// Only the caller waits so, and on a counter of its own: the older
+/// `VICTORY_WIDE_SPIN` also keeps the helpers awake, and the caller polled
+/// the lock every finishing job takes (El1xr 65acbc8a: a caller's wait of 50
+/// microseconds, +1.4 fps there). A sleeping caller is woken in 50
+/// microseconds and more, some 64 times a frame.
+fn wait_spin() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_WAIT_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    let most = match crate::ab::pick("VICTORY_WIDE_WAIT_SPIN") {
+        Some(true) if most == 0 => 50,
+        Some(true) => most,
+        Some(false) => 0,
+        None => most,
+    };
+    most
+}
+
+/// For [`wide_each`]: `VICTORY_WIDE_PROBE_US` microseconds (0, the default:
+/// not at all; with `VICTORY_AB` naming it, 100 or the variable's value, and
+/// 0) of the items the caller does alone before it wakes any helper; if they
+/// are all done by then, no helper is woken and nothing is waited for.
+///
+/// A submission's refreshes are some 64 calls a frame; most hold a few items
+/// known to copy nothing, and each call paid the helpers' wake and the join
+/// (Kemerd/VIctory-NVIDIA-RT `VICTORY_REFRESH_PROBE_US`: 38-40 flushes a frame
+/// at 0.27 ms each, the cost the wake and join, not the memory).
+fn probe_us() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_PROBE_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    let most = match crate::ab::pick("VICTORY_WIDE_PROBE_US") {
+        Some(true) if most == 0 => 100,
+        Some(true) => most,
+        Some(false) => 0,
+        None => most,
+    };
+    most
+}
+
+/// Whether [`wide_each`]'s caller takes its items from the back while the
+/// helpers take theirs from the front (`VICTORY_WIDE_TWO_ENDS=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// The callers put their longest items first (the textures of a refresh,
+/// largest first): the caller took the first, the longest, and the join
+/// waited for it while the helpers had finished the short ones
+/// (ReZOnGithub/VIctory-lap 6a3fef39, `VICTORY_WIDE_TWO_ENDS`).
+fn two_ends() -> bool {
+    crate::asked!("VICTORY_WIDE_TWO_ENDS")
+}
+
+/// Since the last frame-rate line, of the calls of [`wide`] made by a thread
+/// that counts them ([`Counted`], the submitting thread while it prepares):
+/// calls, nanoseconds waited for helpers after the caller had nothing left to
+/// do, the longest such wait in microseconds, waits over 100 microseconds,
+/// other callers' jobs the caller ran, calls of [`wide_each`] done by the
+/// caller alone ([`probe_us`]).
+#[cfg(feature = "diagnostics")]
+static WAITS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+thread_local! {
+    /// Whether this thread's calls of [`wide`] count in [`WAITS`].
+    static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the calling thread's waits for helpers count on the frame
+/// line ([`waits`]).
+pub(crate) struct Counted(bool);
+
+impl Counted {
+    pub(crate) fn here() -> Counted {
+        Counted(COUNTED.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        COUNTED.with(|c| c.set(self.0));
+    }
+}
+
+/// [`WAITS`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn waits() -> [u64; 6] {
+    [0, 1, 2, 3, 4, 5].map(|i| WAITS[i].swap(0, Ordering::Relaxed))
+}
+
+/// What the switches of [`wide`] are now, for the frame line: callers run
+/// their own jobs only, the caller from the back, the probe and the caller's
+/// spin in microseconds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn wide_settings() -> (bool, bool, u64, u64) {
+    (own_only(), two_ends(), probe_us(), wait_spin())
+}
+
+#[cfg(feature = "diagnostics")]
+fn counted(i: usize, n: u64) {
+    if COUNTED.with(std::cell::Cell::get) {
+        if i == 2 {
+            WAITS[2].fetch_max(n, Ordering::Relaxed);
+        } else {
+            WAITS[i].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1681,13 +1808,16 @@ fn workers() -> &'static Workers {
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
+                            if let Some((_, job)) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break job;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    // (`VICTORY_HELPER_PRIORITY` may change while the title
+                    // runs: the priority is seen to before each job.)
+                    crate::cores::helper_priority_now();
                     let _working = crate::timeline::span("a job for another thread");
                     job();
                 }
@@ -1695,6 +1825,124 @@ fn workers() -> &'static Workers {
         }
     });
     workers
+}
+
+/// The jobs of one call of [`wide`] not done yet, and the word that they are.
+struct Left {
+    n: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl Left {
+    /// One job is done.
+    fn one(&self) {
+        if self.n.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Under the lock: the caller looks at the count under it before
+            // it sleeps, so the word cannot come between the two.
+            let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+}
+
+/// A call of [`wide`] whose jobs are on the queue ([`Spread::start`]); its
+/// caller may do other work before [`Spread::finish`].
+struct Spread {
+    call: u64,
+    left: Arc<Left>,
+}
+
+impl Spread {
+    /// Queues `jobs` (two or more) and wakes helpers for them: one for each
+    /// job beyond the `caller_takes` the caller does itself, at most all of
+    /// them. All were woken for every call (4 for 2 jobs), and those that
+    /// found nothing went back to sleep; a helper busy meanwhile looks at the
+    /// queue before it sleeps again, and the caller takes what nobody took.
+    fn start(jobs: Vec<Job>, caller_takes: usize) -> Spread {
+        static CALLS: AtomicU64 = AtomicU64::new(1);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        let workers = workers();
+        let wake = jobs.len().saturating_sub(caller_takes).min(wide_threads());
+        let left = Arc::new(Left {
+            n: std::sync::atomic::AtomicUsize::new(jobs.len()),
+            lock: Mutex::new(()),
+            done: std::sync::Condvar::new(),
+        });
+        {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for job in jobs {
+                let left = left.clone();
+                workers.there.fetch_add(1, Ordering::AcqRel);
+                queue.push_back((
+                    call,
+                    Box::new(move || {
+                        job();
+                        left.one();
+                    }),
+                ));
+            }
+        }
+        if wake >= wide_threads() {
+            workers.more.notify_all();
+        } else {
+            (0..wake).for_each(|_| workers.more.notify_one());
+        }
+        Spread { call, left }
+    }
+
+    /// Runs the call's jobs no helper has taken (with [`own_only`] off, any
+    /// job), then waits for the rest.
+    fn finish(self) {
+        let workers = workers();
+        let own = own_only();
+        loop {
+            let job = {
+                let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let at = if own { queue.iter().position(|(call, _)| *call == self.call) } else { (!queue.is_empty()).then_some(0) };
+                at.and_then(|at| queue.remove(at))
+            };
+            match job {
+                Some((_call, job)) => {
+                    workers.there.fetch_sub(1, Ordering::AcqRel);
+                    #[cfg(feature = "diagnostics")]
+                    if _call != self.call {
+                        counted(4, 1);
+                    }
+                    job()
+                }
+                None => break,
+            }
+        }
+        if self.left.n.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let most = wait_spin();
+        if most > 0 {
+            let spun = std::time::Instant::now();
+            while self.left.n.load(Ordering::Acquire) > 0 && (spun.elapsed().as_micros() as u64) < most {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        // The older spin, which keeps the helpers awake too.
+        spin(|| self.left.n.load(Ordering::Acquire) == 0);
+        let mut held = self.left.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.left.n.load(Ordering::Acquire) > 0 {
+            held = self.left.done.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(held);
+        #[cfg(feature = "diagnostics")]
+        {
+            let waited = began.elapsed().as_nanos() as u64;
+            counted(1, waited);
+            counted(2, waited / 1000);
+            counted(3, u64::from(waited > 100_000));
+        }
+    }
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
@@ -1706,50 +1954,10 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    // Helpers woken: one for each job beyond the one this thread takes
-    // first, at most all of them. All were woken for every call (4 for 2
-    // jobs), and those that found nothing went back to sleep; a helper busy
-    // meanwhile looks at the queue before it sleeps again, and this thread
-    // takes what nobody took.
-    let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
-    {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
-            let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
-        }
-    }
-    if wake >= wide_threads() {
-        workers.more.notify_all();
-    } else {
-        (0..wake).for_each(|_| workers.more.notify_one());
-    }
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
-            }
-            None => break,
-        }
-    }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
+    #[cfg(feature = "diagnostics")]
+    counted(0, 1);
+    Spread::start(jobs, 1).finish();
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -1761,25 +1969,70 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+/// Callers put their longest items first ([`two_ends`]).
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
+    // The next item from the front, or from the back, of those not taken
+    // yet: [front, end) as end << 32 | front.
+    fn take(ends: &AtomicU64, back: bool) -> Option<usize> {
+        let mut now = ends.load(Ordering::Relaxed);
+        loop {
+            let (front, end) = (now & 0xffff_ffff, now >> 32);
+            if front >= end {
+                return None;
+            }
+            let (next, i) = if back { ((end - 1) << 32 | front, end - 1) } else { (end << 32 | (front + 1), front) };
+            match ends.compare_exchange_weak(now, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(i as usize),
+                Err(seen) => now = seen,
+            }
+        }
+    }
     let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
+    if threads < 2 {
+        (0..n).for_each(work);
+        return;
+    }
+    let ends = Arc::new(AtomicU64::new((n as u64) << 32));
+    let work = Arc::new(work);
+    // The caller alone first, for a little while ([`probe_us`]).
+    let probe = probe_us();
+    if probe > 0 {
+        let began = std::time::Instant::now();
+        while (began.elapsed().as_micros() as u64) < probe {
+            match take(&ends, false) {
+                Some(i) => work(i),
+                None => {
+                    #[cfg(feature = "diagnostics")]
+                    counted(5, 1);
+                    return;
+                }
+            }
+        }
+    }
+    let _wide = crate::timeline::span("work spread over threads");
+    #[cfg(feature = "diagnostics")]
+    counted(0, 1);
+    let back = two_ends();
+    let helpers = if back { threads - 1 } else { threads };
+    let jobs = (0..helpers)
         .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
+            let (ends, work) = (ends.clone(), work.clone());
             Box::new(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
+                while let Some(i) = take(&ends, false) {
                     work(i);
                 }
             }) as Job
         })
         .collect();
-    wide(jobs);
+    if !back {
+        Spread::start(jobs, 1).finish();
+        return;
+    }
+    let spread = Spread::start(jobs, 0);
+    while let Some(i) = take(&ends, true) {
+        work(i);
+    }
+    spread.finish();
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -1971,9 +2224,41 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `wide_each` calls every number under `n` exactly once, also when its
+    /// items call it again (a refresh's pieces do), and from several callers
+    /// at a time (the submitting thread and the relay share the helpers).
+    #[test]
+    fn each_number_is_done_once_nested_and_side_by_side() {
+        let callers: Vec<_> = (0..3)
+            .map(|c| {
+                std::thread::spawn(move || {
+                    for n in [0usize, 1, 2, 3, 17, 1000] {
+                        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..n * 4).map(|_| AtomicUsize::new(0)).collect());
+                        let all = seen.clone();
+                        wide_each(n, move |i| {
+                            // Every third item spreads four pieces of its own.
+                            if (i + c) % 3 == 0 {
+                                let inner = all.clone();
+                                wide_each(4, move |k| {
+                                    inner[i * 4 + k].fetch_add(1, Ordering::Relaxed);
+                                });
+                            } else {
+                                (0..4).for_each(|k| {
+                                    all[i * 4 + k].fetch_add(1, Ordering::Relaxed);
+                                });
+                            }
+                        });
+                        assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == 1), "{n} items, caller {c}");
+                    }
+                })
+            })
+            .collect();
+        callers.into_iter().for_each(|c| c.join().unwrap());
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.

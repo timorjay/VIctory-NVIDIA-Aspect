@@ -296,6 +296,7 @@ impl Pool {
             };
             state.running += 1;
             drop(state);
+            crate::cores::helper_priority_now();
             let working = crate::timeline::span("a landing's job");
             // SAFETY: counted in `running`, so `each` has not returned.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));

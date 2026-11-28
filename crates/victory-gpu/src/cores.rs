@@ -67,26 +67,70 @@ pub(crate) fn keep_helper_on_fast_cores(what: &str) {
 /// Raises the calling thread, one of the helpers a submission's preparing
 /// joins (the refreshes' `victory-wide`, the landings' and records' pools,
 /// the heap sync), when `VICTORY_HELPER_PRIORITY` asks: 1 above normal, 2
-/// highest (unset or 0: as made, normal). The thread that prepares is the
-/// title's at time-critical, and the title runs 13 threads at "highest" on
-/// processors 0-12: a helper of normal priority taken off its processor in
-/// the middle of its part holds up the join, and the frame with it. The
+/// highest, 3 time-critical (unset or 0: as made, normal). The thread that
+/// prepares is the title's at time-critical, and the title runs 13 threads at
+/// "highest" on processors 0-12 (in a process of above-normal class: 12, as
+/// a helper at 2; a helper at normal is 10): a helper taken off its processor
+/// in the middle of its part holds up the join, and the frame with it. The
 /// helpers only run when a submission hands them work (list review L-3).
+///
+/// Upstream turned it on (trustno1-coder/VIctory-NVIDIA 80c70b7: on an
+/// i5-12400F refreshes 23.1 -> 17.6 ms a frame, the card idle behind the
+/// submitting thread 24.7 -> 13.2 ms, 8.6 -> 9.6 fps). Here unmeasured: with
+/// `VICTORY_AB` naming it, the helpers of the refreshes and the landings go
+/// to the level asked (2 when it is unset or 0) and back to normal while the
+/// title runs, seen before each of their jobs ([`helper_priority_now`]).
 pub(crate) fn raise_helper() {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
-    };
+    helper_priority_now();
+}
+
+/// The level [`raise_helper`] gives a helper now, for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn helper_level_now() -> u32 {
+    helper_level()
+}
+
+/// The level [`raise_helper`] gives a helper now.
+fn helper_level() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let level = *LEVEL.get_or_init(|| {
-        std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-    });
-    let priority = match level {
+    let level = *LEVEL
+        .get_or_init(|| std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(3));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HELPER_PRIORITY") {
+        return match (on, level) {
+            (false, _) => 0,
+            (true, 0) => 2,
+            (true, level) => level,
+        };
+    }
+    level
+}
+
+/// Gives the calling helper the priority [`helper_level`] asks for, if it
+/// has another (else nothing but a thread-local compare).
+pub(crate) fn helper_priority_now() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    thread_local! {
+        // The level given; none yet: as made.
+        static GIVEN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+    let want = helper_level();
+    let given = GIVEN.with(std::cell::Cell::get);
+    if given == Some(want) || (given.is_none() && want == 0) {
+        return;
+    }
+    let priority = match want {
         1 => THREAD_PRIORITY_ABOVE_NORMAL,
         2 => THREAD_PRIORITY_HIGHEST,
-        _ => return,
+        3 => THREAD_PRIORITY_TIME_CRITICAL,
+        _ => THREAD_PRIORITY_NORMAL,
     };
     // SAFETY: the calling thread's own priority.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    GIVEN.with(|g| g.set(Some(want)));
 }
 
 /// [`keep_on_fast_cores`] for one of many threads whose work is ahead of what
