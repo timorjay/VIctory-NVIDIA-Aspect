@@ -135,6 +135,8 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    #[cfg(feature = "diagnostics")]
+    asked(words);
     Fields {
         mag: words[1],
         min: words[2],
@@ -149,6 +151,32 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+/// Logs each kind of filtering the title asks for in `CreateSamplerX` once
+/// (diagnostics, list item Q5): magnification, minification and mip filters,
+/// anisotropy and comparison, the first 64 kinds. Whether its anisotropic
+/// samplers already ask for 16 and how many plain linear ones there are is
+/// what an anisotropy override would have to go by.
+#[cfg(feature = "diagnostics")]
+fn asked(words: &[u32; 27]) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<[u32; 5]>>> = Mutex::new(None);
+    let kind = [words[1], words[2], words[3], words[13], words[16]];
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashSet::new);
+    if seen.len() < 64 && seen.insert(kind) {
+        tracing::info!(
+            mag = kind[0],
+            min = kind[1],
+            mip = kind[2],
+            anisotropy = kind[3],
+            compare = kind[4],
+            kinds_so_far = seen.len(),
+            "the title asks for a sampler of a new kind (filters 0 point, 1 bilinear, 2-3 anisotropic; mips 0 none, 1 point, 2 linear)"
+        );
+    }
 }
 
 #[cfg(test)]
