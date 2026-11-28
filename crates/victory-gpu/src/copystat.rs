@@ -875,9 +875,14 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    let same = crate::resource::placed_same_memory();
     tracing::info!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
-        crate::resource::placed_filler_twins()
+        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it); \
+         {} host copies of placed textures share their title memory's start with another of another description, \
+         {:.0} MB",
+        crate::resource::placed_filler_twins(),
+        same[0],
+        mb(same[1]),
     );
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own

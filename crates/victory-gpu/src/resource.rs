@@ -3156,6 +3156,36 @@ static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>
 #[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Of the placed textures with a host copy now: those whose title memory
+/// another placed texture with another description begins at too, and the
+/// bytes of their host copies (diagnostics: the same memory viewed as two
+/// textures, say in two formats, is two resources and two host copies;
+/// the addendum to the research report on trustno1-coder/VIctory-NVIDIA
+/// saw 5 GB held twice that way in another fork). Counted to tell whether
+/// sharing one copy between them would be worth it.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn placed_same_memory() -> [u64; 2] {
+    let entries: Vec<(u64, usize)> =
+        PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&(at, _), &r)| (at, r)).collect();
+    let made = |r: usize| {
+        // SAFETY: placed resources are kept for the run.
+        let r = unsafe { &*(r as *const Resource) };
+        r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(host, _)| host.bytes)
+    };
+    let mut out = [0u64; 2];
+    let mut i = 0;
+    while i < entries.len() {
+        let j = entries[i..].iter().take_while(|(at, _)| *at == entries[i].0).count() + i;
+        let copies: Vec<u64> = entries[i..j].iter().filter_map(|&(_, r)| made(r)).collect();
+        if copies.len() > 1 {
+            out[0] += copies.len() as u64;
+            out[1] += copies.iter().sum::<u64>();
+        }
+        i = j;
+    }
+    out
+}
+
 /// See [`PLACED_TWINS`].
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_filler_twins() -> u64 {
