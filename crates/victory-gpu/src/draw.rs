@@ -791,6 +791,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
+        // A slot of this part written since is in both: looked at once
+        // (Pyxasis, Kajcsi).
+        slots.sort_unstable();
+        slots.dedup();
         slots
     } else {
         changed
