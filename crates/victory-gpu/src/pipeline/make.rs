@@ -37,7 +37,9 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
-    made: OnceLock<Option<HostPipeline>>,
+    /// Boxed: of the title's tens of thousands of pipelines a few thousand
+    /// are ever made, and a host pipeline inline was some 130 bytes of each.
+    made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -112,7 +114,7 @@ impl Pending {
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         self.made.get_or_init(|| match catch_unwind(AssertUnwindSafe(build)) {
-            Ok(pipeline) => pipeline,
+            Ok(pipeline) => pipeline.map(Box::new),
             Err(_) => {
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "host pipeline build panicked");
                 None
@@ -251,7 +253,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         hurry(p);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    p.made.get()?.as_deref()
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
