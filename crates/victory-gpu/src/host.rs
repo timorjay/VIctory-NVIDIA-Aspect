@@ -1311,13 +1311,57 @@ mod tests {
     }
 }
 
+/// How old a host list's command allocator may grow before a reset makes
+/// it again, in ms (`VICTORY_ALLOCATOR_TRIM_S`, 30; 0: never, as before).
+/// An allocator's reset keeps every byte it ever took: it is as large as
+/// the largest recording it ever held. Pooled host lists record whatever
+/// title list comes next, so in time each held the largest one's room
+/// (findings: lists' allocators 9 GB of an AMD PC's 40-46 GB; upstream of
+/// trustno1-coder/VIctory-NVIDIA, 1,600 allocators held about 2.3 GB). Made
+/// again, it holds what the last 30 s of recordings needed.
+fn allocator_trim_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30) * 1000
+    })
+}
+
+/// Allocators made again by [`trim_allocator`] since the start.
+pub(crate) static ALLOCATORS_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// At a host list's reset (every submission of it has run): its allocator,
+/// made again if it is [`allocator_trim_ms`] old. The old one is retired,
+/// not dropped, in case a submission still names it.
+fn trim_allocator(allocator: &mut (ID3D12CommandAllocator, u64)) {
+    let ms = allocator_trim_ms();
+    let now = now_ms();
+    if ms == 0 || now.saturating_sub(allocator.1) < ms {
+        return;
+    }
+    let Some(host) = host() else { return };
+    // SAFETY: plain object creation.
+    let made: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    match made {
+        Ok(new) => {
+            retire(std::mem::replace(&mut allocator.0, new));
+            allocator.1 = now;
+            ALLOCATORS_TRIMMED.fetch_add(1, Ordering::Relaxed);
+        }
+        // Kept, and tried again at the next reset.
+        Err(_) => allocator.1 = now,
+    }
+}
+
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its allocator, and when it was made ([`now_ms`]): one made again at a
+    /// reset once it is [`allocator_trim_ms`] old.
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -4369,7 +4413,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, now_ms())),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6599,12 +6643,16 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        trim_allocator(&mut allocator);
         // SAFETY: the list is not executing.
         let reset = unsafe {
-            self.allocator
+            allocator
+                .0
                 .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+                .and_then(|()| self.list.Reset(&allocator.0, None))
         };
+        drop(allocator);
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
