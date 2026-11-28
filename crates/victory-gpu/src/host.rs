@@ -8389,6 +8389,10 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
+        // Copies that are title memory in place never copy anything: out
+        // before anything is asked or scheduled for them (Pyxasis,
+        // Kajcsi).
+        self.refreshes.retain(|(shadow, _, _)| !shadow.in_place());
         let light = crate::watch::light();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
