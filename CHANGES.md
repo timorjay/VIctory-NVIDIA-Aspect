@@ -334,6 +334,39 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## Easy items of medium risk from the list (2026-11-28)
+
+The two items rated easy with medium risk (E/M), each A/B'd on the same build
+with its switch (RTX 5070, Series S 1080p, 3 alternating pairs of 60 s).
+
+### DirectStorage workers sized to physical cores (B11)
+
+- Commit: `cba740e` (Key, upstream pull request 1044, 0bba762)
+- Files: `crates/victory-hle/src/modules/dstorage.rs`, `Cargo.toml`
+- The pool reads, inflates and unpacks in parallel; it ran one worker per logical
+  processor (16 here) beside the submitting thread and the copies. Now one per
+  physical core (8), or `VICTORY_DSTORAGE_WORKERS=<n>`.
+- Fixed in the port: the source read each processor record's length at offset 0
+  (its `Relationship`, 0 for a core), so it always fell back to half the logical
+  processors (8 here, by luck); `Size` is at offset 4. A test checks the count.
+- Measured against `VICTORY_DSTORAGE_WORKERS=16`: CPU a frame −9 ms (95% interval
+  −15.6 to −2.4), fps +0.2 (−0.4 to 0.7), memory the same. Time to the world was
+  too spread out (52-108 s) to show an effect on loading either way.
+
+### Title copies make due again only the textures they write (C11), opt-in
+
+- Commits: `34ff37e` (FernandoHaeser/ztrx eea590f, by hand), `95a6bb4`
+- Files: `crates/victory-gpu/src/host.rs`, `inplace.rs`
+- `Batch::title_written` made every texture of the submission due again at each of
+  the ~13,000 copies into title memory a frame. With `VICTORY_COPY_OVERLAP=1`, a
+  copy makes due again only the textures whose memory it overlaps, and those over
+  the other views of its pages: this tree shows the same physical pages at
+  several addresses, which the source's address test alone would miss
+  (`inplace::other_views`; all textures when a page is in more than 64 views).
+- Measured against `=0`: +0.1 fps (−1.1 to 1.2), −8 ms CPU a frame (−42 to 26),
+  frames at the same moments alike. No measurable gain, and a missed texture would
+  show stale, so it is off by default.
+
 ## Series S at 1080p: the start-up crash fixed, and the new default (2026-11-28)
 
 - Commits: `0202004` (the fix), `6db1bb8` (the launcher default), `b8d129e` (docs)
