@@ -255,6 +255,11 @@ Also in, on by default:
     (`VICTORY_STAGING_BLOCK_MB=64`: as before), idle host lists go after
     30 s (`VICTORY_LIST_IDLE_S`), spare send memory after 10 s
     (`VICTORY_SEND_SPARE_S`): about 0.7 GB less private memory;
+  - textures the guard saw no write to are hashed once in their turn frame,
+    not at every refresh (`VICTORY_TURN_ONCE=0`: as before), about 30 MB a
+    frame less; a pipeline a draw waits for goes ahead of the others
+    (`VICTORY_PIPELINE_URGENT=0`); placed views come from each recording
+    thread's copy of their shapes (`VICTORY_SHAPES_LOCAL=0`);
   - game saves no longer fail ("COULDN'T AUTOSAVE") when an old version's
     folder is held; console threads of compute groups come from a group
     counter on NVIDIA (`VICTORY_THREAD_TICKET=0`: as before); a shader whose

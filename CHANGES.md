@@ -334,6 +334,58 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## The list, continued while the PC was in use (2026-11-28)
+
+The open list of the session report, easiest first, leaving out what only a precise measurement could justify (the PC
+was in use: frame times were noisy). Each change was checked in a run of the title (no errors, frames as before), most
+with `VICTORY_AB` switching it in the same run.
+
+| Item | Commit | What it does | Switch (default) |
+|---|---|---|---|
+| T-0 | `5aeabd6` | Textures hashed per frame, by why (diagnostics) | |
+| T-3 | `a1225d1` | A guarded texture's turn hash is taken once in its turn frame: hashed 34-44 -> about 7.5 MB a frame, frame-time p90 lower in every phase | `VICTORY_TURN_ONCE` (on) |
+| PL-3 | `e1fd1a3` | A pipeline a draw waits for goes ahead of the other requested ones (1,062 in a launch after a translator change) | `VICTORY_PIPELINE_URGENT` (on) |
+| SH-4 | `01043d2` | Stores through flat global addresses count as UAV writes for group barriers (a fence they lacked) | |
+| BOOK | `df3c45f` | The device-loss book decodes texture addresses on AMD only (elsewhere it found nothing) | |
+| H-5 | `bf279f1` | Opus packets decode into a buffer the thread keeps (46 KB made and zeroed a packet before) | |
+| H-4 | `76acb3e` | Delayed task-queue callbacks counted (fewer than 64 in a run: no timer thread needed) | |
+| RC-4 | `17e38c6` | A list's draw state keeps its maps' room over a reset | |
+| RC-4 | `2be1720` | Command signatures kept for the process and by each thread (no lock or reference per indirect call) | |
+| RC-4 | `2e8719f` | Draw and dispatch counters striped over cache lines | |
+| RC-3 | `d51237e` | Placed views made from the thread's own copy of the shapes (no read lock per view) | `VICTORY_SHAPES_LOCAL` (on) |
+| RC-1 | `7dcae46` | A texture with no render target at its memory is not looked up again while the targets' table stands | |
+
+### Measured or found
+
+- The first launch after a translator change (this batch changed it): ready 81.5 s after the world, against 221-227 s
+  before the slow-list fix (`49e760e`) and the urgent queue.
+- Textures hashed in the world: all of the 34-44 MB a frame were turn hashes, none written by the guard's account
+  (T-0): hashing only written parts (T-1) would save nothing, and is not done.
+- Late banding (around frame 4,800 in runs of 2026-11-27): not seen at frame 8,708 of a 360-second run today with
+  `VICTORY_BVH_MISS=1`, so the A3 test was not run.
+- View splits (H-2): with the streaming log on, the title's mapping calls in the world are about 1,100 a second (about
+  30 ms of all threads' time a second) and view splits 0-14 a second (142,825 while loading): not worth changing.
+- What the submitting thread's 10 ms of "copies in the card's memory" are, from a timeline of five world frames
+  (`VICTORY_TIMELINE`), on the frame's critical chain: what changed (`card_dirty`, taking and joining the changed
+  ranges and the relay's notes) about 3 ms, recording the sync and compare lists about 3 ms, taking the sends 0.8-1.4
+  ms; beside them closing host lists 2.3-3.1 ms and `ExecuteCommandLists` 2.7 ms a frame. A queue of the copies with
+  something to go up (review CC-2) gave nothing (-0.05 ms): the walk is not the cost, the taking is.
+
+### Looked at, not done
+
+- SH-3 (why 14 compute pipelines are refused): telling WaveSize(64) from shared memory over 32 KB needs both carried in
+  the translation, a change of the shader cache's format; the refusals are the same before and after this session.
+- G2 (the card's queue-gap meter, fxceless 0672327): built on a module this tree does not have.
+- D-4 (stop at the first refused table): tables are refused only when slots run out, which they do not with the
+  defaults.
+- M-1b/c (lists never recorded into, preludes from a pool): preludes are made only when needed, and the idle-list trim
+  (`42dedd6`) lets go of lists holding them; a pool would need the card's fences.
+- LIB (compact the pipeline library to what a run used): it would drop the pipelines of every area not visited in
+  that run, to be compiled again there with hitches. The library's size is not what fills NVIDIA's shader-code heap
+  (pipelines loaded are), so the size warning (`c9ae205`) is cautious.
+- SP-5, W3 (fewer walks over the steps, one asking under one hold): changes on the submitting thread whose worth only a
+  precise measurement could show; left for an idle PC.
+
 ## A review of this tree, and what came of it (2026-11-28)
 
 Twelve read-only reviews of this tree (submission, write watch, host and card copies, descriptors, recording,
