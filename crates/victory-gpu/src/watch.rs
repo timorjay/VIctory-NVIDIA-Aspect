@@ -816,6 +816,13 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// Whether a submission's one asking stands ([`ask_once`]): [`ask_ahead`]
+/// and [`ask_ahead_done`] then do nothing, and refreshes are answered from
+/// the journal whenever they run before [`ask_once_end`].
+pub(crate) fn kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.

@@ -5907,9 +5907,15 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        // With `VICTORY_ONE_JOIN` the last fills and refreshes are handed to
+        // the helpers, and everything handed over since the steps began is
+        // waited for once, here: the snapshots, the card copies and the lists
+        // read what they write.
+        batch.hand_last();
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        batch.last_joined();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -7861,6 +7867,7 @@ fn split_line(frames: f64) {
         e[3],
         e[4],
     );
+    one_join_line(frames);
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
     let sends = sender::stats();
@@ -8012,6 +8019,13 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// With [`one_join`]: work handed to the helpers and not waited for yet,
+    /// each with the copies (by address, in order) whose host copies it
+    /// writes ([`Batch::joined`]). Empty without the switch.
+    behind: Vec<(crate::shadow::Begun, Vec<usize>)>,
+    /// The fills, textures and refreshes of the steps' end are handed over
+    /// ([`Batch::hand_last`]).
+    handing: bool,
 }
 
 thread_local! {
@@ -8250,6 +8264,92 @@ fn copy_overlap() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_OVERLAP").is_some_and(|v| v == "1"))
 }
 
+/// Whether a submission's refreshes are handed to the helpers and waited for
+/// where something needs them, not at every flush (`VICTORY_ONE_JOIN=1`; off
+/// by default; with `VICTORY_AB` naming it, on and off while the title runs:
+/// it is looked at where work is handed over, and what was handed over is
+/// waited for whatever it says by then).
+///
+/// Some 64 flushes a frame each woke the helpers and waited for the last
+/// item, the longest deciding: the refreshes in front of the steps (textures
+/// among them), every group before a title copy, and at the end the fills,
+/// the textures and the last refreshes, one wait each. RPCS3 hands its copies
+/// to an offload thread and waits once, before the submit
+/// (`rsx::dma_manager::sync` in `close_and_submit_command_buffer`); research
+/// 2026-11-28, `docs/cpu-research/16-emulator-mirrors.md` design 1 (-4 to -8
+/// ms estimated; nothing measured here).
+///
+/// A copy's refresh reads title memory and writes that copy's host copy (its
+/// bytes, its `copied` notes, its card marks); a texture's reads title memory
+/// and writes its staging buffer and notes; a fill reads title memory and
+/// writes the list's own upload memory. So what is handed over is waited for
+/// ([`Batch::joined`]):
+/// - before every step that writes title memory (a title copy, a `Run`, a
+///   copy at its place done on the CPU): flushed before it as before, which
+///   waits first ([`Batch::flush`]);
+/// - before shaders are given a range of a copy being refreshed
+///   ([`Batch::flush_one`]): its refresh must have put the title's bytes
+///   there before `writing` notes the snapshot and leaves the range alone;
+/// - before refreshes of a copy whose refresh is still running are handed
+///   over or done ([`Batch::join_overlapping`]): two refreshes of one copy
+///   never run side by side;
+/// - at the end of the steps, before the submission's asking ends: the
+///   snapshots, the card copies (`card_dirty`, `send::take`) and the
+///   lists read what they wrote.
+///
+/// Not waited for: `Step::Host` work (it writes no host copy of a buffer and
+/// reads none: texture notes, descriptor flips, the list's scratch from title
+/// memory; checked at each `defer_host` caller), fills and copies at their
+/// place that read title memory into upload memory, refreshes noted
+/// (`Batch::add`). The textures in front of the steps are waited for at once:
+/// the `Step::Host` work after a texture's use reads what its refresh leaves
+/// (`note_held`, `detiled`). Only while the submission's one asking stands
+/// ([`crate::watch::kept`]): then the flushes ask nothing and their
+/// refreshes are answered from the journal whenever they run.
+fn one_join() -> bool {
+    crate::asked!("VICTORY_ONE_JOIN")
+}
+
+/// Since the last frame-rate line ([`one_join`]): pieces of work handed over;
+/// waits for them before a title write, before shaders were given a copy,
+/// before another refresh of a copy, at the end of the steps; of those waits,
+/// the ones that found everything done; nanoseconds waited.
+#[cfg(feature = "diagnostics")]
+static JOINS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Why [`Batch::joined`] waits ([`JOINS`]).
+const JOIN_TITLE: usize = 1;
+const JOIN_SHADERS: usize = 2;
+const JOIN_AGAIN: usize = 3;
+const JOIN_END: usize = 4;
+
+/// [`JOINS`] for the frame line, with [`one_join`]'s setting.
+#[cfg(feature = "diagnostics")]
+fn one_join_line(frames: f64) {
+    let j: Vec<f64> = JOINS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "refreshes handed to helpers per frame: {:.1} pieces of work, waited for {:.1} times before title writes, {:.1} before \
+         shaders were given a copy, {:.1} before another refresh of a copy, {:.1} at the end of the steps ({:.1} of the waits \
+         found them done), {:.2} ms waiting (VICTORY_ONE_JOIN is {})",
+        j[0],
+        j[JOIN_TITLE],
+        j[JOIN_SHADERS],
+        j[JOIN_AGAIN],
+        j[JOIN_END],
+        j[5],
+        j[6] / 1e6,
+        if one_join() { "on" } else { "off" },
+    );
+}
+
+/// The host copies (by address, in order) that `refreshes` write.
+fn copy_keys(refreshes: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> Vec<usize> {
+    let mut keys: Vec<usize> = refreshes.iter().map(|r| std::sync::Arc::as_ptr(&r.0) as usize).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
@@ -8270,7 +8370,63 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        // (Waited for already: [`Batch::last_joined`].)
+        self.last_joined();
         SPARE_BATCH.set(Some(self));
+    }
+
+    /// With [`one_join`]: waits for everything handed over ([`one_join`]
+    /// says where and why). Nothing to do without the switch.
+    fn joined(&mut self, why: usize) {
+        if self.behind.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let (began, done) = (std::time::Instant::now(), self.behind.iter().all(|(work, _)| work.done()));
+        for (work, _) in self.behind.drain(..) {
+            work.finish();
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            JOINS[why].fetch_add(1, Ordering::Relaxed);
+            JOINS[5].fetch_add(u64::from(done), Ordering::Relaxed);
+            JOINS[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = why;
+    }
+
+    /// Before refreshes of the copies `keys` (by address, in order) are done
+    /// or handed over: what was handed over that writes one of them is
+    /// waited for. Two refreshes of one host copy never run side by side
+    /// (each flush has a copy once; [`wide_each`](crate::shadow::wide_each)
+    /// never ran two of them at once).
+    fn join_overlapping(&mut self, keys: &[usize], why: usize) {
+        if self.behind.iter().any(|(_, theirs)| keys.iter().any(|k| theirs.binary_search(k).is_ok())) {
+            self.joined(why);
+        }
+    }
+
+    /// Hands `work`, which writes the host copies `keys` (by address, in
+    /// order), to the helpers ([`one_join`]).
+    fn hand_over(&mut self, work: crate::shadow::Begun, keys: Vec<usize>) {
+        #[cfg(feature = "diagnostics")]
+        JOINS[0].fetch_add(1, Ordering::Relaxed);
+        self.behind.push((work, keys));
+    }
+
+    /// The fills, textures and refreshes of the end of the steps are handed
+    /// over ([`one_join`]), and waited for together by the
+    /// [`Batch::joined`] that follows them: no step comes between.
+    fn hand_last(&mut self) {
+        self.handing = one_join() && crate::watch::kept();
+    }
+
+    /// The end of the steps: everything handed over is waited for, before
+    /// the submission's asking ends and its snapshots are taken.
+    fn last_joined(&mut self) {
+        self.handing = false;
+        self.joined(JOIN_END);
     }
 
     /// Per copy that `runs` refresh, the span of all its refreshes, into
@@ -8338,6 +8494,8 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        // Its refresh handed over ([`one_join`]) is done first.
+        self.join_overlapping(&[std::sync::Arc::as_ptr(shadow) as usize], JOIN_SHADERS);
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
@@ -8495,6 +8653,10 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        // (The asking above asked nothing: the submission's stands.)
+        if one_join() && crate::watch::kept() {
+            return self.hand_front(spans, due, many, started, before[1]);
+        }
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
@@ -8518,6 +8680,43 @@ impl Batch {
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// [`Batch::refresh_front`]'s work with [`one_join`]: the copies' refreshes
+    /// are handed over; the textures are waited for here, since the steps'
+    /// own work (`Step::Host`) after a texture's use reads what its refresh
+    /// leaves. Begun first, they are the helpers' first work. `textures_before`:
+    /// the textures' microseconds counted before ([`PREPARING`]).
+    fn hand_front(
+        &mut self,
+        spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        due: Vec<std::sync::Arc<crate::texture::Staging>>,
+        many: bool,
+        started: std::time::Instant,
+        textures_before: u64,
+    ) {
+        let keys = copy_keys(&spans);
+        self.join_overlapping(&keys, JOIN_AGAIN);
+        let textures = (!due.is_empty()).then(|| crate::shadow::wide_each_begun(due.len(), move |i| due[i].refresh()));
+        let copies = crate::shadow::wide_each_begun(spans.len(), move |i| {
+            let (shadow, from, to) = &spans[i];
+            if many && shadow.nothing_new(*from, *to - *from) {
+                #[cfg(feature = "diagnostics")]
+                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Self::update(shadow, *from, *to);
+        });
+        self.hand_over(copies, keys);
+        if let Some(textures) = textures {
+            textures.finish();
+        }
+        // The textures' time is the time it took, not the threads' sum; the
+        // copies' is their threads' sum (they end later, beside other work).
+        let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(textures_before);
+        PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -8553,6 +8752,19 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
+        // Handed over ([`one_join`]): each of these copies is given to
+        // shaders later, and waited for there ([`Batch::flush_one`]).
+        if one_join() && crate::watch::kept() {
+            let keys = copy_keys(&due);
+            self.join_overlapping(&keys, JOIN_AGAIN);
+            let work = crate::shadow::wide_each_begun(due.len(), move |i| {
+                let (shadow, from, to) = &due[i];
+                if !shadow.nothing_new(*from, *to - *from) {
+                    Self::update(shadow, *from, *to);
+                }
+            });
+            return self.hand_over(work, keys);
+        }
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             if !shadow.nothing_new(*from, *to - *from) {
@@ -8583,6 +8795,16 @@ impl Batch {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
+        } else if self.handing {
+            // The end of the steps ([`one_join`]): the list's own upload
+            // memory, which nothing reads before the card.
+            let fills = std::mem::take(&mut self.fills);
+            let work = crate::shadow::wide_each_begun(fills.len().div_ceil(PART), move |i| {
+                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            });
+            self.hand_over(work, Vec::new());
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
@@ -8599,6 +8821,14 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        // The end of the steps ([`one_join`]): no step follows that reads
+        // what their refresh leaves.
+        if self.handing && wide_textures() && !self.due.is_empty() {
+            let mut due = std::mem::take(&mut self.due);
+            due.sort_unstable_by_key(|staging| std::cmp::Reverse(staging.memory().1));
+            let work = crate::shadow::wide_each_begun(due.len(), move |i| due[i].refresh());
+            return self.hand_over(work, Vec::new());
+        }
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
@@ -8616,10 +8846,20 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        // Before a step that writes title memory: what was handed over reads
+        // it ([`one_join`]). At the end of the steps, refreshes of other
+        // copies run beside it.
+        if !self.handing {
+            self.joined(JOIN_TITLE);
+        }
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
             return;
+        }
+        if self.handing {
+            let keys = copy_keys(&self.refreshes);
+            self.join_overlapping(&keys, JOIN_AGAIN);
         }
         #[cfg(feature = "diagnostics")]
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
@@ -8675,7 +8915,22 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
-            if light {
+            if light && self.handing {
+                // The end of the steps ([`one_join`]); the same work, waited
+                // for with the rest.
+                let refreshes = std::mem::take(&mut self.refreshes);
+                let keys = copy_keys(&refreshes);
+                let work = crate::shadow::wide_each_begun(refreshes.len(), move |i| {
+                    let (shadow, from, to) = &refreshes[i];
+                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                        #[cfg(feature = "diagnostics")]
+                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Self::update(shadow, *from, *to);
+                });
+                self.hand_over(work, keys);
+            } else if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
