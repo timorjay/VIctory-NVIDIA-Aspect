@@ -73,8 +73,10 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Boxed: most containers are never translated, and a translation
+    /// inline was some 270 bytes of each.
     #[cfg(windows)]
-    translated: OnceLock<Option<Translated>>,
+    translated: OnceLock<Option<Box<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -208,9 +210,9 @@ impl Shader {
                     KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[1].fetch_sub(self.size as u64, std::sync::atomic::Ordering::Relaxed);
                 }
-                done.ok()
+                done.ok().map(Box::new)
             })
-            .as_ref()
+            .as_deref()
     }
 }
 
