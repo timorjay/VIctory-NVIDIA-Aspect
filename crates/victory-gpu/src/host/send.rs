@@ -110,6 +110,8 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// When it was given back last ([`give_back`], ms).
+    spare_since: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -156,17 +158,38 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        spare_since: 0,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    let now = crate::host::now_ms();
+    memory.spare_since = now;
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
     }
+    // What no submission took for a while goes (`VICTORY_SEND_SPARE_S`, 10;
+    // 0: kept up to the limit, as before): the sends of loading are some
+    // hundred MB a frame and those of the world one or two, and a buffer of
+    // the loading's 256 MB was kept for the whole of a 21-minute run (list
+    // review M-3). Submissions come many times a second, so one in use is
+    // never this old.
+    let idle = spare_idle_ms();
+    if idle > 0 {
+        spare.retain(|m| now.saturating_sub(m.spare_since) < idle);
+    }
+}
+
+/// [`give_back`]'s idle time, in ms.
+fn spare_idle_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_SEND_SPARE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10) * 1000
+    })
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
