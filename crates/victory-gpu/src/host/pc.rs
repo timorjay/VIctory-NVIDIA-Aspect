@@ -1,5 +1,6 @@
 //! What the PC has: settings picked from its video memory, memory and cores
-//! (`VICTORY_SIZE_FROM_PC`).
+//! (`VICTORY_SIZE_FROM_PC`), and the high-performance card of a PC with two
+//! (`VICTORY_ADAPTER_PREFER_HIGH`).
 //!
 //! After stellarr-studio/kelvaroq (GPL-3.0-or-later), whose launcher reads the
 //! PC (`src/hardware.rs`) and sets some of the engine's variables by its size
@@ -201,6 +202,68 @@ pub(crate) fn wide_threads() -> Option<usize> {
         physical.map_or("an unknown number of".into(), |p| p.to_string()),
     );
     n
+}
+
+/// Whether the host device goes on the card DXGI ranks first for high
+/// performance, where `VICTORY_ADAPTER` names none
+/// (`VICTORY_ADAPTER_PREFER_HIGH=1`; off by default). Read once: the device is
+/// made once.
+///
+/// On a laptop with two cards Windows' default card can be the one in the
+/// processor: Kelvaroq issue #29 (stellarr-studio/kelvaroq), where the title
+/// ran at about a frame a second until its launcher picked the NVIDIA card
+/// with `IDXGIFactory6::EnumAdapterByGpuPreference(HIGH_PERFORMANCE)`
+/// (`src/adapters.rs`, after XCL 2dd04da). It could become the default after
+/// a check on a desktop with two cards (where Windows' default may be the one
+/// the display is on, and the per-app choice in Windows' graphics settings
+/// wins over this order).
+fn prefer_high() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ADAPTER_PREFER_HIGH"))
+}
+
+/// The name in an adapter's description.
+fn name_of(desc: &DXGI_ADAPTER_DESC1) -> String {
+    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    String::from_utf16_lossy(&desc.Description[..len])
+}
+
+/// [`prefer_high`]'s card: the first hardware one in DXGI's high-performance
+/// order; `None` when off, or when DXGI gives none (Windows' default card is
+/// used then, as without the switch). Logged with Windows' default card.
+pub(super) fn high_performance_adapter() -> Option<IDXGIAdapter1> {
+    if !prefer_high() {
+        return None;
+    }
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory = match CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(error = %e, "VICTORY_ADAPTER_PREFER_HIGH: no DXGI 1.6 factory; Windows' default card is used");
+                return None;
+            }
+        };
+        let default = factory.EnumAdapters1(0).ok().and_then(|a| a.GetDesc1().ok()).map(|d| name_of(&d));
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            tracing::warn!(
+                adapter = %name_of(&desc),
+                memory_mb = desc.DedicatedVideoMemory / (1024 * 1024),
+                windows_default = default.as_deref().unwrap_or("not known"),
+                "host device on the high-performance card (VICTORY_ADAPTER_PREFER_HIGH)"
+            );
+            return Some(adapter);
+        }
+        tracing::warn!("VICTORY_ADAPTER_PREFER_HIGH: DXGI ranks no hardware card; Windows' default card is used");
+        None
+    }
 }
 
 #[cfg(test)]
