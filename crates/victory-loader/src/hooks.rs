@@ -199,6 +199,80 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
     applied
 }
 
+/// The title's memory budgets: per console, the total and how it is split
+/// into the pools it reserves at start, in bytes (u64 each). Series S's row,
+/// then Series X's.
+///
+/// Series S at a render scale above its own (0.667) ran out of the third pool
+/// (1,277 MB; Series X has 2,199) a few seconds after the start: the title's
+/// allocator found no room for a 1 MiB block and stopped at its breakpoint
+/// (`int 3`, the 1080p crash of the README). Past that, a second budget the
+/// title chooses in code ([`SECOND_POOL_X`]) was asserted on: 432 MB used at
+/// 1080p against Series S's 297.
+const POOLS_S_RVA: usize = 0x6186250;
+const POOLS_X_RVA: usize = 0x61862a0;
+const POOLS_S: [u64; 10] = [8572 << 20, 1162 << 20, 0, 1277 << 20, 0, 194 << 20, 258 << 20, 568 << 20, 4722 << 20, 391 << 20];
+const POOLS_X: [u64; 10] = [13312 << 20, 1172 << 20, 0, 2199 << 20, 0, 563 << 20, 596 << 20, 1147 << 20, 7218 << 20, 417 << 20];
+
+/// Environment variable for the Series S pools: `targets` gives the third pool
+/// Series X's size (the total grown by as much) and the second budget Series
+/// X's 710 MB, enough for 1080p (`scripts/play-nvidia.ps1` sets it above a
+/// render scale of 0.667); `x` gives Series S Series X's whole row (about
+/// 0.7 GB more private memory, for nothing at 1080p).
+pub(crate) const SERIES_S_POOLS_ENV: &str = "VICTORY_SERIES_S_POOLS";
+
+fn pool_bytes(row: &[u64; 10]) -> Vec<u8> {
+    row.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Applies [`SERIES_S_POOLS_ENV`]. Returns how many patches applied.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn series_s_pools(base: usize, hash: &blake3::Hash) -> usize {
+    let Some(asked) = std::env::var(SERIES_S_POOLS_ENV).ok() else { return 0 };
+    if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
+        return 0;
+    }
+    let new = match asked.trim() {
+        "x" => POOLS_X,
+        "targets" => {
+            let mut row = POOLS_S;
+            row[3] = POOLS_X[3];
+            row[0] = POOLS_S[0] + (POOLS_X[3] - POOLS_S[3]);
+            row
+        }
+        other => {
+            tracing::warn!(other, "{SERIES_S_POOLS_ENV}: expected x or targets");
+            return 0;
+        }
+    };
+    // The row Series X has must be there too: the table is the one expected.
+    let x_there = unsafe { std::slice::from_raw_parts((base + POOLS_X_RVA) as *const u8, 80) } == pool_bytes(&POOLS_X).as_slice();
+    if !x_there {
+        tracing::warn!("memory pools: the table is not the expected one; nothing patched");
+        return 0;
+    }
+    let (expect, new) = (pool_bytes(&POOLS_S), pool_bytes(&new));
+    let p = Patch { what: "memory pools: Series S given the asked-for row", rva: POOLS_S_RVA, expect: &expect, new: &new };
+    // SAFETY: forwarded from this function's contract.
+    let mut applied = usize::from(unsafe { apply(base, &p) });
+    // A second budget, chosen in code: `mov eax, 1290h` (64 KiB pages, 297 MB,
+    // Series S) or 2C60h (710 MB, Series X) for a pool whose use the title
+    // asserts on.
+    // SAFETY: as above.
+    applied += usize::from(unsafe { apply(base, &SECOND_POOL_X) });
+    applied
+}
+
+/// The second budget at Series X's size ([`series_s_pools`]).
+const SECOND_POOL_X: Patch<'static> = Patch {
+    what: "memory pools: Series S's second budget at Series X's 710 MB",
+    rva: 0x1d488ac,
+    expect: &[0xB8, 0x90, 0x12, 0x00, 0x00],
+    new: &[0xB8, 0x60, 0x2C, 0x00, 0x00],
+};
+
 /// # Safety
 /// See `disarm_watchdog`.
 unsafe fn apply(base: usize, p: &Patch<'_>) -> bool {
@@ -227,6 +301,20 @@ unsafe fn apply(base: usize, p: &Patch<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each row of the title's budgets is its pools' sum, and so is the row
+    /// `targets` makes.
+    #[test]
+    fn pool_rows_add_up() {
+        for row in [POOLS_S, POOLS_X] {
+            assert_eq!(row[0], row[1..].iter().sum::<u64>());
+        }
+        let mut targets = POOLS_S;
+        targets[3] = POOLS_X[3];
+        targets[0] = POOLS_S[0] + (POOLS_X[3] - POOLS_S[3]);
+        assert_eq!(targets[0], targets[1..].iter().sum::<u64>());
+        assert_eq!(pool_bytes(&POOLS_S).len(), 80);
+    }
 
     #[test]
     fn scales_outside_the_floor_are_refused() {

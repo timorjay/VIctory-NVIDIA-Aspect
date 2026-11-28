@@ -100,6 +100,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             crate::hooks::OWN_UPSCALER_ENV
         );
     }
+    // SAFETY: just mapped, and no title code has run.
+    let pools = unsafe { crate::hooks::series_s_pools(loaded.base(), &prepared.original_hash) };
+    if pools > 0 {
+        tracing::warn!(applied = pools, "title memory pools ({})", crate::hooks::SERIES_S_POOLS_ENV);
+    }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
