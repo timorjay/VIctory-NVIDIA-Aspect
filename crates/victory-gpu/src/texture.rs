@@ -1640,7 +1640,7 @@ impl Staging {
                 Some(crate::watch::title_memory_reading())
             };
             match mapped {
-                Some(_mapped) if committed(self.memory, size) => {
+                Some(_mapped) if committed(self.memory, size) && !in_books(self.memory, size) => {
                     // SAFETY: committed memory of the texture's layout size,
                     // and it stays committed while `_mapped` is held.
                     let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
@@ -1819,7 +1819,11 @@ impl Staging {
             }
             return size;
         }
-        if through_copy() {
+        // (A texture with pages in views the runtime keeps in its books
+        // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
+        // bytes come from the pages, through the copy. `_mapped` is held: no
+        // view becomes one of those before the read in place below is done.)
+        if through_copy() || in_books(self.memory, size) {
             return with_title(self.memory, size, |tiled| self.judge(last, tiled, why, blind, skip));
         }
         // SAFETY: committed memory of the texture's layout size, and it
@@ -1925,7 +1929,7 @@ impl Staging {
         } else {
             Some(waited(2, crate::watch::title_memory_reading))
         };
-        if let Some(_mapped) = reading.filter(|_| committed(self.memory, size)) {
+        if let Some(_mapped) = reading.filter(|_| committed(self.memory, size) && !in_books(self.memory, size)) {
             switched(6, 1);
             // SAFETY: committed memory of the texture's layout size, and it
             // stays committed while `_mapped` is held.
@@ -2386,9 +2390,38 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     Some((s.read as u64, !ask || committed(s.memory, s.read)))
 }
 
+/// Whether part of `[at, at + len)` is a view the runtime keeps in its books
+/// alone (`VICTORY_SOFT_VIEWS`): memory to read through the copy, which takes
+/// its bytes from the pages, not in place, which would make it a mapping of
+/// the host's. Never without such views.
+fn in_books(at: *const u8, len: usize) -> bool {
+    crate::watch::soft().is_some() && !crate::watch::soft_runs(at as usize, len).is_empty()
+}
+
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    if crate::watch::soft().is_some() && len != 0 {
+        // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`)
+        // are committed as far as the title goes, and stay as they are;
+        // Windows is asked about what lies between them.
+        let runs = crate::watch::soft_runs(at as usize, len);
+        if !runs.is_empty() {
+            let (mut from, end) = (at as usize, at as usize + len);
+            for (run, bytes) in runs {
+                if run > from && !committed_there(from as *const u8, run - from) {
+                    return false;
+                }
+                from = run + bytes;
+            }
+            return from >= end || committed_there(from as *const u8, end - from);
+        }
+    }
+    committed_there(at, len)
+}
+
+/// [`committed`], of memory that is no view in the runtime's books alone.
+fn committed_there(at: *const u8, len: usize) -> bool {
     if by_query() {
         return committed_by_query(at, len);
     }
