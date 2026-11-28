@@ -113,6 +113,9 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+// stellarr-studio/kelvaroq patch 0052 (VICTORY_WAVE64_PAIRED).
+#[cfg(test)]
+mod paired_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -587,6 +590,99 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_with_paired(c, native, p, st, io, res, wave64_paired())
+}
+
+/// [`emit`], with [`wave64_paired`]'s retry if `paired`.
+fn emit_with_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    paired: bool,
+) -> Result<HostShader, ShaderError> {
+    let today = emit_unpaired(c, native, p, st, io, res);
+    // Refused today: translated for 64-lane waves still (which a host of 32 refuses), or
+    // stopped where the two halves of a console wave would have to meet.
+    let refused = match &today {
+        Ok((_, wave)) => *wave == Some(64),
+        Err(ShaderError::Unsupported { what, .. }) => {
+            lower::needs_every_lane(what) || *what == lower::LANE_PERMUTE_ACROSS
+        }
+        Err(_) => false,
+    };
+    if paired && refused && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+        let again = emit_paired(c, native, p, st);
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &again {
+                Ok((_, wave)) => eprintln!("WAVE64-PAIRED: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-PAIRED not taken: {e}"),
+            }
+        }
+        if let Ok((shader, Some(32))) = again {
+            return Ok(shader);
+        }
+    }
+    today.map(|(shader, _)| shader)
+}
+
+/// Whether a console wave64 compute program that this tree refuses on a host of 32-lane
+/// waves (NVIDIA) – translated for waves of 64 still, or stopped where the two halves of a
+/// console wave would have to meet – is tried once more with each host lane carrying two
+/// console lanes (`bitcode::paired`): host lane 7 runs console lanes 7 and 39, every value in
+/// two copies, and the wave's scalar decisions taken once. Only those programs: every other
+/// translation is the same as without it. `VICTORY_WAVE64_PAIRED=1` turns it on; off by
+/// default. Read once: part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does).
+///
+/// Ported from stellarr-studio/kelvaroq patch 0052 (after XCL 3ecf4cf). On an RTX 4060 laptop
+/// (its issue #19) it took the compute pipelines the card refused from 6 to 1 and cleared
+/// black and red blocks from a scene, but fps fell from 3.3 to 2.6 (twice the registers a
+/// lane, and a fence before every LDS access), and one of two runs crashed. Its LDS accesses
+/// rely on the lanes of one host wave running in step between the fences. To compare in
+/// game: the scenes with black or red blocks, captures, `VICTORY_WAVE_WHY=1` for which
+/// programs take it, and long runs for the crash.
+pub fn wave64_paired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_PAIRED").is_some_and(|v| v != "0"))
+}
+
+/// [`wave64_paired`]'s form: the per-lane branches around wave-wide code taken by the wave
+/// ([`structure::structure_wide`] over every such block); a branch elsewhere that lanes may
+/// take differently refuses it.
+fn emit_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let wide = st.wave_any.iter().enumerate().filter_map(|(b, kind)| kind.map(|_| b)).collect();
+    let st = structure::structure_wide(p, &wide)?;
+    for (b, exit) in st.exits.iter().enumerate() {
+        if let structure::LaneExit::Branch { when, .. } = *exit
+            && !wide.contains(&b)
+            && st.bools.support(when).iter().any(|a| !matches!(a, structure::Atom::Uniform(_)))
+        {
+            return Err(ShaderError::Unsupported { offset: 0, what: "a branch without a whole-wave decision" });
+        }
+    }
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::with_paired(|| emit_program(c, native, p, &st, &io, &res))
+}
+
+/// [`emit`] without [`wave64_paired`]'s retry: the translation, and the wave size it
+/// requires of the host.
+fn emit_unpaired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -660,7 +756,7 @@ pub fn emit(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
         }
@@ -685,7 +781,7 @@ pub fn emit(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
@@ -702,7 +798,7 @@ pub fn emit(
                         let again = widen(c, native, base, why);
                         report("wave-wide branches", &again);
                         if done(&again) {
-                            return again.map(|(shader, _)| shader);
+                            return again;
                         }
                     }
                 }
@@ -720,7 +816,7 @@ pub fn emit(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local;
                     }
                 }
             }
@@ -728,7 +824,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -740,14 +836,14 @@ pub fn emit(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return local;
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -769,7 +865,6 @@ pub fn emit(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -783,7 +878,7 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

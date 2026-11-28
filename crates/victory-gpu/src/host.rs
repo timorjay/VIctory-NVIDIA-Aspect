@@ -1003,6 +1003,11 @@ fn create() -> windows::core::Result<Host> {
         } else if let Some(adapter) = chosen_adapter() {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             crate::tdr::log();
+        } else if let Some(adapter) = pc::high_performance_adapter()
+            // (refused: Windows' default card, below)
+            && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
+        {
+            crate::tdr::log();
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
@@ -4386,6 +4391,8 @@ mod lazy;
 pub(crate) mod merge;
 #[cfg(feature = "diagnostics")]
 mod panel;
+// The PC's size and its high-performance card (VICTORY_SIZE_FROM_PC, VICTORY_ADAPTER_PREFER_HIGH).
+pub(crate) mod pc;
 mod place;
 mod ring;
 mod send;

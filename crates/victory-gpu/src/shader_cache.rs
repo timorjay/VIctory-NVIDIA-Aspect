@@ -109,6 +109,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_MEETINGS_LEAN",
             // stellarr-studio/kelvaroq 0041: mesh shaders declare the launch stage's payload.
             "VICTORY_MESH_LAUNCH",
+            // stellarr-studio/kelvaroq patch 0052: refused wave64 programs with two console lanes a host lane.
+            "VICTORY_WAVE64_PAIRED",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
