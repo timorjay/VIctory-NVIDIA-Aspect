@@ -430,6 +430,13 @@ pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sy
 /// These say for what.
 pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Bytes of textures hashed, by why (since the last frame line): partly
+/// mapped, written by the guard's account, its turn (every eighth frame),
+/// hot (a change the guard did not see, lately), and the others (memory
+/// with no guard, a first look). What a hash of only the written parts
+/// would save is the "written" share (list review T-0, T-1).
+pub(crate) static HASHED_WHY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// `f`'s result, its time added to [`REFRESH_WAITS`]' place `slot`.
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     let started = std::time::Instant::now();
@@ -1282,6 +1289,9 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        // Why it is hashed, if it is ([`HASHED_WHY`]): the others unless
+        // the guard says otherwise below.
+        let mut why = 4;
         if !alone
             && self.guard_view
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
@@ -1304,6 +1314,13 @@ impl Staging {
                 return 0;
             }
             blind = unwritten;
+            why = if !unwritten {
+                1
+            } else if turn {
+                2
+            } else {
+                3
+            };
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1343,6 +1360,7 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
+            HASHED_WHY[0].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1369,6 +1387,7 @@ impl Staging {
         }
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
+                HASHED_WHY[why].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1386,6 +1405,7 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        HASHED_WHY[why].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);

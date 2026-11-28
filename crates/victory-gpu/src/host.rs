@@ -9034,6 +9034,18 @@ impl Meter {
                      hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                 );
             }
+            let why = [0, 1, 2, 3, 4].map(|i| crate::texture::HASHED_WHY[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            if why.iter().sum::<f64>() >= 0.1 {
+                tracing::info!(
+                    "textures hashed per frame, by why: {:.1} MB partly mapped, {:.1} MB written by the guard's account, \
+                     {:.1} MB their turn (every 8th frame), {:.1} MB hot, {:.1} MB others (no guard, first looks)",
+                    why[0],
+                    why[1],
+                    why[2],
+                    why[3],
+                    why[4]
+                );
+            }
             let [through, left, filled, short] =
                 [0, 1, 2, 3].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if through + left + filled > 0.0 {
