@@ -19,6 +19,16 @@
 //! of every letter and icon: dark fringes. At the usual 2:1 the sample
 //! falls between four texels, so this is their alpha-weighted mean.
 //! `VICTORY_PLANE_WEIGHTED=0`: a plain bilinear sample, as before.
+//!
+//! `VICTORY_SHARPEN=<amount>` (0 to 1; off when unset or 0: list item Q6):
+//! the game plane is sharpened before the interface is laid over it, by
+//! robust contrast-adaptive sharpening (RCAS, as AMD's FidelityFX Super
+//! Resolution 1.0.2 does it: MIT-licensed, written here from its
+//! description). Each pixel moves away from the mean of its four
+//! neighbours by at most what keeps every channel inside the range of the
+//! five (no ringing, nothing clipped), less where the five's luma is
+//! noise-like. 1 is RCAS's strongest (its 0 stops), 0.87 its usual 0.2
+//! stops. The interface is not sharpened.
 
 use std::sync::Mutex;
 
@@ -32,18 +42,44 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 const SLOTS: u32 = 16;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-cbuffer Size : register(b0) { uint w; uint h; uint premultiplied; uint weighted; };
+#define RS "RootConstants(num32BitConstants=5, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Size : register(b0) { uint w; uint h; uint premultiplied; uint weighted; float sharpen; };
 Texture2D<float4> game : register(t0);
 Texture2D<float4> ui : register(t1);
 RWTexture2D<float4> outp : register(u0);
 SamplerState linear_clamp : register(s0);
+float3 at(int2 p) { return game.Load(int3(clamp(p, int2(0, 0), int2(w - 1, h - 1)), 0)).rgb; }
+// (twice the luma, as RCAS takes it)
+float luma(float3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
+// RCAS of the pixel at p, whose colour is e: b above, d left, f right, h below.
+float3 rcas(int2 p, float3 e) {
+    float3 b = at(p + int2(0, -1));
+    float3 d = at(p + int2(-1, 0));
+    float3 f = at(p + int2(1, 0));
+    float3 h = at(p + int2(0, 1));
+    float3 mn4 = min(min(b, d), min(f, h));
+    float3 mx4 = max(max(b, d), max(f, h));
+    // The most negative lobe that keeps each channel at or above the
+    // five's least, and the one that keeps it at or below their most.
+    float3 hit_min = min(mn4, e) / max(4.0 * mx4, 1.0e-5);
+    float3 hit_max = (1.0 - max(mx4, e)) / min(4.0 * min(mn4, e) - 4.0, -1.0e-5);
+    float3 lobes = max(-hit_min, hit_max);
+    float lobe = max(-0.1875, min(max(lobes.r, max(lobes.g, lobes.b)), 0.0)) * sharpen;
+    // Less on noise: where the centre's luma stands out from the ring's mean
+    // by much of the five's range.
+    float bl = luma(b), dl = luma(d), el = luma(e), fl = luma(f), hl = luma(h);
+    float range = max(max(max(bl, dl), max(el, fl)), hl) - min(min(min(bl, dl), min(el, fl)), hl);
+    float nz = saturate(abs(0.25 * (bl + dl + fl + hl) - el) / max(range, 1.0e-5));
+    lobe *= 1.0 - 0.5 * nz;
+    return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= w || id.y >= h) return;
     float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
     float4 g = game.Load(int3(id.xy, 0));
+    if (sharpen > 0.0) g.rgb = rcas(int2(id.xy), g.rgb);
     float3 c;
     if (premultiplied == 0 && weighted != 0) {
         // The 2x2 texels a bilinear sample at uv blends, in Gather's order
@@ -152,6 +188,15 @@ fn weighted() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_WEIGHTED").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SHARPEN`: how much the game plane is sharpened, 0 (not) to 1.
+fn sharpen() -> f32 {
+    static AMOUNT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *AMOUNT.get_or_init(|| {
+        let amount = std::env::var("VICTORY_SHARPEN").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+        if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 }
+    })
+}
+
 fn premultiplied() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_PREMULTIPLIED").is_some_and(|v| v == "1"))
@@ -185,7 +230,8 @@ pub(crate) fn record(
                 tracing::info!(
                     premultiplied = premultiplied(),
                     weighted = weighted(),
-                    "present planes: the interface is laid over the game"
+                    sharpen = sharpen(),
+                    "present planes: the interface is laid over the game (VICTORY_SHARPEN: the game sharpened first, 0 to 1)"
                 );
                 Some(p)
             }
@@ -262,7 +308,7 @@ pub(crate) fn record(
         before.push(t(ui, ui_state, read));
         after.push(t(ui, read, ui_state));
     }
-    let constants: [u32; 4] = [w as u32, h, u32::from(premultiplied()), u32::from(weighted())];
+    let constants: [u32; 5] = [w as u32, h, u32::from(premultiplied()), u32::from(weighted()), sharpen().to_bits()];
     // SAFETY: an open list (the present's); slots of our heap; live
     // resources and objects (the pass's own live as long as the process,
     // the texture is kept by the present's list).
@@ -274,10 +320,44 @@ pub(crate) fn record(
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pso);
-        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, gpu);
         list.Dispatch((w as u32).div_ceil(8), h.div_ceil(8), 1);
         list.ResourceBarrier(&after);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The pass's shader compiles (no device needed).
+    #[test]
+    fn the_shader_compiles() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        // SAFETY: the source and names live through the call; the out
+        // pointers are ours.
+        let made = unsafe {
+            D3DCompile(
+                super::SOURCE.as_ptr().cast(),
+                super::SOURCE.len(),
+                windows::core::s!("present planes"),
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        let told = errors.map(|e| {
+            // SAFETY: the blob's own bytes.
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) })
+                .into_owned()
+        });
+        assert!(made.is_ok() && code.is_some(), "{told:?}");
+    }
 }
