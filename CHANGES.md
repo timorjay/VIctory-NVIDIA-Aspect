@@ -29,6 +29,7 @@ the texture pool's rule by its tests, run on their own. Each has a switch back.
 | `57020f8` | Shader containers that waited a minute untranslated (about four in five) are packed (zlib) on a background thread; a translation unpacks first | the untranslated containers less their packed size | `VICTORY_SHADER_PACK` (on) |
 | `70fead9` | A translation's code is packed while no pipeline has asked for it in a minute; a pipeline made later unpacks it (the same bytes) | the idle translations less their packed size | `VICTORY_SHADER_PACK` (on) |
 | `d467059` | A host pipeline's state summary is made in diagnostics builds only | some 250 bytes a pipeline | |
+| `6126e09` | Over the card's line, render-target copies that are dead (placed, title memory unmapped, unused 30 s, held by nothing) go before live textures are evicted | the card's memory of dead targets (run 197: targets 2,319 to 3,075 MB, never shrinking) | `VICTORY_DEAD_TARGETS` (on) |
 
 A second read-only review, of the packing and idle-list commits, found no
 change to the bytes or library names pipelines are made from. Fixed from it

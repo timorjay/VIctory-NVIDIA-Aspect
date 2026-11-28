@@ -259,7 +259,9 @@ Also in, on by default:
     lists' indirect-argument and batch buffers are trimmed with their
     allocators; shader containers waiting untranslated, and translations no
     pipeline asked for in a minute, are packed on a background thread
-    (`VICTORY_SHADER_PACK=0`: not).
+    (`VICTORY_SHADER_PACK=0`: not); over the card's line, dead
+    render-target copies go before live textures (`VICTORY_DEAD_TARGETS=0`:
+    not).
 
 Also in, off by default:
 
