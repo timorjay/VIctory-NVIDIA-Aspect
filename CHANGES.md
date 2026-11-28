@@ -30,6 +30,16 @@ the texture pool's rule by its tests, run on their own. Each has a switch back.
 | `70fead9` | A translation's code is packed while no pipeline has asked for it in a minute; a pipeline made later unpacks it (the same bytes) | the idle translations less their packed size | `VICTORY_SHADER_PACK` (on) |
 | `d467059` | A host pipeline's state summary is made in diagnostics builds only | some 250 bytes a pipeline | |
 
+A second read-only review, of the packing and idle-list commits, found no
+change to the bytes or library names pipelines are made from. Fixed from it
+(`5f815e4`, `0abdae3`): the packing thread runs at the lowest priority rather
+than in background mode (it takes locks the title's threads wait for) and
+passes over a busy table; packs are checked by unpacking them before they are
+kept, and one that will not unpack is never given as code; a translation that
+packs poorly is tried once; the "saved" figure goes down when a packed
+container goes; an idle list's allocator is made again only once after a
+recording, in place in the pool, and a list left unfit is let go.
+
 A review of the riskier commits of the second and third passes (read only)
 found no use of memory the card may still read and no lock taken out of
 order. What it found was fixed: a texture change detiled into no staging
