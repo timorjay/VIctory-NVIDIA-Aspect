@@ -264,6 +264,13 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     kept: false,
 });
 
+/// [`Journal::kept`], stored under the journal's write lock whenever that
+/// changes: the calls that only act while it is set (or only while it is
+/// not) look here first and take no lock when there is nothing to do
+/// (list review S-2: about 250 exclusive takes a frame did nothing, each
+/// making the refreshes' readers wait).
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
         return j;
@@ -439,7 +446,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // The submission's one asking stands (below): with [`refresh_skip`] that
     // is seen before the pieces are gathered and sorted, at every flush.
-    if refresh_skip() && journal().kept {
+    if refresh_skip() && KEPT.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     let mut pieces: Vec<(usize, usize)> = ranges
@@ -455,7 +462,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     pieces.sort_unstable();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
-    if journal().kept {
+    if KEPT.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     let _all = Asking::hold_all();
@@ -623,6 +630,9 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
@@ -716,15 +726,20 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut ahead = ahead.take();
     ahead.extend(added.by_first);
     j.kept = !ahead.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(ahead);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    if !KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }
@@ -733,6 +748,9 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len == 0 || !KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
