@@ -11011,6 +11011,7 @@ impl Host {
                     0
                 }
             };
+            crate::queue::present_flown(flown);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
