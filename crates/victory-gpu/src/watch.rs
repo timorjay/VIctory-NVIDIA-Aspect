@@ -2917,16 +2917,84 @@ pub(crate) fn install() {
     });
 }
 
+/// The protection of the one page `at` lies in, where the system has that
+/// page in memory (`None`: it has not, or would not say).
+///
+/// `VirtualQuery` answers for the whole run of alike pages around an address
+/// and walks to the end of it to say how long it is: for a view of hundreds
+/// of megabytes whose blocks are all read-only, hundreds of microseconds with
+/// the address space held against every change of protection. A write fault
+/// on a block another thread is opening asks so in its wait ([`writable`]).
+/// This asks about one page and walks nothing (`QueryWorkingSetEx`).
+/// `VICTORY_PAGE_ASK=0`: the region, as before.
+///
+/// From KyleS98's VIctory-Neo, 0fb1e38e by Kyle Soderlund: there 170 to 185
+/// region questions a frame, 15.5 to 17.3 ms of the title's threads' time,
+/// became 2.8 to 3.3 ms (prologue's cell, RTX 3090 Ti, Ryzen 9 9950X3D).
+fn page_protection(at: usize) -> Option<u32> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !crate::toggled!("VICTORY_PAGE_ASK") {
+        return None;
+    }
+    // SAFETY: plain data, the address asked about in it.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: our own process; an array of one record of that size.
+    let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32) } != 0;
+    // SAFETY: every form of the answer is these bits.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // Bit 0: the page is in memory; bits 4 to 14: its protection then.
+    (ok && flags & 1 != 0).then_some(((flags >> 4) & 0x7ff) as u32)
+}
+
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
+    if let Some(protection) = page_protection(at) {
+        return protection == PAGE_READWRITE;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(test)]
+mod page_ask_tests {
+    use super::{page_protection, writable};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+
+    /// The one page's answer is the region's: read-write, then read-only
+    /// after a change of protection; a page never touched (not in memory)
+    /// has none, and [`writable`] asks about the region then. (With
+    /// `VICTORY_PAGE_ASK=0` no page is asked about, and the region answers.)
+    #[test]
+    fn one_page_is_answered_for_as_its_region_is() {
+        const PAGE: usize = 4096;
+        let on = crate::toggled!("VICTORY_PAGE_ASK");
+        // SAFETY: four fresh pages of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        // SAFETY: the first page of ours.
+        unsafe { (at as *mut u8).write_volatile(1) };
+        assert_eq!(page_protection(at), on.then_some(PAGE_READWRITE));
+        assert!(writable(at));
+        assert_eq!(page_protection(at + 3 * PAGE), None);
+        assert!(writable(at + 3 * PAGE));
+        let mut old = 0;
+        // SAFETY: our pages.
+        assert_ne!(unsafe { VirtualProtect(at as *const _, 4 * PAGE, PAGE_READONLY, &mut old) }, 0);
+        assert_eq!(page_protection(at), on.then_some(PAGE_READONLY));
+        assert!(!writable(at) && !writable(at + 3 * PAGE));
+        // SAFETY: ours, nothing refers to it.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
 }
 
 #[cfg(test)]
