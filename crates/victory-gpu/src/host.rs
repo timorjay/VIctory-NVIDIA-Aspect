@@ -1317,7 +1317,10 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its command allocator and when it was made ([`now_ms`]): with
+    /// [`allocator_trim`] a reset now and then takes a new one, and the old
+    /// one, which keeps the most memory its list ever recorded into it, goes.
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1335,8 +1338,9 @@ pub(crate) struct HostList {
     /// twin ([`TwinUse`]).
     twins: Mutex<ByCopy<TwinUse>>,
     /// The list that runs those transitions just before this one, made
-    /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    /// when the list first has such transitions ([`lazy_prelude`]); its
+    /// allocator with when it was made, as `allocator`.
+    prelude: OnceLock<Option<HeldPrelude>>,
     /// The prelude was reset with the list and left open and empty
     /// ([`reset_aside`]): its next recording begins without a reset.
     prelude_open: std::sync::atomic::AtomicBool,
@@ -1391,6 +1395,15 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// A host list's own prelude: its allocator, with when it was made
+/// ([`allocator_trim`]), and its list.
+type HeldPrelude = (Mutex<(ID3D12CommandAllocator, u64)>, ID3D12GraphicsCommandList);
+
+/// [`Host::make_prelude`]'s, held by a host list.
+fn held_prelude(prelude: Option<Prelude>) -> Option<HeldPrelude> {
+    prelude.map(|(allocator, list)| (Mutex::new((allocator, now_ms())), list))
+}
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -1424,6 +1437,72 @@ fn lazy_prelude() -> bool {
 /// -1.1 ms (5g).
 fn reset_aside() -> bool {
     crate::asked!("VICTORY_RESET_ASIDE")
+}
+
+/// Whether host command allocators are taken anew now and then
+/// (`VICTORY_ALLOCATOR_TRIM=1`; off by default; also by `VICTORY_AB`), and
+/// after how many seconds (`VICTORY_ALLOCATOR_TRIM_S`, 30, 5 to 3600, read
+/// once). A D3D12 command allocator never gives back the memory of the most
+/// its list ever recorded into it: a host list that once took a loading
+/// frame's commands keeps that for the run, and pooled host lists record
+/// any title list, so in time most keep the largest one's. In the source
+/// 1,600 of them (host lists and their preludes) held about 2.3 GB of the
+/// PC's private memory. With the switch a list's reset, and its prelude's
+/// (the only moments an allocator holds nothing that runs), takes a new
+/// allocator when the one it has is that old, and the old one goes behind
+/// the submissions still running ([`retire`]). A title list executed again
+/// without a reset keeps its allocator: only resets swap. Each reset
+/// decides on its own, so the switch can flip while the title runs.
+///
+/// Idle pooled lists and spare scratch chunks, which the source's switch
+/// also lets go, have their own trims here already (`VICTORY_LIST_IDLE_S`
+/// in `crate::list`, `VICTORY_SCRATCH_SPARE_S`).
+///
+/// Ported from trustno1-coder/VIctory-NVIDIA 64d4931b (its memory stack by
+/// skornuta, skornuta/victory-memory-stack 57fb136, patches 13 and 17).
+fn allocator_trim() -> Option<u64> {
+    static S: OnceLock<u64> = OnceLock::new();
+    let secs = *S.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30u64).clamp(5, 3600)
+    });
+    crate::asked!("VICTORY_ALLOCATOR_TRIM").then_some(secs)
+}
+
+/// Since the start: host list allocators and prelude allocators taken anew
+/// ([`allocator_trim`]), for the memory line.
+static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
+/// new one if it is old enough, and the old one is retired. Whether it was
+/// (the new one needs no reset). To be called only where the allocator's
+/// last commands have run. Without the switch: nothing, false.
+fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
+    let Some(secs) = allocator_trim() else {
+        return false;
+    };
+    let now = now_ms();
+    if now.saturating_sub(*made) < secs * 1000 {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: plain object creation.
+    let fresh: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    match fresh {
+        Ok(fresh) => {
+            retire(std::mem::replace(allocator, fresh));
+            *made = now;
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            // No new one now: the old one serves on, and is asked again later.
+            *made = now;
+            false
+        }
+    }
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -4504,7 +4583,7 @@ impl Host {
             )?;
             let prelude = OnceLock::new();
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                let _ = prelude.set(held_prelude(self.make_prelude()));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4530,7 +4609,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, now_ms())),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6872,12 +6951,14 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
+        // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
+        // where it holds nothing that runs.)
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+        // SAFETY: the list is not executing; a fresh allocator is new and
+        // empty.
+        let reset = unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None)) };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -6897,9 +6978,13 @@ impl HostList {
         if self.prelude_open.load(Ordering::Acquire) {
             return;
         }
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
         // SAFETY: every submission of the list has run, its prelude's
-        // with it; the prelude is closed (it is open only when marked).
-        let reset = unsafe { allocator.Reset().and_then(|()| list.Reset(allocator, None)) };
+        // with it; the prelude is closed (it is open only when marked). A
+        // fresh allocator is new and empty.
+        let reset = unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| list.Reset(&*allocator, None)) };
         match reset {
             Ok(()) => self.prelude_open.store(true, Ordering::Release),
             Err(e) => fail(format_args!("a host state prelude did not reset ({e})")),
@@ -7249,7 +7334,7 @@ impl HostList {
         }
         let Some((allocator, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| held_prelude(host().and_then(|h| h.make_prelude())))
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
@@ -7261,10 +7346,17 @@ impl HostList {
         if open {
             beside::PRELUDES[1].fetch_add(1, Ordering::Relaxed);
         }
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
+        // before the prelude records again. Not when it was left open: its
+        // list is open on the old one.)
+        let fresh = !open && allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+        let allocator = &*allocator;
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for); the textures are live. A fresh allocator is new and empty.
         let recorded = unsafe {
-            (if open { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+            (if open || fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 if !open {
                     list.Reset(allocator, None)?;
                 }
