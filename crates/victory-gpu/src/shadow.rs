@@ -225,6 +225,47 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     }
 }
 
+/// Whether the card room for title buffers and for windows is sized from
+/// the card's budget when `VICTORY_CARD_BUFFERS_MB` / `VICTORY_CARD_WINDOWS_MB`
+/// are unset (`VICTORY_CARD_ROOM_AUTO=1`; off by default). Read once: the
+/// room is chosen once, before the first copy goes to the card.
+///
+/// Title buffers get [`auto_buffer_room_mb`] (18% of a budget of 12 GiB or
+/// less, between 512 and 2,048 MiB; larger cards keep their tiers, which
+/// are 2,048 MiB or more already), windows [`auto_window_room_mb`] (9% of
+/// a budget of 8 GiB or more, at most 1,024 MiB). After
+/// trustno1-coder/VIctory-NVIDIA 22035389, where an RTX 4070 SUPER (budget
+/// 11,229 MB) kept 592 MB of buffer copies on the card at 512 and 5.7 GB in
+/// the PC's memory, which its shaders read over the bus: the opening
+/// cutscene's six heaviest compute passes took 42, 32, 27, 22, 19 and 19 ms
+/// and the card was 97% busy at 3 fps. At 2,048 (1,979 MB on the card) the
+/// three heaviest took 0.19, 0.25 and 0.41 ms, and with windows on the card
+/// too (1,010 MB) gameplay ran at 21-25 fps (release build, logs of
+/// 2026-11-26). Both still stop at a fifth of the budget free, as before.
+fn card_room_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_ROOM_AUTO"))
+}
+
+/// [`card_room_auto`]'s room for copies of title buffers, in MiB, from the
+/// card's budget in bytes: 18% of a budget of 12 GiB or less, between 512
+/// and 2,048; none (the tiers of [`default_card_limits_mb`]) above, or when
+/// the budget is not known.
+fn auto_buffer_room_mb(local_vram_budget: Option<u64>) -> Option<u64> {
+    let mb = local_vram_budget? >> 20;
+    (mb <= 12 * 1024).then(|| (mb * 18 / 100).clamp(512, 2048))
+}
+
+/// [`card_room_auto`]'s room for windows, in MiB, from the card's budget in
+/// bytes: 9% of it, at most 1,024, from 8 GiB on; none below or when the
+/// budget is not known.
+fn auto_window_room_mb(local_vram_budget: Option<u64>) -> u64 {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        _ => 0,
+    }
+}
+
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
 /// optional explicit MiB overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
 /// `VICTORY_CARD_BUFFERS_MB`.
@@ -252,11 +293,20 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
-            vram_budget,
-            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
-        );
+        let asked_max = env_mb("VICTORY_CARD_BUFFERS_MB");
+        // Unset, with [`card_room_auto`]: 18% of the budget on cards of 12 GiB
+        // and less.
+        let auto_max = if asked_max.is_none() && card_room_auto() { auto_buffer_room_mb(vram_budget) } else { None };
+        let (mut min_bytes, max_bytes) =
+            resolve_card_limits(vram_budget, env_mb("VICTORY_CARD_BUFFERS_MIN_MB"), asked_max.or(auto_max));
+        if card_room_auto() {
+            tracing::info!(
+                "card room from the budget (VICTORY_CARD_ROOM_AUTO): title buffers {} MB ({}) of the card's budget of {}",
+                max_bytes >> 20,
+                if asked_max.is_some() { "VICTORY_CARD_BUFFERS_MB" } else if auto_max.is_some() { "18%" } else { "the default" },
+                vram_budget.map_or("an unknown size".into(), |b| format!("{} MB", b >> 20)),
+            );
+        }
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
@@ -530,10 +580,22 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
+///
+/// Unset, with [`card_room_auto`]: [`auto_window_room_mb`].
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if asked.is_none() && card_room_auto() {
+            let budget = host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+            let mb = auto_window_room_mb(budget);
+            tracing::info!(
+                "card room from the budget (VICTORY_CARD_ROOM_AUTO): windows {mb} MB (9%) of the card's budget of {}",
+                budget.map_or("an unknown size".into(), |b| format!("{} MB", b >> 20)),
+            );
+            return mb << 20;
+        }
+        asked.unwrap_or(0) << 20
     })
 }
 
@@ -7161,6 +7223,28 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    /// `VICTORY_CARD_ROOM_AUTO`: 18% of budgets of 12 GiB or less for title
+    /// buffers, between 512 and 2,048 MiB, the tiers above; 9% for windows
+    /// from 8 GiB on, at most 1,024 MiB (trustno1-coder/VIctory-NVIDIA
+    /// 22035389's figures).
+    #[test]
+    fn card_room_follows_the_budget() {
+        use super::{auto_buffer_room_mb, auto_window_room_mb};
+        const GIB: u64 = 1 << 30;
+        assert_eq!(auto_buffer_room_mb(None), None);
+        assert_eq!(auto_buffer_room_mb(Some(2 * GIB)), Some(512));
+        assert_eq!(auto_buffer_room_mb(Some(6 * GIB)), Some(1105));
+        assert_eq!(auto_buffer_room_mb(Some(8 * GIB)), Some(1474));
+        assert_eq!(auto_buffer_room_mb(Some(11229 << 20)), Some(2021));
+        assert_eq!(auto_buffer_room_mb(Some(12 * GIB)), Some(2048));
+        assert_eq!(auto_buffer_room_mb(Some(13 * GIB)), None);
+        assert_eq!(auto_window_room_mb(None), 0);
+        assert_eq!(auto_window_room_mb(Some(6 * GIB)), 0);
+        assert_eq!(auto_window_room_mb(Some(8 * GIB)), 737);
+        assert_eq!(auto_window_room_mb(Some(11229 << 20)), 1010);
+        assert_eq!(auto_window_room_mb(Some(24 * GIB)), 1024);
     }
 
     /// An ask that may take any window takes the longest that holds all of

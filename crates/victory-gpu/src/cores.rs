@@ -71,8 +71,11 @@ pub(crate) fn keep_helper_on_fast_cores(what: &str) {
 }
 
 /// Raises the calling thread, one of the helpers a submission's preparing
-/// joins (the refreshes' `victory-wide`, the landings' and records' pools,
-/// the heap sync), when `VICTORY_HELPER_PRIORITY` asks: 1 above normal, 2
+/// joins (the refreshes' `victory-wide`, the pools of `crate::land`: the
+/// landings', the bytes under flights' writes, the records' and the views',
+/// the heap sync, the heap pass beside the lists `victory-aside`, the last
+/// flush beside the preludes `victory-flush-beside`, and the relay's
+/// landings), when `VICTORY_HELPER_PRIORITY` asks: 1 above normal, 2
 /// highest, 3 time-critical (unset or 0: as made, normal). The thread that
 /// prepares is the title's at time-critical, and the title runs 13 threads at
 /// "highest" on processors 0-12 (in a process of above-normal class: 12, as
@@ -86,6 +89,13 @@ pub(crate) fn keep_helper_on_fast_cores(what: &str) {
 /// `VICTORY_AB` naming it, the helpers of the refreshes and the landings go
 /// to the level asked (2 when it is unset or 0) and back to normal while the
 /// title runs, seen before each of their jobs ([`helper_priority_now`]).
+///
+/// 80c70b7 raised the wide pool, the landing pools, the heap sync and the
+/// heap pass beside the lists; here the last flush beside the preludes and
+/// the relay are raised as well, which the submitting thread waits for too.
+/// Not raised: `victory-send` (made at "highest", which levels 1 and 2 would
+/// lower), the turn hashes behind (`victory-hash-behind`, which nothing
+/// waits for), the list translators and the title's threads.
 pub(crate) fn raise_helper() {
     helper_priority_now();
 }

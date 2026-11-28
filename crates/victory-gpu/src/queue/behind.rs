@@ -84,6 +84,33 @@ pub(super) trait Work: Send {
     }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
+    /// Whether the marks below are kept (`crate::heap_marks::kept`): without
+    /// them the line takes none, as before.
+    fn marks() -> bool {
+        false
+    }
+    /// A mark taken when an entry that runs is put in the line (by the thread
+    /// that puts it, before the line's lock): the round of the heaps' records
+    /// begun after that (`crate::heap_marks`). 0: none.
+    fn mark_now() -> u64 {
+        0
+    }
+    /// A mark taken when a wait goes or is taken along (on our thread): a
+    /// round that begins after.
+    fn mark_later() -> u64 {
+        0
+    }
+    /// Whether what its queue has behind this wait may have been written
+    /// only just before the wait was met (by the CPU, which writes, then
+    /// meets the wait): it was met in memory. A wait met by a bottom-of-pipe
+    /// write of a flight or of the submission it is taken along with is the
+    /// card's order, not the CPU's.
+    fn raises(&self) -> bool {
+        true
+    }
+    /// Told just before [`Work::go`] of a submission: the highest mark of
+    /// what it is made of and of the waits its queue went past.
+    fn marked(&mut self, _mark: u64) {}
 }
 
 struct Entry<W> {
@@ -93,6 +120,8 @@ struct Entry<W> {
     /// The write watch's asking number when it was put in the line
     /// (`crate::watch::set_ask_mark`, `VICTORY_ASK_SHARED`).
     mark: u64,
+    /// [`Work::mark_now`] when it was put in the line (`crate::heap_marks`).
+    heaps: u64,
 }
 
 struct State<W> {
@@ -114,6 +143,23 @@ struct State<W> {
     /// what the title wrote before meeting it is for what follows it
     /// (`crate::watch::set_ask_mark`).
     passed: Vec<(usize, u64)>,
+    /// Per queue, the highest [`Work::mark_later`] of the waits it went past
+    /// (`crate::heap_marks`): what is behind a wait may have been written
+    /// only before the wait was met, not before it was put in the line.
+    floors: Vec<(usize, u64)>,
+}
+
+impl<W> State<W> {
+    fn floor(&self, queue: usize) -> u64 {
+        self.floors.iter().find(|f| f.0 == queue).map_or(0, |f| f.1)
+    }
+
+    fn raise(&mut self, queue: usize, mark: u64) {
+        match self.floors.iter_mut().find(|f| f.0 == queue) {
+            Some(f) => f.1 = f.1.max(mark),
+            None => self.floors.push((queue, mark)),
+        }
+    }
 }
 
 /// See the module's text.
@@ -137,6 +183,7 @@ impl<W: Work> Lane<W> {
                 presents: 0,
                 runs: 0,
                 passed: Vec::new(),
+                floors: Vec::new(),
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -147,21 +194,23 @@ impl<W: Work> Lane<W> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn put(state: &mut State<W>, queue: usize, what: W) {
+    fn put(state: &mut State<W>, queue: usize, what: W, heaps: u64) {
         state.presents += usize::from(what.shows());
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
         // (With the lock held: after what the title wrote before its call.)
         let mark = if crate::watch::marks_kept() { crate::watch::asking_now() } else { 0 };
-        state.items.push_back(Entry { number, queue, what, mark });
+        state.items.push_back(Entry { number, queue, what, mark, heaps });
     }
 
     /// Adds to the end of the line, and has it looked at.
     pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
+        let what: Vec<W> = what.into_iter().collect();
+        let heaps = if W::marks() && what.iter().any(W::runs) { W::mark_now() } else { 0 };
         let mut state = self.lock();
         for what in what {
-            Self::put(&mut state, queue, what);
+            Self::put(&mut state, queue, what, heaps);
         }
         state.asked += 1;
         drop(state);
@@ -174,7 +223,7 @@ impl<W: Work> Lane<W> {
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
         if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
-            Self::put(&mut state, queue, what);
+            Self::put(&mut state, queue, what, 0);
         } else {
             now();
         }
@@ -265,12 +314,13 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+        let (number, queue, runs, mark, heaps) =
+            (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark, entry.heaps);
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what, mark });
+            state.items.insert(at + i, Entry { number, queue, what, mark, heaps });
         }
     }
 
@@ -331,6 +381,16 @@ impl<W: Work> Lane<W> {
         // waits it goes past.)
         let mut mark = entry.mark;
         let waits = crate::watch::marks_kept() && entry.what.ask().is_some();
+        // (`crate::heap_marks`: likewise, with floors of its own.)
+        let mut heaps = entry.heaps;
+        if W::marks() && entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+            // A wait that goes: what its queue has behind it was written
+            // before it was met, which is now at the latest.
+            let later = W::mark_later();
+            if later != 0 {
+                self.lock().raise(entry.queue, later);
+            }
+        }
         if entry.what.folded() {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
@@ -365,8 +425,9 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what, mark: theirs } = next;
+            let Entry { number, queue, what, mark: theirs, heaps: their_heaps } = next;
             let wait = crate::watch::marks_kept() && what.ask().is_some();
+            let raises = W::marks() && what.ask().is_some() && what.raises();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
@@ -374,9 +435,16 @@ impl<W: Work> Lane<W> {
                     if wait {
                         mark = mark.max(crate::watch::asking_now());
                     }
+                    heaps = heaps.max(their_heaps);
+                    if raises {
+                        let later = W::mark_later();
+                        if later != 0 {
+                            self.lock().raise(queue, later);
+                        }
+                    }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, heaps: their_heaps });
                     break;
                 }
             }
@@ -395,6 +463,10 @@ impl<W: Work> Lane<W> {
             }
             drop(state);
             crate::watch::set_ask_mark(if runs > 0 { mark } else { 0 });
+        }
+        if runs > 0 && W::marks() {
+            let floor = self.lock().floor(entry.queue);
+            entry.what.marked(heaps.max(floor));
         }
         entry.what.go(forced);
         {
@@ -553,6 +625,31 @@ impl Work for Job {
         Ok(run)
     }
 
+    fn marks() -> bool {
+        crate::heap_marks::kept()
+    }
+
+    fn mark_now() -> u64 {
+        crate::heap_marks::mark_now()
+    }
+
+    fn mark_later() -> u64 {
+        // (Asked for now: the round runs while the line does what is before
+        // the part behind the wait.)
+        crate::heap_marks::mark_now()
+    }
+
+    fn raises(&self) -> bool {
+        match self {
+            Job::Value(wait) => wait.met(),
+            _ => true,
+        }
+    }
+
+    fn marked(&mut self, mark: u64) {
+        crate::heap_marks::set_mark(mark);
+    }
+
     fn go(self, forced: bool) {
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
@@ -615,6 +712,8 @@ impl Work for Job {
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
+        // (The mark was this submission's alone.)
+        crate::heap_marks::set_mark(0);
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
@@ -961,10 +1060,77 @@ mod tests {
                 }
             }
         }
+        fn marks() -> bool {
+            true
+        }
+        fn mark_now() -> u64 {
+            NOW.get()
+        }
+        fn mark_later() -> u64 {
+            LATER.get()
+        }
+        fn marked(&mut self, mark: u64) {
+            let name = match self {
+                T::Run(name, _) | T::Slow(name, ..) => name.to_string(),
+                T::Group(names, ..) => names.join("+"),
+                _ => "?".into(),
+            };
+            MARKS.with(|m| m.borrow_mut().push((name, mark)));
+        }
     }
 
     thread_local! {
         static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
+        static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The marks submissions were done with, by name.
+        static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// (After trustno1-coder/VIctory-NVIDIA d2e24b3b, Belobug/VIctory-Belobug-AMD
+    /// 673be0e.) A submission is done with the mark of the heaps' records
+    /// taken when it was put in the line, or, behind a wait of its queue, at
+    /// least the one taken when that wait went (what is behind a wait may be
+    /// written only before it is met); one taken along with others, the
+    /// highest of all.
+    #[test]
+    fn a_submission_needs_what_was_written_before_it_and_its_queues_waits() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let run = |name| T::Run(name, log.clone());
+        NOW.set(5);
+        lane.push(1, [run("a")]);
+        NOW.set(6);
+        lane.push(1, [T::Wait(f, 1), run("b")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("a".to_string(), 5)], "b stands at its wait");
+        // The wait is met later; what b reads may have been written just
+        // before that.
+        LATER.set(9);
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("b".to_string(), 9)]);
+        // Another queue went past no wait; this one did, for good.
+        NOW.set(7);
+        lane.push(2, [run("c")]);
+        NOW.set(3);
+        lane.push(1, [run("d")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("c".to_string(), 7), ("d".to_string(), 9)]);
+        // Taken along: a met wait between two parts raises them both.
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        NOW.set(10);
+        LATER.set(12);
+        lane.push(3, [part("x"), T::Wait(f, 1), part("y")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("x+y".to_string(), 12)]);
+        // A present is no submission: it is told no mark.
+        lane.push(3, [T::Present("present", log.clone())]);
+        look(&lane);
+        assert!(MARKS.take().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
     }
 
     fn fence() -> usize {

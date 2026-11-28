@@ -3876,7 +3876,12 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                // The submitting thread may wait for these landings
+                // (`relay_wait`; `VICTORY_HELPER_PRIORITY`).
+                crate::cores::helper_priority_now();
+                host.relay_land(items, &mut fetch)
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -5950,9 +5955,12 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        // With [`heap_sync_first`]: the heaps' records begun now, beside the
-        // planning of steps done on the card and the look at flights.
-        let first_heaps = (late && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        // The round of the heaps' records asked for when the title submitted
+        // these lists, if that is known (`crate::heap_marks`, 0: not).
+        let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
+        // Else with [`heap_sync_first`]: the heaps' records begun now, beside
+        // the planning of steps done on the card and the look at flights.
+        let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let mut waited_for_flights = false;
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
@@ -5986,6 +5994,16 @@ impl Host {
         // submission's one write-watch asking when that is made
         // ([`sync_after_ask`]).
         let late_sync = crate::watch::once() && sync_after_ask();
+        // With a mark (`crate::heap_marks`): that round where one would be
+        // begun, unless the submission waited for flights, whose landings
+        // came after it.
+        let begin_heaps = || {
+            if heaps_mark != 0 && !waited_for_flights {
+                crate::descriptor::begin_sync_heaps_after(heaps_mark)
+            } else {
+                crate::descriptor::begin_sync_heaps()
+            }
+        };
         let mut heaps_synced = match first_heaps {
             // Begun first ([`heap_sync_first`]), and no flight landed since.
             Some(first) if !waited_for_flights => {
@@ -5999,7 +6017,7 @@ impl Host {
                     HEAP_SYNC_FIRST[1].fetch_add(1, Ordering::Relaxed);
                     std::mem::forget(first);
                 }
-                (!late_sync).then(crate::descriptor::begin_sync_heaps)
+                (!late_sync).then(begin_heaps)
             }
         };
         // That list runs first, and is one of the submission's from here on.
@@ -6072,7 +6090,7 @@ impl Host {
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
             if late_sync && heaps_synced.is_none() {
-                heaps_synced = Some(crate::descriptor::begin_sync_heaps());
+                heaps_synced = Some(begin_heaps());
             }
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -6204,7 +6222,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
+        let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
+        if crate::heap_marks::on() {
+            crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
+        }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -7877,6 +7899,11 @@ impl HostList {
                     batch.fill();
                     batch.title_written_at(dst, len);
                     merge::title_writing(dst, len);
+                    // Into a heap's records: the rounds asked for earlier
+                    // did not see it (`crate::heap_marks`).
+                    if crate::heap_marks::kept() && crate::descriptor::in_shader_heap(dst, len) {
+                        crate::heap_marks::prep_wrote();
+                    }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7903,6 +7930,9 @@ impl HostList {
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
+                    if crate::heap_marks::kept() && crate::descriptor::in_shader_heap(p.dst, p.len) {
+                        crate::heap_marks::prep_wrote();
+                    }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
@@ -7930,6 +7960,10 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                         merge::title_writing(0, usize::MAX);
+                        // (It may write anywhere, a heap's records too.)
+                        if crate::heap_marks::kept() {
+                            crate::heap_marks::prep_wrote();
+                        }
                     }
                     let _step = crate::timeline::span("a step of ours");
                     work();
@@ -8199,6 +8233,7 @@ fn split_line(frames: f64) {
         if sender::on() { "on" } else { "off" },
     );
     threads_line(frames);
+    crate::heap_marks::line(frames);
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused, {:.2} ms of it, {:.0} more answered from the placeholder list); {:.0} questions \
