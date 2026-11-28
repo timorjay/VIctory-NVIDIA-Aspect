@@ -4787,15 +4787,24 @@ impl Host {
             }
             used.push((false, sync));
         }
-        // Behind the sends: the copies merged on the card (`merge`).
+        // Behind the sends: the copies merged on the card (`merge`), on the
+        // send thread too when the sync list goes there, behind it.
+        let mut synced = synced;
         if let Some(merging) = merging {
             let Some(list) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the card's merge of copies in its memory"));
             };
-            // SAFETY: the list's last run finished, as the one above; the
-            // submission lock is held.
-            if let Err(e) = unsafe { merging.record(self, &list, work) } {
-                fail(format_args!("the card's merge of copies in its memory could not be recorded ({e})"));
+            // (With the plan, and among the copies `lazy` sweeps below.)
+            synced.extend(merging.copies().cloned());
+            if let Some(job) = merging.prepare(work, list.clone(), lazy_min) {
+                match handed {
+                    Some(global) => sender::send_merge(global, job),
+                    None => {
+                        // Behind every submission handed over (`sender`).
+                        sender::drain();
+                        job.run(self);
+                    }
+                }
             }
             used.push((false, list));
         }

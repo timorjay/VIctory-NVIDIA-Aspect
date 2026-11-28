@@ -95,6 +95,9 @@ enum Job {
     /// A sync list of copies in the card's memory to record and put on the
     /// queue ([`card_rec`]).
     Card(card_rec::SyncList),
+    /// The card's merge of copies in its memory, behind its plan's sync
+    /// list ([`merge`]).
+    Merge(merge::Job),
 }
 
 impl Job {
@@ -106,6 +109,10 @@ impl Job {
             }
             Job::Card(job) => {
                 let _recording = crate::timeline::span("copies in the card's memory: the list (VICTORY_CARD_RECORD_SEND)");
+                job.run(host);
+            }
+            Job::Merge(job) => {
+                let _recording = crate::timeline::span("copies in the card's memory: the card's merge (VICTORY_CARD_RECORD_SEND)");
                 job.run(host);
             }
         }
@@ -175,6 +182,17 @@ pub(super) fn send_card(host: &'static Host, job: card_rec::SyncList) {
     }
     card_rec::counted(false);
     hand(Job::Card(job));
+}
+
+/// Records the card's merge of copies in its memory and puts it on the queue,
+/// as [`send_card`] does a sync list (handed over right behind it).
+pub(super) fn send_merge(host: &'static Host, job: merge::Job) {
+    if !on() || !started() {
+        drain();
+        job.run(host);
+        return;
+    }
+    hand(Job::Merge(job));
 }
 
 /// Hands `job` to the thread.
