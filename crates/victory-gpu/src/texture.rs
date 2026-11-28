@@ -21,6 +21,7 @@ pub(crate) mod ahead;
 pub(crate) mod card;
 mod behind;
 mod quick;
+mod residency;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -714,6 +715,74 @@ pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sy
 /// `VICTORY_REFRESH_CHECK=1`.
 fn exact_no_wait() -> bool {
     crate::asked!("VICTORY_EXACT_NO_WAIT")
+}
+
+/// Whether a texture refresh that copies the texture's memory under the
+/// lock that keeps title memory mapped (`crate::watch::title_memory_reading`)
+/// lets go of it as soon as the copy is made, not after hashing and
+/// detiling the copy (`VICTORY_SHORT_REMAP_LOCK=1`; off by default; also by
+/// `VICTORY_AB`). The runtime waits for that lock to remap title memory, and
+/// the refreshes queued behind a waiting remap wait too. The bytes hashed and
+/// detiled are the same copy either way.
+///
+/// The copies: a partly mapped texture, one read through the copy
+/// (`VICTORY_TEXTURE_COPY=1`) or with views in the runtime's books alone.
+/// Not a texture with levels on demand: its detiling asks which levels are
+/// mapped, which has to agree with the bytes it was given. A texture read in
+/// place (the usual way, and the write-watched ones with
+/// `VICTORY_TEXTURE_IN_PLACE_READ=1`) makes no copy, so the lock is held to
+/// the end of its detiling as before: an extra copy to let go sooner would
+/// cost the submitting thread about 0.6 ms a megabyte, the time in-place
+/// reads save. A refresh that reads through the kernel without the lock
+/// ([`exact_no_wait`], [`no_wait`]) holds nothing to let go of.
+///
+/// stellarr-studio/kelvaroq patch 0004 (`SHORT_REMAP_LOCK`; GPL-3.0-or-later):
+/// a synthetic 2048x1024 texture hashed and detiled while a remap waited,
+/// 4,803 us of waiting before, 1,069 after (the number given for their
+/// patches 0004 and 0037). Tried in the title by a tester with no gain; to
+/// measure.
+fn short_remap_lock() -> bool {
+    crate::asked!("VICTORY_SHORT_REMAP_LOCK")
+}
+
+/// Since the last frame line: refreshes that let go of the lock after the
+/// copy ([`short_remap_lock`]).
+static SHORT_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn short_counted() {
+    SHORT_RELEASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For the frame line (`crate::host::split_line`), when any: per frame,
+/// refreshes that let go of the remap lock after the copy
+/// ([`short_remap_lock`]), texture reads by range and of them those beside
+/// a change of mapping (`crate::watch::scoped_remap`), staging buffers of a
+/// class taken from the kept ones, made, and let go of past the budget, and
+/// the bytes kept (`crate::pool` `classes`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn remap_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let short = SHORT_RELEASED.swap(0, Relaxed);
+    let scoped: [u64; 2] = std::array::from_fn(|i| crate::watch::SCOPED_READS[i].swap(0, Relaxed));
+    let classes: [u64; 3] = std::array::from_fn(|i| crate::pool::CLASS_STATS[i].swap(0, Relaxed));
+    if short == 0 && scoped == [0; 2] && classes == [0; 3] {
+        return;
+    }
+    let f = |n: u64| n as f64 / frames.max(1e-9);
+    tracing::info!(
+        "texture remap and staging, per frame: {:.1} let go of the remap lock after the copy (VICTORY_SHORT_REMAP_LOCK is {}), \
+         {:.1} texture refreshes by range, {:.1} of them beside a change of mapping (VICTORY_TEXTURE_SCOPED_REMAP is {}), \
+         staging buffers of a class {:.1} taken again, {:.1} made, {:.1} let go of, {:.1} MB kept",
+        f(short),
+        if short_remap_lock() { "on" } else { "off" },
+        f(scoped[0]),
+        f(scoped[1]),
+        if crate::watch::scoped_remap() { "on" } else { "off" },
+        f(classes[0]),
+        f(classes[1]),
+        f(classes[2]),
+        crate::pool::class_bytes() as f64 / 1e6,
+    );
 }
 
 /// Since the last frame line, with [`exact_no_wait`] and the runtime
@@ -1586,6 +1655,21 @@ impl Staging {
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
+    /// Leave to read the first `size` bytes of the texture's memory in
+    /// place (`crate::watch::title_memory_reading`; by range with
+    /// `VICTORY_TEXTURE_SCOPED_REMAP`, `crate::watch::scoped_remap`).
+    fn reading(&self, size: usize) -> crate::watch::Reading {
+        let start = self.memory as usize;
+        // (Always given when waited for; the lock for all is never wrong.)
+        crate::watch::texture_reading(start, start.saturating_add(size), true).unwrap_or_else(crate::watch::title_memory_reading)
+    }
+
+    /// [`Staging::reading`] if it can be had at once.
+    fn reading_now(&self, size: usize) -> Option<crate::watch::Reading> {
+        let start = self.memory as usize;
+        crate::watch::texture_reading(start, start.saturating_add(size), false)
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(self: &Arc<Self>) {
@@ -1618,9 +1702,9 @@ impl Staging {
         let size = self.read;
         let seen = 'seen: {
             let mapped = if no_wait() {
-                crate::watch::title_memory_reading_now()
+                self.reading_now(size)
             } else if exact_no_wait() {
-                match crate::watch::title_memory_reading_now() {
+                match self.reading_now(size) {
                     Some(mapped) => Some(mapped),
                     None => {
                         // Read whole through the kernel ([`exact_no_wait`]);
@@ -1633,11 +1717,11 @@ impl Staging {
                             break 'seen seen;
                         }
                         exact_counted(1);
-                        Some(crate::watch::title_memory_reading())
+                        Some(self.reading(size))
                     }
                 }
             } else {
-                Some(crate::watch::title_memory_reading())
+                Some(self.reading(size))
             };
             match mapped {
                 Some(_mapped) if committed(self.memory, size) && !in_books(self.memory, size) => {
@@ -1759,26 +1843,35 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() {
+        let mapped = if no_wait() {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+            let Some(mapped) = self.reading_now(size) else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else if exact_no_wait() {
             // Not waited for while it can be read whole through the kernel
             // (`exact_no_wait`).
-            match crate::watch::title_memory_reading_now() {
+            match self.reading_now(size) {
                 Some(mapped) => mapped,
                 None => match self.refresh_exact_unlocked(last, size, why, blind, skip) {
                     Some(read) => return read,
-                    None => waited(2, crate::watch::title_memory_reading),
+                    None => waited(2, || self.reading(size)),
                 },
             }
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            waited(2, || self.reading(size))
+        };
+        // Where the bytes are copied first, let go of as soon as they are
+        // ([`short_remap_lock`]).
+        let mut mapped = Some(mapped);
+        let short = short_remap_lock() && !self.on_demand;
+        let copied = |mapped: &mut Option<crate::watch::Reading>| {
+            if short && mapped.take().is_some() {
+                short_counted();
+            }
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
@@ -1798,6 +1891,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                copied(&mut mapped);
                 let hash = digest(read);
                 let unhashed = std::mem::take(&mut last.unhashed);
                 if last.hash == Some(hash) && !unhashed {
@@ -1821,15 +1915,21 @@ impl Staging {
         }
         // (A texture with pages in views the runtime keeps in its books
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
-        // bytes come from the pages, through the copy. `_mapped` is held: no
+        // bytes come from the pages, through the copy. `mapped` is held: no
         // view becomes one of those before the read in place below is done.)
         if through_copy() || in_books(self.memory, size) {
-            return with_title(self.memory, size, |tiled| self.judge(last, tiled, why, blind, skip));
+            return with_title(self.memory, size, |tiled| {
+                copied(&mut mapped);
+                self.judge(last, tiled, why, blind, skip)
+            });
         }
         // SAFETY: committed memory of the texture's layout size, and it
-        // stays committed while `_mapped` is held.
+        // stays committed while `mapped` is held (to the end: read in place,
+        // nothing is copied to let go of it after).
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        self.judge(last, tiled, why, blind, skip)
+        let read = self.judge(last, tiled, why, blind, skip);
+        drop(mapped);
+        read
     }
 
     /// A change the guard did not see: hashed at every check for a while.
@@ -1917,17 +2017,17 @@ impl Staging {
         let reading = if !in_place_read() {
             None
         } else if no_wait() {
-            crate::watch::title_memory_reading_now()
+            self.reading_now(size)
         } else if exact_no_wait() {
             // Not waited for ([`exact_no_wait`]): while the runtime remaps,
             // read through the copy below, as with `in_place_read` off.
-            let reading = crate::watch::title_memory_reading_now();
+            let reading = self.reading_now(size);
             if reading.is_none() {
                 exact_counted(2);
             }
             reading
         } else {
-            Some(waited(2, crate::watch::title_memory_reading))
+            Some(waited(2, || self.reading(size)))
         };
         if let Some(_mapped) = reading.filter(|_| committed(self.memory, size) && !in_books(self.memory, size)) {
             switched(6, 1);
@@ -2493,6 +2593,52 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+/// Whether [`mapped_bytes`] asks the kernel about the blocks of a texture
+/// in batches, one question for up to 256 of them, where it asked one
+/// question per block (`VICTORY_BATCHED_RESIDENCY=1`; off by default; also
+/// by `VICTORY_AB`). The same page of each block is asked about and read
+/// the same way when it is not in the working set ([`probe_pages`]), so the
+/// answers are those of the walk ([`residency`]'s tests); a texture whose
+/// first page is there costs one question less.
+///
+/// stellarr-studio/kelvaroq patch 0002 (`BATCHED_RESIDENCY`; GPL-3.0-or-
+/// later): 256 blocks there took 104.3 us one by one, 6.57 us batched; a
+/// tester's synthetic run, 512 blocks: 113.9 -> 9.0 us. The pass over the
+/// heap's views asks this for every texture slot that is due. To measure:
+/// `look_costs` below.
+fn batched_residency() -> bool {
+    crate::asked!("VICTORY_BATCHED_RESIDENCY")
+}
+
+/// For [`residency`]: whether each page at `asked` (at most
+/// [`residency::MAX_BATCH`]) can be read, all asked in one question to the
+/// kernel, as [`readable`] asks: in the working set, or else a one-byte
+/// read through the kernel says.
+fn probe_pages(asked: &[usize], there: &mut [bool]) {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; residency::MAX_BATCH] = unsafe { std::mem::zeroed() };
+    let n = asked.len().min(info.len());
+    for (entry, &at) in info[..n].iter_mut().zip(asked) {
+        entry.VirtualAddress = at as *mut _;
+    }
+    // SAFETY: `n` entries of the size given; our own process.
+    let answered = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            info.as_mut_ptr().cast(),
+            (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+        )
+    } != 0;
+    for ((out, entry), &at) in there.iter_mut().zip(&info[..n]).zip(asked) {
+        // Bit 0 of the answer: the page is in the working set.
+        // SAFETY: plain data the query filled in.
+        let valid = answered && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+        *out = valid || crate::host::read_into(at as *const u8, &mut [0u8]);
+    }
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
@@ -2533,12 +2679,19 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     {
         return there;
     }
+    static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let by_page = || *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1"));
+    // By block, the blocks asked about in batches ([`batched_residency`]);
+    // not with views in the runtime's books alone, which `committed` counts
+    // as there for the two ends.
+    if !by_query() && !by_page() && batched_residency() && crate::watch::soft().is_none() {
+        return residency::mapped_bytes(start, len, probe_pages);
+    }
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
     if !by_query() {
-        static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
+        if by_page() {
             // By page, without the walk: whole pages, cut to the range.
             let (there, _) = readable(start, len, false);
             return (there as u64 * 4096).min(len as u64);
@@ -2840,6 +2993,60 @@ mod partial_tests {
 mod title_memory_tests {
     use super::with_title;
 
+    /// The blocks asked about in batches ([`super::batched_residency`]) give
+    /// the answers the walk block by block gave, on memory of the host's
+    /// own: holes of whole blocks, a block with its first page away, ranges
+    /// off the block and page grid, one past a batch.
+    #[test]
+    fn batched_blocks_answer_as_the_walk() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = super::residency::BLOCK;
+        let blocks = super::residency::MAX_BATCH + 7;
+        // The old walk ([`super::mapped_bytes`] with the switch off).
+        let walk = |start: usize, len: usize| -> u64 {
+            let end = start + len;
+            if super::readable(start, 1, true).0 == 0 && super::readable(end - 1, 1, true).0 == 0 {
+                return 0;
+            }
+            let mut there = 0;
+            let mut block = start & !(BLOCK - 1);
+            while block < end {
+                let (lo, hi) = (block.max(start), (block + BLOCK).min(end));
+                if super::readable(lo, 1, true).0 == 1 {
+                    there += (hi - lo) as u64;
+                }
+                block += BLOCK;
+            }
+            there
+        };
+        // SAFETY: a reservation of our own; only committed pages are
+        // written, and it is released at the end.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            for i in (0..blocks).filter(|i| i % 4 != 2) {
+                let at = base.add(i * BLOCK);
+                assert_eq!(VirtualAlloc(at.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), at.cast());
+                // Touched or not: in the working set, or read to tell.
+                if i % 3 == 0 {
+                    at.write_volatile(1);
+                }
+            }
+            assert_ne!(VirtualFree(base.add(BLOCK).cast(), 4096, MEM_DECOMMIT), 0);
+            let at = base as usize;
+            for (start, len) in [
+                (at + 12_345, (blocks - 3) * BLOCK + 89),
+                (at, blocks * BLOCK),
+                (at + 2 * BLOCK + 7, 11),
+                (at + BLOCK + 75, 2 * BLOCK),
+                (at + 3 * BLOCK - 1, 2),
+            ] {
+                assert_eq!(super::residency::mapped_bytes(start, len, super::probe_pages), walk(start, len), "{:#x} {len}", start - at);
+            }
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
     /// memory a page of which is taken away between two reads, and the
@@ -3034,6 +3241,13 @@ mod allocation_costs {
                 }
                 println!("{name}, {how}: {:.1} us a look", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
             }
+            // The blocks asked about in batches (`VICTORY_BATCHED_RESIDENCY`).
+            const N: u32 = 200;
+            let began = std::time::Instant::now();
+            for _ in 0..N {
+                assert_eq!(super::residency::mapped_bytes(asked, blocks * BLOCK, super::probe_pages), (there * BLOCK) as u64);
+            }
+            println!("{name}, asking the host in batches: {:.1} us a look", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
             crate::inplace::views_gone(noted, blocks * BLOCK);
         }
     }

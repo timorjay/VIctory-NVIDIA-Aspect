@@ -4087,8 +4087,111 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
-/// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+/// ([`title_memory_remapping`]): the lock, and with texture reads by range
+/// ([`scoped_remap`]) its range's leave.
+pub struct Remapping(
+    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
+    #[allow(dead_code)] Option<scoped::Permit<'static>>,
+);
+
+mod scoped;
+
+/// Reads of texture memory and changes of mapping by range
+/// ([`scoped::Gate`]).
+static GATE: scoped::Gate = scoped::Gate::new();
+
+/// Whether the texture refreshes read title memory in place under a leave
+/// for their own memory's range, which waits only for a change of mapping
+/// that overlaps it, instead of the one lock for all of title memory
+/// (`VICTORY_TEXTURE_SCOPED_REMAP=1`; off by default; also by `VICTORY_AB`).
+/// A change of mapping waits for the texture reads its range overlaps; the
+/// runtime gives the range of what it unmaps for a moment (whole views:
+/// `xmem.rs` `remapping_extent`), and a change of unknown range overlaps
+/// every read. Every other read in place takes the one lock as before, and
+/// every change still takes it alone.
+///
+/// The changes take part from the first such read on, and stay so
+/// ([`GATE_ARMED`]), so the switch can change while the title runs.
+///
+/// stellarr-studio/kelvaroq patch 0037 (`TEXTURE_SCOPED_REMAP`;
+/// GPL-3.0-or-later), its gate; their arming of aliases under the global
+/// read is not needed here (the guards are set before the read is taken).
+/// Theirs, a synthetic texture hashed and detiled while a remap waited:
+/// 4,803 -> 1,069 us (the number given for their patches 0004 and 0037). To
+/// check in the title: no access violation in `Staging::refresh_now` while
+/// the world streams in (runs 71 and 74 had them without any lock), and
+/// `texture refreshes by range` on the frame line.
+pub(crate) fn scoped_remap() -> bool {
+    crate::asked!("VICTORY_TEXTURE_SCOPED_REMAP")
+}
+
+/// Whether the changes of mapping take part in [`GATE`]: 0 not yet, 1 a
+/// reader asked for it, 2 the changes that began before that are over (a
+/// reader took [`MAPPING`] once after the 1). A change asks after it has
+/// [`MAPPING`], so one that missed the 1 is over before any read by range.
+static GATE_ARMED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Since the last frame line: texture reads by range, and those of them that
+/// went on while a change of another range was under way (or waited for).
+pub(crate) static SCOPED_READS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For a texture's refresh: leave to read `[start, end)` in place, as
+/// [`title_memory_reading`] (with `wait`) or [`title_memory_reading_now`]
+/// give it; by range with [`scoped_remap`]. Rounded out to whole blocks of
+/// the write watch.
+pub(crate) fn texture_reading(start: usize, end: usize, wait: bool) -> Option<Reading> {
+    if !scoped_remap() {
+        return if wait { Some(title_memory_reading()) } else { title_memory_reading_now() };
+    }
+    range_reading(start, end, wait)
+}
+
+/// [`texture_reading`] by range.
+fn range_reading(start: usize, end: usize, wait: bool) -> Option<Reading> {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    if GATE_ARMED.load(SeqCst) != 2 {
+        GATE_ARMED.compare_exchange(0, 1, SeqCst, SeqCst).ok();
+        // Changes from here on see the 1; those under way are waited for.
+        if wait {
+            drop(MAPPING.read().unwrap_or_else(|e| e.into_inner()));
+        } else if matches!(MAPPING.try_read(), Err(std::sync::TryLockError::WouldBlock)) {
+            return None;
+        }
+        GATE_ARMED.store(2, SeqCst);
+    }
+    let range = start / BLOCK * BLOCK..end.checked_next_multiple_of(BLOCK).unwrap_or(usize::MAX);
+    let range = if range.start < range.end { range } else { scoped::ALL };
+    let (permit, beside) = GATE.read(range, wait)?;
+    SCOPED_READS[0].fetch_add(1, Relaxed);
+    if beside {
+        SCOPED_READS[1].fetch_add(1, Relaxed);
+    }
+    Some(Reading(None, Some(permit)))
+}
+
+/// [`title_memory_remapping`], of a change that unmaps for its moment no
+/// title memory outside what `range` gives (`None`: not known). Asked only
+/// with texture reads by range ([`scoped_remap`]).
+pub fn title_memory_remapping_in(range: impl FnOnce() -> Option<std::ops::Range<usize>>) -> Remapping {
+    // For the title's own threads ([`came_back`]).
+    install();
+    let met = MET.load(std::sync::atomic::Ordering::Relaxed);
+    if met != 0 {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if met >= 2 * SAID.load(std::sync::atomic::Ordering::Relaxed) {
+            SAID.store(met, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(met, "accesses of title threads that waited for a change of mapping");
+        }
+    }
+    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CHANGING.set((true, false));
+    // Asked with the lock held ([`GATE_ARMED`]). The texture reads by range
+    // hold no lock a change takes, so this wait ends.
+    let scope = (GATE_ARMED.load(std::sync::atomic::Ordering::SeqCst) != 0)
+        .then(|| GATE.change(range().filter(|r| r.start < r.end).unwrap_or(scoped::ALL)));
+    Remapping(changing, scope)
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -4235,31 +4338,22 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
-    // For the title's own threads ([`came_back`]).
-    install();
-    let met = MET.load(std::sync::atomic::Ordering::Relaxed);
-    if met != 0 {
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if met >= 2 * SAID.load(std::sync::atomic::Ordering::Relaxed) {
-            SAID.store(met, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(met, "accesses of title threads that waited for a change of mapping");
-        }
-    }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
-    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    CHANGING.set((true, false));
-    Remapping(changing)
+    title_memory_remapping_in(|| None)
 }
 
-/// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+/// What a read of title memory in place holds ([`title_memory_reading`]):
+/// the lock, or a texture read's leave for its range ([`texture_reading`]).
+pub struct Reading(
+    #[allow(dead_code)] Option<std::sync::RwLockReadGuard<'static, ()>>,
+    #[allow(dead_code)] Option<scoped::Permit<'static>>,
+);
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    Reading(Some(MAPPING.read().unwrap_or_else(|e| e.into_inner())), None)
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -4267,8 +4361,8 @@ pub fn title_memory_reading() -> Reading {
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
     match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
+        Ok(guard) => Some(Reading(Some(guard), None)),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(Some(e.into_inner()), None)),
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
@@ -6541,6 +6635,42 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+
+    /// Texture reads by range (`VICTORY_TEXTURE_SCOPED_REMAP`): a change of
+    /// another range goes on beside a read, one that overlaps the read's
+    /// blocks waits for it, and while it waits a read beside it begins and
+    /// one of its range does not. (Ignored: while it holds a read, a change
+    /// of unknown range in a test beside it would wait for the read, and
+    /// this test's change for that one: `--ignored --test-threads=1`.)
+    #[test]
+    #[ignore = "run alone"]
+    fn texture_reads_by_range_wait_only_for_changes_they_overlap() {
+        use super::{range_reading, title_memory_remapping_in};
+        const B: usize = super::BLOCK;
+        // Ranges only: nothing there is read.
+        let at = 0x7000_0000_0000usize;
+        let reading = range_reading(at + 5, at + B + 5, true).unwrap();
+        let beside = std::thread::spawn(move || drop(title_memory_remapping_in(|| Some(at + 3 * B..at + 4 * B))));
+        beside.join().unwrap();
+        let changed = Arc::new(AtomicBool::new(false));
+        let (began, wait) = mpsc::channel();
+        let change = {
+            let changed = changed.clone();
+            std::thread::spawn(move || {
+                began.send(()).unwrap();
+                let _changing = title_memory_remapping_in(|| Some(at + B..at + 2 * B));
+                changed.store(true, Ordering::SeqCst);
+            })
+        };
+        wait.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!changed.load(Ordering::SeqCst), "the change began under a read of its range");
+        assert!(range_reading(at + 5 * B, at + 6 * B, false).is_some(), "a read beside the change waited");
+        assert!(range_reading(at + B + 7, at + B + 8, false).is_none(), "a read of the change's range began");
+        drop(reading);
+        change.join().unwrap();
+        assert!(changed.load(Ordering::SeqCst));
     }
 }
 
