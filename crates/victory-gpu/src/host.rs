@@ -3978,6 +3978,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod beside;
 mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -5927,17 +5928,29 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        for list in runs {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+        // Each list after its prelude, if it has one; with [`beside`] all
+        // the preludes are recorded during the last flush.
+        let beside = beside::on();
+        let mut put = |list: &HostList| {
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+        };
+        for list in runs {
+            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            if !beside {
+                put(list);
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
-        batch.flush();
+        if beside {
+            batch = beside::flush(std::mem::take(&mut batch), || runs.iter().for_each(|list| put(list)));
+        } else {
+            batch.flush();
+        }
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -6679,6 +6692,8 @@ impl HostList {
             Ok(()) => self.prelude_open.store(true, Ordering::Release),
             Err(e) => fail(format_args!("a host state prelude did not reset ({e})")),
         }
+        #[cfg(feature = "diagnostics")]
+        beside::PRELUDES[0].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -7030,6 +7045,10 @@ impl HostList {
         // Reset and left open by the list's reset ([`reset_aside`]): as a
         // reset here would leave it.
         let open = self.prelude_open.swap(false, Ordering::AcqRel);
+        #[cfg(feature = "diagnostics")]
+        if open {
+            beside::PRELUDES[1].fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
@@ -7874,6 +7893,7 @@ impl Split {
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    beside::line(frames);
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
