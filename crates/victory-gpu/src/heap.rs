@@ -1,10 +1,14 @@
-//! The runtime's own heap: mimalloc, or Windows' process heap with
-//! `VICTORY_ALLOCATOR=system`.
+//! The runtime's own heap: Windows' process heap, or mimalloc with
+//! `VICTORY_ALLOCATOR=mimalloc`.
 //!
 //! A profile of another fork's submitting thread found about a quarter of its
 //! samples in the Windows heap (list item B10): every list, map and vector of
 //! ours is made and let go there, from many threads at once. mimalloc keeps
-//! per-thread pages and frees without a global lock.
+//! per-thread pages and frees without a global lock. On an RTX 5070 with
+//! 31 GB it gave about 0.5 fps more and 2.5 ms less on the submitting thread,
+//! but held 1.07 GB more private memory (1.1 GB with MIMALLOC_PURGE_DELAY=0
+//! and MIMALLOC_ARENA_EAGER_COMMIT=0 too): the process heap stays the
+//! default, and mimalloc is there to try on a PC with memory to spare.
 //!
 //! The choice is made once, at the first allocation of the process, from the
 //! environment read without allocating (`GetEnvironmentVariableW` into a
@@ -20,8 +24,8 @@ static CHOICE: AtomicU8 = AtomicU8::new(0);
 const SYSTEM: u8 = 1;
 const MIMALLOC: u8 = 2;
 
-/// Whether `VICTORY_ALLOCATOR` asks for the process heap (`system`).
-fn system_asked() -> bool {
+/// Whether `VICTORY_ALLOCATOR` asks for mimalloc (`mimalloc`).
+fn mimalloc_asked() -> bool {
     use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
     const NAME: [u16; 18] = {
         let text = *b"VICTORY_ALLOCATOR\0";
@@ -36,7 +40,7 @@ fn system_asked() -> bool {
     let mut value = [0u16; 16];
     // SAFETY: a NUL-terminated name and a buffer of the size given.
     let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), value.as_mut_ptr(), value.len() as u32) } as usize;
-    n == 6 && value[..6].iter().zip(b"system").all(|(&w, &b)| w == u16::from(b) || w == u16::from(b.to_ascii_uppercase()))
+    n == 8 && value[..8].iter().zip(b"mimalloc").all(|(&w, &b)| w == u16::from(b) || w == u16::from(b.to_ascii_uppercase()))
 }
 
 fn choice() -> u8 {
@@ -46,14 +50,14 @@ fn choice() -> u8 {
     }
     // Every thread that gets here first reads the same environment, so they
     // all come to the same choice.
-    let c = if system_asked() { SYSTEM } else { MIMALLOC };
+    let c = if mimalloc_asked() { MIMALLOC } else { SYSTEM };
     let _ = CHOICE.compare_exchange(0, c, Relaxed, Relaxed);
     CHOICE.load(Relaxed)
 }
 
 /// The allocator in use, for the log.
 pub(crate) fn name() -> &'static str {
-    if choice() == SYSTEM { "the process heap (VICTORY_ALLOCATOR=system)" } else { "mimalloc" }
+    if choice() == SYSTEM { "the process heap" } else { "mimalloc (VICTORY_ALLOCATOR=mimalloc)" }
 }
 
 /// The allocator chosen for the process ([`choice`]).
