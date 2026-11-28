@@ -390,7 +390,10 @@ pub(crate) fn builder_runs() -> bool {
         return false;
     }
     if b.whole {
-        return true;
+        return !no_draws();
+    }
+    if no_draws() {
+        return false;
     }
     let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
     if !missing.is_empty() {
@@ -511,10 +514,59 @@ pub(crate) fn bound(this: This) {
 /// use starts that, see [`make`]).
 #[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || no_draws() {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Diagnostics: whether nothing of the title's is drawn or dispatched
+/// (`VICTORY_NO_DRAWS=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs). No host pipeline is given out, made or
+/// started early, so no shader is translated and every draw and dispatch is
+/// dropped as one whose pipeline is not made yet; everything else (the
+/// title's code and streaming, our copies, uploads, clears and sends) runs
+/// as before. The picture is black. The frame time then is the title's own
+/// code and the work of ours that is not drawing: the floor no work on the
+/// card's side can go below.
+///
+/// After stellarr-studio/kelvaroq patch 0061 (`VICTORY_NO_DRAWS`, after the
+/// switch of the same name in another fork, GPL-3.0, which measured 42-53
+/// ms a frame so): with nothing drawn, Kelvaroq's title held a locked 30 fps
+/// in its heaviest prologue scene. Only in a diagnostics build: a play build
+/// never asks, and says once that the variable is ignored there
+/// ([`no_draws_ignored`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn no_draws() -> bool {
+    let on = crate::asked!("VICTORY_NO_DRAWS");
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "VICTORY_NO_DRAWS: nothing of the title is drawn or dispatched (no host pipelines, no shaders translated; \
+                 the picture is black): a diagnostics build's measure of the frame time without drawing, not for play"
+            );
+        });
+    }
+    on
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[inline(always)]
+pub(crate) const fn no_draws() -> bool {
+    false
+}
+
+/// In a play build, says once that `VICTORY_NO_DRAWS` is ignored there
+/// ([`no_draws`]), at the first pipeline the title makes.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn no_draws_ignored() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if crate::switch::on("VICTORY_NO_DRAWS") {
+            tracing::warn!("VICTORY_NO_DRAWS is ignored: it draws nothing only in a diagnostics build; everything is drawn");
+        }
+    });
 }
 
 /// LOCAL (fxceless a35c557393): as [`host_pipeline`], for a draw into views
@@ -522,7 +574,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// declares for its slot, the host pipeline made for the bound formats.
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || no_draws() {
         return None;
     }
     let p = &pipeline(this).host;
@@ -592,6 +644,10 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
+    // (Every draw is dropped: counted, not told why one by one.)
+    if no_draws() {
+        return;
+    }
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {
@@ -646,8 +702,13 @@ fn hand_out(
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
+    // (Nothing made ahead while nothing is drawn, `VICTORY_NO_DRAWS`.)
     #[cfg(windows)]
-    make::early(&host);
+    if !no_draws() {
+        make::early(&host);
+    }
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    no_draws_ignored();
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
