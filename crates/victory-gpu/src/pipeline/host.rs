@@ -699,14 +699,17 @@ impl HostPipeline {
                 return None;
             }
         };
+        // The stages' code, held while the pipeline is made (it may be kept
+        // packed between pipelines: `Translated::dxil`).
+        let codes: Vec<Option<std::sync::Arc<[u8]>>> =
+            stages.iter().map(|(s, _)| s.translated().map(|t| t.dxil())).collect();
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            codes.get(i).and_then(Option::as_ref).map_or(D3D12_SHADER_BYTECODE::default(), |dxil| {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: dxil.as_ptr().cast(),
+                    BytecodeLength: dxil.len(),
+                }
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -806,9 +809,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = codes.get(1).and_then(Option::as_ref);
+            let vs = codes.first().and_then(Option::as_ref)?;
+            match victory_shader::emit::rect_list_gs(vs, ps.map(|d| &d[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -912,7 +915,11 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
-            state: {
+            // (Read by the diagnostics build's frame listing only: not made
+            // without it.)
+            state: if !cfg!(feature = "diagnostics") {
+                String::new()
+            } else {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
                     format!(

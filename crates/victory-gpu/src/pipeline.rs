@@ -62,10 +62,17 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// The container's bytes, until its translation is made
     /// ([`Shader::translated`]): nothing else reads them after that unless
-    /// [`keeps_containers`].
-    container: Mutex<Option<Vec<u8>>>,
+    /// [`keeps_containers`]. Packed while it waits untranslated
+    /// ([`pack_waiting`]).
+    container: Mutex<Option<Bytes>>,
     /// The container's size, for the log.
     size: usize,
+    /// When it was made ([`crate::host::now_ms`]), and whether
+    /// [`pack_waiting`] has tried it.
+    #[cfg(windows)]
+    made: u64,
+    #[cfg(windows)]
+    pack_tried: std::sync::atomic::AtomicBool,
     /// Whether it is a stage of the ray-tracing structure builder
     /// ([`of_builder`]), worked out before the container is let go.
     #[cfg(windows)]
@@ -83,6 +90,51 @@ impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
     }
+}
+
+/// A container's bytes: as the title gave them, or packed (zlib) while the
+/// shader waits untranslated.
+enum Bytes {
+    Plain(Vec<u8>),
+    Packed(Box<[u8]>),
+}
+
+impl Bytes {
+    /// The bytes kept.
+    fn kept(&self) -> usize {
+        match self {
+            Bytes::Plain(v) => v.len(),
+            Bytes::Packed(p) => p.len(),
+        }
+    }
+
+    /// The container's own `len` bytes.
+    fn plain(&self, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Bytes::Plain(v) => Some(std::borrow::Cow::Borrowed(v)),
+            Bytes::Packed(p) => {
+                let mut out = vec![0u8; len];
+                let (done, rc) = zlib_rs::decompress_slice(&mut out, p, zlib_rs::InflateConfig::default());
+                (rc == zlib_rs::ReturnCode::Ok && done.len() == len).then_some(std::borrow::Cow::Owned(out))
+            }
+        }
+    }
+}
+
+/// `bytes` packed, if that saves a tenth or more; unpacked again and
+/// compared before it is given, so that what is kept always gives the
+/// same bytes back.
+fn pack(bytes: &[u8]) -> Option<Box<[u8]>> {
+    let mut out = vec![0u8; zlib_rs::compress_bound(bytes.len())];
+    let (packed, rc) = zlib_rs::compress_slice(&mut out, bytes, zlib_rs::DeflateConfig::new(3));
+    let n = packed.len();
+    if rc != zlib_rs::ReturnCode::Ok || n >= bytes.len() / 10 * 9 {
+        return None;
+    }
+    out.truncate(n);
+    let mut back = vec![0u8; bytes.len()];
+    let (again, rc) = zlib_rs::decompress_slice(&mut back, &out, zlib_rs::InflateConfig::default());
+    (rc == zlib_rs::ReturnCode::Ok && again == bytes).then(|| out.into_boxed_slice())
 }
 
 /// Every container seen, by full content hash.
@@ -114,6 +166,8 @@ pub(crate) fn kept() -> [u64; 7] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+    #[cfg(windows)]
+    start_packing();
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
@@ -125,8 +179,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: Mutex::new(Some(bytes.to_vec())),
+                container: Mutex::new(Some(Bytes::Plain(bytes.to_vec()))),
                 size: bytes.len(),
+                #[cfg(windows)]
+                made: crate::host::now_ms(),
+                #[cfg(windows)]
+                pack_tried: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(windows)]
                 builder: OnceLock::new(),
                 #[cfg(windows)]
@@ -141,7 +199,18 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// The host shader, but for its code, which is in `dxil`.
     pub(crate) host: victory_shader::emit::HostShader,
+    /// The host shader's code ([`Translated::dxil`]): packed while no
+    /// pipeline has asked for it in a minute ([`pack_waiting`]).
+    dxil: Mutex<Dxil>,
+    /// Its bytes.
+    dxil_len: usize,
+    /// When a pipeline last asked for it ([`crate::host::now_ms`]), and
+    /// whether packing it was tried and saved too little (not tried again:
+    /// its bytes do not change).
+    dxil_used: std::sync::atomic::AtomicU64,
+    dxil_unpackable: std::sync::atomic::AtomicBool,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -155,6 +224,79 @@ pub(crate) struct Translated {
     pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
+/// A translation's code: as made, or packed (zlib) while no pipeline asks
+/// for it.
+#[cfg(windows)]
+enum Dxil {
+    Plain(Arc<[u8]>),
+    Packed(Box<[u8]>),
+}
+
+#[cfg(windows)]
+impl Translated {
+    /// The host shader's code, unpacked again if it was packed (and kept so).
+    pub(crate) fn dxil(&self) -> Arc<[u8]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.dxil_used.store(crate::host::now_ms(), Relaxed);
+        let mut dxil = self.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Dxil::Packed(packed) = &*dxil {
+            let mut out = vec![0u8; self.dxil_len];
+            let (done, rc) = zlib_rs::decompress_slice(&mut out, packed, zlib_rs::InflateConfig::default());
+            // (Packed by us and checked: this is not expected. Kept packed,
+            // and no code is given: the pipeline is refused, not made of
+            // wrong bytes.)
+            if rc != zlib_rs::ReturnCode::Ok || done.len() != self.dxil_len {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::error!(?rc, "a packed translation does not unpack"));
+                return Arc::from(Vec::new());
+            }
+            let saved = (self.dxil_len - packed.len()) as u64;
+            KEPT[3].fetch_add(saved, Relaxed);
+            PACKED[2].fetch_sub(1, Relaxed);
+            PACKED[3].fetch_sub(saved, Relaxed);
+            *dxil = Dxil::Plain(out.into());
+        }
+        match &*dxil {
+            Dxil::Plain(bytes) => bytes.clone(),
+            Dxil::Packed(_) => unreachable!("unpacked above"),
+        }
+    }
+
+    /// Packs its code if no pipeline asked for it in `ms` by `now` and none
+    /// holds it now; the bytes that saved.
+    fn pack_if_idle(&self, ms: u64, now: u64) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.dxil_unpackable.load(Relaxed) || now.saturating_sub(self.dxil_used.load(Relaxed)) < ms {
+            return 0;
+        }
+        let plain = {
+            let Ok(dxil) = self.dxil.try_lock() else { return 0 };
+            match &*dxil {
+                // (One a pipeline being made holds is left for next time.)
+                Dxil::Plain(bytes) if Arc::strong_count(bytes) == 1 => bytes.clone(),
+                _ => return 0,
+            }
+        };
+        let Some(packed) = pack(&plain) else {
+            self.dxil_unpackable.store(true, Relaxed);
+            return 0;
+        };
+        let mut dxil = self.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        // Still idle and the same bytes (the copy above holds one count)?
+        let same = matches!(&*dxil, Dxil::Plain(bytes) if Arc::ptr_eq(bytes, &plain) && Arc::strong_count(bytes) == 2);
+        if !same || now.saturating_sub(self.dxil_used.load(Relaxed)) < ms {
+            return 0;
+        }
+        let saved = (plain.len() - packed.len()) as u64;
+        *dxil = Dxil::Packed(packed);
+        // (Counted under the lock, as the unpacking counts it back.)
+        KEPT[3].fetch_sub(saved, Relaxed);
+        PACKED[2].fetch_add(1, Relaxed);
+        PACKED[3].fetch_add(saved, Relaxed);
+        saved
+    }
+}
+
 #[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
@@ -165,11 +307,12 @@ impl Shader {
                 // Worked out while the container is here: it goes below.
                 self.of_builder();
                 let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(bytes) = container.as_deref() else {
+                let Some(bytes) = container.as_ref().and_then(|c| c.plain(self.size)) else {
                     // (Only taken here, once the translation is made.)
                     tracing::warn!(stage = self.stage, hash = %self.hash, "shader container let go before its translation");
                     return None;
                 };
+                let bytes = &*bytes;
                 let done = translate(bytes);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -179,12 +322,12 @@ impl Shader {
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), bytes);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &*t.dxil());
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.dxil_len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -206,9 +349,15 @@ impl Shader {
                 // switch that reads it later is on. About a fifth of the
                 // title's containers are ever translated; the others stay.
                 if !keeps_containers() {
-                    *container = None;
+                    let gone = container.take();
+                    if let Some(Bytes::Packed(p)) = &gone {
+                        // What packing it saved is no more.
+                        PACKED[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        PACKED[1].fetch_sub((self.size - p.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let kept = gone.map_or(0, |c| c.kept());
                     KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[1].fetch_sub(self.size as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[1].fetch_sub(kept as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 done.ok().map(Box::new)
             })
@@ -221,8 +370,8 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        let c = Container::parse(container.as_deref()?).ok()?;
+        let bytes = self.container()?;
+        let c = Container::parse(&bytes).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
@@ -235,8 +384,10 @@ impl Shader {
             if self.stage != "compute" {
                 return false;
             }
-            let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(Ok(c)) = container.as_deref().map(Container::parse) else {
+            let Some(bytes) = self.container() else {
+                return false;
+            };
+            let Ok(c) = Container::parse(&bytes) else {
                 return false;
             };
             c.part(FourCC::DXIL)
@@ -247,7 +398,98 @@ impl Shader {
 
     /// The container's bytes, while they are kept.
     pub(crate) fn container(&self) -> Option<Vec<u8>> {
-        self.container.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        container.as_ref()?.plain(self.size).map(std::borrow::Cow::into_owned)
+    }
+}
+
+/// Containers packed while they waited untranslated, and the bytes that
+/// saved; translations packed now, and the bytes that saves.
+#[cfg(windows)]
+pub(crate) static PACKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Starts the thread that packs waiting containers ([`pack_waiting`]), once
+/// (`VICTORY_SHADER_PACK=0`: not, containers stay as they were given).
+#[cfg(windows)]
+fn start_packing() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if std::env::var_os("VICTORY_SHADER_PACK").is_some_and(|v| v == "0") || keeps_containers() {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("victory-shader-pack".into()).spawn(|| {
+            // SAFETY: a plain call on our own thread. Lowest, not background
+            // mode: it takes the shader table's lock and the shaders' own,
+            // which threads of the title's wait for, and Windows' locks pass
+            // no priority on to their holder.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                pack_waiting();
+            }
+        });
+    });
+}
+
+/// Packs the containers that waited a minute untranslated: the title creates
+/// some 25,000 and about a fifth are ever translated, the others kept as
+/// given for the run. Their bytes (console programs beside DXIL bitcode)
+/// pack to well under what they are, losslessly; a translation unpacks its
+/// container first (some microseconds), and its output is the same. Each
+/// is copied out under its lock and packed without it; one that a
+/// translation took meanwhile is left alone.
+#[cfg(windows)]
+fn pack_waiting() {
+    const WAITED_MS: u64 = 60_000;
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = crate::host::now_ms();
+    let (waiting, translated): (Vec<Arc<Shader>>, Vec<Arc<Shader>>) = {
+        // (Busy: the next pass.)
+        let Ok(shaders) = SHADERS.try_lock() else { return };
+        let Some(shaders) = shaders.as_ref() else { return };
+        let waiting = shaders
+            .values()
+            .filter(|s| {
+                !s.pack_tried.load(Relaxed) && s.translated.get().is_none() && now.saturating_sub(s.made) >= WAITED_MS
+            })
+            .cloned()
+            .collect();
+        let translated = shaders.values().filter(|s| s.translated.get().is_some_and(Option::is_some)).cloned().collect();
+        (waiting, translated)
+    };
+    // Translations no pipeline asked for in a minute: their code packed too
+    // (a pipeline made later unpacks it first, and makes the same).
+    for shader in translated {
+        if let Some(Some(t)) = shader.translated.get() {
+            t.pack_if_idle(WAITED_MS, now);
+        }
+    }
+    for shader in waiting {
+        let plain = {
+            // (Held by a translation now: looked at again next time.)
+            let Ok(container) = shader.container.try_lock() else { continue };
+            match container.as_ref() {
+                Some(Bytes::Plain(v)) => v.clone(),
+                _ => continue,
+            }
+        };
+        // Tried once, packed or not.
+        shader.pack_tried.store(true, Relaxed);
+        let Some(packed) = pack(&plain) else {
+            continue;
+        };
+        let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+        // Still waiting, as it was copied?
+        if shader.translated.get().is_none() && matches!(container.as_ref(), Some(Bytes::Plain(v)) if v.len() == plain.len()) {
+            let saved = (plain.len() - packed.len()) as u64;
+            *container = Some(Bytes::Packed(packed));
+            KEPT[1].fetch_sub(saved, Relaxed);
+            PACKED[0].fetch_add(1, Relaxed);
+            PACKED[1].fetch_add(saved, Relaxed);
+        }
     }
 }
 
@@ -286,8 +528,14 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
+    let mut host = host;
+    let dxil: Arc<[u8]> = std::mem::take(&mut host.dxil).into();
     Ok(Translated {
         host,
+        dxil_len: dxil.len(),
+        dxil: Mutex::new(Dxil::Plain(dxil)),
+        dxil_used: std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
+        dxil_unpackable: std::sync::atomic::AtomicBool::new(false),
         threads,
         used,
         stores,

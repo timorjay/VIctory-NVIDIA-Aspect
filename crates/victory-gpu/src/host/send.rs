@@ -131,7 +131,8 @@ fn kept() -> u64 {
 /// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
 /// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
 /// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
+/// default, also on PCs whose memory the card shares is small (it would cost
+/// those 5 ms a frame there too).
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
@@ -170,6 +171,13 @@ fn send_min() -> u64 {
     *MIN.get_or_init(|| {
         std::env::var("VICTORY_SEND_MIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8).clamp(1, 64) << 20
     })
+}
+
+/// Lets go of all spare send memory, for a commit the system refused
+/// ([`crate::free_spare_memory`]); the bytes let go.
+pub(crate) fn let_go_spare() -> u64 {
+    let gone = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+    gone.iter().map(|m| m.size).sum()
 }
 
 /// The submission has run.

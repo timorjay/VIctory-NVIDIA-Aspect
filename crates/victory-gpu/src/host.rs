@@ -174,6 +174,131 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// The PC's physical memory in bytes, from `GlobalMemoryStatusEx` (asked
+/// once).
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+        ok.then_some(m.ullTotalPhys)
+    })
+}
+
+/// `VICTORY_KEEP_RAM_GB=<n>` (off): the process keeps at least `n` GB of
+/// its memory in the PC's memory (a hard minimum working set). On a PC with
+/// 32 GB, Windows paged the world out from under the title and frames fell
+/// from 22 to 5-10 a second until it was paged back in; with 14 it stayed
+/// at 21-23 GB in memory and those episodes stopped (the research report on
+/// trustno1-coder/VIctory-NVIDIA, its pull request 568). It saves no
+/// memory: other programs are paged out instead, so leave room for them.
+/// At most three quarters of the PC's memory is asked for; if Windows
+/// refuses, that is said and the run goes on.
+fn keep_ram() {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Some(gb) = std::env::var("VICTORY_KEEP_RAM_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|gb| *gb > 0.0)
+    else {
+        return;
+    };
+    let total = total_physical_ram().unwrap_or(0);
+    let asked = (gb * (1u64 << 30) as f64) as u64;
+    let most = total / 4 * 3;
+    let min = asked.min(most);
+    if min == 0 {
+        return;
+    }
+    // SAFETY: our own process's pseudo-handle; plain sizes.
+    let ok = unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            min as usize,
+            total.max(min) as usize,
+            QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        )
+    } != 0;
+    if ok {
+        tracing::info!(
+            kept_mb = min >> 20,
+            asked_mb = asked >> 20,
+            "the process keeps at least this much in the PC's memory (VICTORY_KEEP_RAM_GB)"
+        );
+    } else {
+        tracing::warn!(
+            kept_mb = min >> 20,
+            error = %std::io::Error::last_os_error(),
+            "Windows refused the minimum working set (VICTORY_KEEP_RAM_GB): the run goes on without it"
+        );
+    }
+}
+
+/// Whether the PC's memory the card may share is small (under 10 GiB: a PC
+/// with less than about 20 GB) and the card has memory the CPU maps
+/// (`VICTORY_SMALL_SHARED=1` or `0` decides instead). On such PCs the shared
+/// segment, not the PC's memory, is what runs out first: a 16 GB PC's
+/// filled within a minute of the world and the run died (0x8007000E). With
+/// windows of title memory (and send memory) in card memory the CPU maps, the
+/// research report on trustno1-coder/VIctory-NVIDIA (its pull requests 6 and
+/// 293) saw a 16 GB PC with a 4070 Ti SUPER go from out of memory to 3.0-3.8
+/// GB of shared memory in use. Decided once the device is made, and logged.
+pub(crate) fn small_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let forced = match std::env::var("VICTORY_SMALL_SHARED").as_deref().map(str::trim) {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    };
+    // (Asked before the device is made: not decided yet.)
+    let Some(host) = host() else { return forced.unwrap_or(false) };
+    *ON.get_or_init(|| {
+        let shared = host.video_memory_groups().map_or(0, |[_, shared]| shared[0]);
+        let small = forced.unwrap_or_else(|| shared > 0 && shared < 10 << 30 && host.mapped_card_memory());
+        tracing::info!(
+            small,
+            shared_budget_mb = shared >> 20,
+            "the PC's memory the card shares (VICTORY_SMALL_SHARED): when small, windows of title memory go to card \
+             memory the CPU maps unless VICTORY_WINDOWS_BAR_MB says otherwise"
+        );
+        small
+    })
+}
+
+/// Whether the PC has 32 GB of memory or less (`VICTORY_LIMITED_RAM=1` or
+/// `0` decides instead): the 18-25 GB the layer and the title commit
+/// in the world leave such a PC little room, and memory kept for reuse goes
+/// sooner. (After the research report on trustno1-coder/VIctory-NVIDIA,
+/// whose `limited_host_ram` keeps 128 MiB of spare scratch there instead of
+/// 1 GiB.) The line is a little above 32 GiB: Windows reports somewhat less
+/// than what is fitted.
+pub(crate) fn limited_ram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let limited = match std::env::var("VICTORY_LIMITED_RAM").as_deref().map(str::trim) {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => total_physical_ram().is_some_and(|total| total <= 33 << 30),
+        };
+        tracing::info!(
+            limited,
+            total_mb = total_physical_ram().unwrap_or(0) >> 20,
+            "the PC's memory (VICTORY_LIMITED_RAM): with 32 GB or less, less is kept for reuse"
+        );
+        limited
+    })
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -398,7 +523,8 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// 85 % of the card's budget, windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
 /// scratch chunks (past the first 128 MiB, for a minute that no list asks
-/// for them: [`scratch_spare_ms`]).
+/// for them: [`scratch_spare_ms`]; 128 MiB on PCs with 32 GB or less,
+/// [`limited_ram`]).
 pub(crate) fn keep_freed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
@@ -991,6 +1117,8 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         tracing::info!(allocator = crate::heap::name(), "the runtime's heap");
+        keep_ram();
+        crate::pagefile::warn_if_small();
         console_title("victory: making the host device");
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
@@ -1311,13 +1439,146 @@ mod tests {
     }
 }
 
+/// How old a host list's command allocator may grow before a reset makes
+/// it again, in ms (`VICTORY_ALLOCATOR_TRIM_S`, 30; 0: never, as before).
+/// An allocator's reset keeps every byte it ever took: it is as large as
+/// the largest recording it ever held. Pooled host lists record whatever
+/// title list comes next, so in time each held the largest one's room
+/// (findings: lists' allocators 9 GB of an AMD PC's 40-46 GB; upstream of
+/// trustno1-coder/VIctory-NVIDIA, 1,600 allocators held about 2.3 GB). Made
+/// again, it holds what the last 30 s of recordings needed.
+fn allocator_trim_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30) * 1000
+    })
+}
+
+/// Allocators made again by [`trim_allocator`] since the start.
+pub(crate) static ALLOCATORS_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// At a host list's reset (every submission of it has run): its allocator,
+/// made again if it is [`allocator_trim_ms`] old. The old one is retired,
+/// not dropped, in case a submission still names it. Whether it was its
+/// time (the list's other kept memory is looked at then too).
+fn trim_allocator(allocator: &mut (ID3D12CommandAllocator, u64)) -> bool {
+    let ms = allocator_trim_ms();
+    let now = now_ms();
+    if ms == 0 || now.saturating_sub(allocator.1) < ms {
+        return false;
+    }
+    let Some(host) = host() else { return false };
+    // SAFETY: plain object creation.
+    let made: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    match made {
+        Ok(new) => {
+            retire(std::mem::replace(&mut allocator.0, new));
+            allocator.1 = now;
+            ALLOCATORS_TRIMMED.fetch_add(1, Ordering::Relaxed);
+        }
+        // Kept, and tried again at the next reset.
+        Err(_) => allocator.1 = now,
+    }
+    true
+}
+
+/// Indirect-argument buffers let go by [`HostList::trim_indirect`] since the
+/// start, and their bytes.
+pub(crate) static INDIRECT_TRIMMED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A host list's indirect-work budget ([`HostList::budget`]): 256 bytes of
+/// a shared slab of memory the CPU maps. Each budget was a buffer of its
+/// own, and a committed buffer takes 64 KiB: some 600 of them, 37 MB, for
+/// 150 KB of words (the research report on trustno1-coder/VIctory-NVIDIA:
+/// its memory stack's `VICTORY_BUDGET_PACK`). `VICTORY_BUDGET_PACK=0`: a
+/// buffer each, as before.
+///
+/// Host lists all run on the one drawing queue, and a budget's slab is only
+/// ever written by the card one way per run (the copy at each list's close
+/// with [`card_budget`], else the clamp's atomics), each list its own 256
+/// bytes. A slot goes back to its slab when its list is dropped, after its
+/// runs, as its own buffer was freed then.
+struct BudgetSlot {
+    buffer: ID3D12Resource,
+    offset: u64,
+    /// The mapping of the slot's first byte.
+    data: usize,
+    /// Its slab in [`BUDGET_SLABS`] and its place there (`None`: a buffer
+    /// of its own).
+    slab: Option<(usize, u32)>,
+}
+
+/// Slots in a slab.
+const BUDGET_SLOTS: u32 = 256;
+/// A slot's bytes.
+const BUDGET_BYTES: u64 = 256;
+
+/// The budget slabs: buffer, mapping, free slots.
+static BUDGET_SLABS: Mutex<Vec<(ID3D12Resource, usize, Vec<u32>)>> = Mutex::new(Vec::new());
+
+// SAFETY: D3D12 objects are free-threaded; the mappings are persistent and
+// each slot is written by its own list only.
+unsafe impl Send for BudgetSlot {}
+// SAFETY: as above.
+unsafe impl Sync for BudgetSlot {}
+
+fn budget_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_none_or(|v| v != "0"))
+}
+
+impl BudgetSlot {
+    /// A free slot, from a slab with one or a new slab (`packed`), or a
+    /// buffer of its own.
+    fn take(packed: bool) -> Option<BudgetSlot> {
+        let host = host()?;
+        if !packed || !budget_pack() {
+            let (buffer, data) = host.shared_buffer(BUDGET_BYTES)?;
+            return Some(BudgetSlot { buffer, offset: 0, data: data as usize, slab: None });
+        }
+        let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match slabs.iter().position(|(_, _, free)| !free.is_empty()) {
+            Some(at) => at,
+            None => {
+                let (buffer, data) = host.shared_buffer(u64::from(BUDGET_SLOTS) * BUDGET_BYTES)?;
+                name(&buffer, || "indirect budgets".to_owned());
+                slabs.push((buffer, data as usize, (0..BUDGET_SLOTS).rev().collect()));
+                slabs.len() - 1
+            }
+        };
+        let (buffer, data, free) = &mut slabs[at];
+        let place = free.pop()?;
+        let offset = u64::from(place) * BUDGET_BYTES;
+        let slot = *data + offset as usize;
+        // SAFETY: the slot's bytes of a live mapping, which no list uses now
+        // (its last one was dropped after its runs).
+        unsafe { std::ptr::write_bytes(slot as *mut u8, 0, BUDGET_BYTES as usize) };
+        Some(BudgetSlot { buffer: buffer.clone(), offset, data: slot, slab: Some((at, place)) })
+    }
+}
+
+impl Drop for BudgetSlot {
+    fn drop(&mut self) {
+        if let Some((at, place)) = self.slab {
+            // The next list zeroes the words before its first use.
+            BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner())[at].2.push(place);
+        }
+    }
+}
+
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its allocator, and when it was made ([`now_ms`]): one made again at a
+    /// reset once it is [`allocator_trim_ms`] old.
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    /// Whether the allocator took a recording since it was made
+    /// ([`HostList::trim_idle`] makes one again only then).
+    allocator_used: std::sync::atomic::AtomicBool,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1344,8 +1605,9 @@ pub(crate) struct HostList {
     indirects: indirects::Shared,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// it what the clamp notes about mesh records. In memory the CPU maps:
+    /// 256 bytes of a shared slab ([`BudgetSlot`]).
+    budget: OnceLock<Option<BudgetSlot>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -1353,9 +1615,15 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// The most bytes of `indirect_args` asked for since the last trim
+    /// ([`HostList::trim_indirect`]).
+    indirect_asked: std::sync::atomic::AtomicU64,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// The most of `batch_args`' buffers a recording used since the last
+    /// trim ([`HostList::trim_indirect`]).
+    batches_used: std::sync::atomic::AtomicUsize,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -2022,8 +2290,15 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
-/// The same with [`keep_freed`].
+/// The same with [`keep_freed`], on a PC with more than 32 GB
+/// ([`limited_ram`]).
 const SPARE_KEPT: u64 = 1 << 30;
+
+/// The most bytes of spare chunks kept: [`SPARE_KEPT`] with [`keep_freed`]
+/// on a PC with room, else [`SPARE_MOST`].
+fn spare_most() -> u64 {
+    if keep_freed() && !limited_ram() { SPARE_KEPT } else { SPARE_MOST }
+}
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2058,15 +2333,24 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back. `now` is when ([`now_ms`]).
-    fn give(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
-        if self.bytes + size > most {
-            return Some(thing);
+    /// Keeps `thing` (`size` bytes); `now` is when ([`now_ms`]). What does
+    /// not fit under `most` comes back for the caller to let go: with
+    /// `evict`, the oldest things kept, as many as make room (the newest,
+    /// of the sizes asked for now, stay); without, or if `thing` alone is
+    /// past `most`, `thing` itself.
+    fn give(&mut self, thing: T, size: u64, most: u64, now: u64, evict: bool) -> Vec<(T, u64)> {
+        if size > most || (!evict && self.bytes + size > most) {
+            return vec![(thing, size)];
+        }
+        let mut out = Vec::new();
+        while self.bytes + size > most {
+            let (old, old_size, _) = self.kept.remove(0);
+            self.bytes -= old_size;
+            out.push((old, old_size));
         }
         self.bytes += size;
         self.kept.push((thing, size, now));
-        None
+        out
     }
 
     /// The things kept past the first `keep` bytes that were given `ms` or
@@ -2102,12 +2386,33 @@ fn scratch_spare_ms() -> u64 {
     })
 }
 
+/// Lets go of all spare send memory ([`send::let_go_spare`]).
+pub(crate) fn let_go_spare_sends() -> u64 {
+    send::let_go_spare()
+}
+
+/// Lets go of every spare scratch chunk, for a commit the system refused
+/// ([`crate::free_spare_memory`]); the bytes let go.
+pub(crate) fn let_go_spare_chunks() -> u64 {
+    let gone = SPARE.lock().unwrap_or_else(|e| e.into_inner()).stale(0, 0, now_ms());
+    let bytes: u64 = gone.iter().map(|(_, size)| size).sum();
+    for (_, size) in &gone {
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(*size, Ordering::Relaxed);
+        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(*size, Ordering::Relaxed);
+    }
+    // Freed outside the lock.
+    drop(gone);
+    bytes
+}
+
 /// Lets go of the scratch chunks past [`SPARE_MOST`] that waited longer
 /// than [`scratch_spare_ms`] ([`SPARE`]). Called by the once-a-second sweep.
 fn let_go_stale_chunks() {
     let ms = scratch_spare_ms();
-    if ms == 0 || !keep_freed() {
-        // (Without `keep_freed` no more than `SPARE_MOST` is kept.)
+    if ms == 0 || spare_most() <= SPARE_MOST {
+        // (No more than `SPARE_MOST` is kept.)
         return;
     }
     let gone = SPARE.lock().unwrap_or_else(|e| e.into_inner()).stale(SPARE_MOST, ms, now_ms());
@@ -2128,24 +2433,50 @@ fn let_go_stale_chunks() {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// Whether a full [`SPARE`] lets go of its oldest chunks for one given back
+/// (on by default; `VICTORY_SCRATCH_EVICT=0`: the one given back is let go,
+/// as before). Refused, the chunk a list just gave back was freed while the
+/// oldest stayed: once the pool was full of chunks of a size nobody asked
+/// for any more, every chunk a list asked for was a new upload buffer (the
+/// research report on trustno1-coder/VIctory-NVIDIA, its pull request 973:
+/// 415 MB/s of new buffers to none, 7.5 to 14.1 fps on a PC under memory
+/// pressure). The oldest is also the one least likely to be read by a
+/// shader that runs past its view (`keep_freed`).
+fn scratch_evicts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_EVICT").is_none_or(|v| v != "0"))
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+/// A list's small first chunk ([`SCRATCH_FIRST`]) may be a kept chunk of
+/// the full size when no small one is kept: no new buffer is made for it.
+fn take_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    if scratch_pool() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = match spare.take(size) {
+            Some(chunk) => Some((chunk, size)),
+            None if size == SCRATCH_FIRST => spare.take(SCRATCH_CHUNK).map(|c| (c, SCRATCH_CHUNK)),
+            None => None,
+        };
+        drop(spare);
+        if let Some((chunk, size)) = taken {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some((chunk, size));
+        }
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
-        buffer,
-        data: data as usize,
-    })
+    Some((
+        Chunk {
+            buffer,
+            data: data as usize,
+        },
+        size,
+    ))
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -2159,28 +2490,36 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let now = now_ms();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let most = spare_most();
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                spare.give(chunk, size, if keep_freed() { SPARE_KEPT } else { SPARE_MOST }, now)
-            } else {
-                Some(chunk)
-            };
-            match back {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
+            if !scratch_pool() {
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                freed.push(chunk);
+                continue;
+            }
+            // Kept: counted as spare; what comes back (this one or older
+            // ones) is spare no more, and alive no more.
+            ALIVE[3].fetch_add(1, Ordering::Relaxed);
+            ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            for (gone, gone_size) in spare.give(chunk, size, most, now, scratch_evicts()) {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(gone_size, Ordering::Relaxed);
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(gone_size, Ordering::Relaxed);
+                freed.push(gone);
             }
         }
     }
     // Freed outside the lock.
     drop(freed);
 }
+
+/// Lists for copies in the card's memory kept however long they wait
+/// ([`Host::card_done`]).
+const CARD_LISTS_KEPT: usize = 8;
+/// How long past those the others may wait, in ms.
+const CARD_LISTS_IDLE_MS: u64 = 30_000;
 
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
@@ -2189,10 +2528,10 @@ struct CardWork {
     /// goes to their card side. Those not in use: a plan takes one and
     /// gives it back when its submission has run (`Host::card_done`), so
     /// that submissions sent ahead ([`late`]) each have their own.
-    sync: Vec<Prelude>,
+    sync: Vec<(Prelude, u64)>,
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
-    check: Vec<Prelude>,
+    check: Vec<(Prelude, u64)>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -4369,7 +4708,8 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, now_ms())),
+                allocator_used: std::sync::atomic::AtomicBool::new(false),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -4382,7 +4722,9 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                indirect_asked: std::sync::atomic::AtomicU64::new(0),
                 batch_args: Mutex::default(),
+                batches_used: std::sync::atomic::AtomicUsize::new(0),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
@@ -4498,8 +4840,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
             Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
+                sync: vec![(list()?, now_ms())],
+                check: vec![(list()?, now_ms())],
                 fetch: list()?,
                 root,
                 pso,
@@ -4575,7 +4917,7 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+            let Some(sync) = work.sync.pop().map(|(l, _)| l).or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
@@ -4731,7 +5073,7 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+            let Some(check) = work.check.pop().map(|(l, _)| l).or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -4806,8 +5148,24 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        let now = now_ms();
         for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+            if check { work.check.push((list, now)) } else { work.sync.push((list, now)) }
+        }
+        // Lists are taken last given first: those at the bottom waited the
+        // longest. Past [`CARD_LISTS_KEPT`], those that waited
+        // [`CARD_LISTS_IDLE_MS`] go (each with its allocator, as large as
+        // the largest recording it took). The pools grew to the most plans
+        // ever in the air at once (up to one a flight) and stayed so.
+        for pool in [&mut work.sync, &mut work.check] {
+            let old = pool
+                .iter()
+                .take(pool.len().saturating_sub(CARD_LISTS_KEPT))
+                .take_while(|(_, at)| now.saturating_sub(*at) >= CARD_LISTS_IDLE_MS)
+                .count();
+            for (list, _) in pool.drain(..old) {
+                retire(list);
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -6599,12 +6957,21 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // (A full reset: the allocator holds a recording.)
+        let made = allocator.0.as_raw();
+        if trim_allocator(&mut allocator) {
+            self.trim_indirect();
+        }
+        self.allocator_used.store(allocator.0.as_raw() == made, Ordering::Relaxed);
         // SAFETY: the list is not executing.
         let reset = unsafe {
-            self.allocator
+            allocator
+                .0
                 .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+                .and_then(|()| self.list.Reset(&allocator.0, None))
         };
+        drop(allocator);
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -7247,7 +7614,7 @@ impl HostList {
                 SCRATCH_CHUNK
             };
             let chunk = take_chunk(host, size)?;
-            s.chunks.push((chunk, size));
+            s.chunks.push(chunk);
             s.used = 0;
         }
         let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
@@ -7266,18 +7633,18 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        // A slab's slots are written by the card one way only: copies at the
+        // lists' close where lists have a card budget, the clamp's atomics
+        // where none has. A list without one where the others have one
+        // (its card budget could not be made) has a buffer of its own.
+        let packed = card.is_some() || !card_budget();
+        let slot = self.budget.get_or_init(|| BudgetSlot::take(packed)).as_ref()?;
+        let (buffer, data) = (&slot.buffer, slot.data);
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
+            let at = data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
@@ -7303,7 +7670,10 @@ impl HostList {
             }
         }
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(match card {
+            Some(card) => unsafe { card.GetGPUVirtualAddress() },
+            None => unsafe { buffer.GetGPUVirtualAddress() + slot.offset },
+        })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -7355,11 +7725,10 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let (Some(Some(card)), Some(Some(slot))) = (self.card_budget.get(), self.budget.get()) else {
             return;
         };
+        let (mapped, at) = (&slot.buffer, slot.offset);
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -7368,7 +7737,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, at + 4, card, 4, 16);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -7383,6 +7752,7 @@ impl HostList {
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
+        self.indirect_asked.fetch_max(needed, Ordering::Relaxed);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
@@ -7404,6 +7774,90 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// An idle host list of the pool (reset after its submissions ran, open,
+    /// nothing recorded since): its allocator made again if it is
+    /// [`allocator_trim_ms`] old, and its other kept memory looked at
+    /// ([`HostList::trim_indirect`]). A list going idle kept what its
+    /// recordings since the last trim took, for as long as it waited (the
+    /// pool keeps 256 however long). The list is closed and reset onto the
+    /// new allocator; the old one is retired.
+    ///
+    /// Only an allocator that took a recording since it was made: one made
+    /// for a list that has waited since holds nothing. Whether the list is
+    /// still fit for the pool (`false`: open on no allocator, to be let go).
+    pub(crate) fn trim_idle(&self) -> bool {
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = allocator_trim_ms();
+        let now = now_ms();
+        if ms == 0 || now.saturating_sub(allocator.1) < ms || !self.allocator_used.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Some(host) = host() else { return true };
+        let mut fit = true;
+        // SAFETY: plain object creation; the list is idle (open, empty), and
+        // its old allocator's last list has run.
+        let swapped = unsafe {
+            host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT).and_then(|new| {
+                self.list.Close()?;
+                match self.list.Reset(&new, None) {
+                    Ok(()) => Ok(new),
+                    Err(e) => {
+                        // Back onto the old one: the list stays usable.
+                        if self.list.Reset(&allocator.0, None).is_err() {
+                            fit = false;
+                        }
+                        Err(e)
+                    }
+                }
+            })
+        };
+        allocator.1 = now;
+        if let Ok(new) = swapped {
+            retire(std::mem::replace(&mut allocator.0, new));
+            self.allocator_used.store(false, Ordering::Relaxed);
+            ALLOCATORS_TRIMMED.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(allocator);
+        self.trim_indirect();
+        fit
+    }
+
+    /// At a reset where the allocator was made again ([`trim_allocator`],
+    /// every 30 s): the list's buffer for clamped indirect arguments goes if
+    /// its recordings since the last such reset asked for less than a
+    /// quarter of it, or none. It only ever doubled, to the largest batch
+    /// any recording of the list clamped, and pooled host lists record
+    /// whatever title list comes next: in time each held the largest one's
+    /// room, in the card's memory. The next execution makes one of the size
+    /// it needs. Called with every submission of the list run; the buffer is
+    /// retired, not dropped.
+    ///
+    /// The same for the buffers of batched records (64 KiB each, as many as
+    /// the most batches one recording made): past the most a recording since
+    /// then used, they go.
+    fn trim_indirect(&self) {
+        let used = self.batches_used.swap(0, Ordering::Relaxed);
+        let gone: Vec<ID3D12Resource> = {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            if args.0.len() > used { args.0.split_off(used) } else { Vec::new() }
+        };
+        for buffer in gone {
+            INDIRECT_TRIMMED[0].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: a live buffer.
+            INDIRECT_TRIMMED[1].fetch_add(unsafe { buffer.GetDesc() }.Width, Ordering::Relaxed);
+            retire_resource(buffer);
+        }
+        let asked = self.indirect_asked.swap(0, Ordering::Relaxed);
+        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(_, cap)| asked.saturating_mul(4) < *cap) {
+            if let Some((buffer, cap)) = slot.take() {
+                INDIRECT_TRIMMED[0].fetch_add(1, Ordering::Relaxed);
+                INDIRECT_TRIMMED[1].fetch_add(cap, Ordering::Relaxed);
+                retire_resource(buffer);
+            }
+        }
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
@@ -7432,6 +7886,7 @@ impl HostList {
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        self.batches_used.fetch_max(used, Ordering::Relaxed);
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
@@ -10231,12 +10686,12 @@ mod spare {
     fn kept_things_come_back_by_size_within_the_limit() {
         let mut spare: Spare<u32> = Spare::new();
         assert_eq!(spare.take(4), None);
-        assert_eq!(spare.give(1, 4, 10, 0), None);
-        assert_eq!(spare.give(2, 1, 10, 0), None);
-        assert_eq!(spare.give(3, 4, 10, 0), None);
+        assert_eq!(spare.give(1, 4, 10, 0, false), vec![]);
+        assert_eq!(spare.give(2, 1, 10, 0, false), vec![]);
+        assert_eq!(spare.give(3, 4, 10, 0, false), vec![]);
         assert_eq!(spare.bytes, 9);
         // Past the limit: handed back, nothing changes.
-        assert_eq!(spare.give(4, 4, 10, 0), Some(4));
+        assert_eq!(spare.give(4, 4, 10, 0, false), vec![(4, 4)]);
         assert_eq!(spare.bytes, 9);
         assert_eq!(spare.take(2), None, "no thing of that size");
         assert_eq!(spare.take(4), Some(3));
@@ -10252,9 +10707,9 @@ mod spare {
     #[test]
     fn stale_things_past_the_floor_go_oldest_first() {
         let mut spare: Spare<u32> = Spare::new();
-        assert_eq!(spare.give(1, 4, 100, 0), None);
-        assert_eq!(spare.give(2, 4, 100, 10), None);
-        assert_eq!(spare.give(3, 4, 100, 50), None);
+        assert_eq!(spare.give(1, 4, 100, 0, false), vec![]);
+        assert_eq!(spare.give(2, 4, 100, 10, false), vec![]);
+        assert_eq!(spare.give(3, 4, 100, 50, false), vec![]);
         // Nothing is old enough yet.
         assert!(spare.stale(0, 60, 59).is_empty());
         // 1 and 2 are; with 4 bytes kept anyway, both go.
@@ -10264,10 +10719,28 @@ mod spare {
         assert!(spare.stale(4, 60, 1_000).is_empty());
         // Taken and given again: young again.
         assert_eq!(spare.take(4), Some(3));
-        assert_eq!(spare.give(3, 4, 100, 1_000), None);
+        assert_eq!(spare.give(3, 4, 100, 1_000, false), vec![]);
         assert!(spare.stale(0, 60, 1_050).is_empty());
         assert_eq!(spare.stale(0, 60, 1_060), vec![(3, 4)]);
         assert_eq!(spare.bytes, 0);
+    }
+
+    /// Full, a pool that evicts keeps the thing given back and lets go of
+    /// the oldest, as many as make room; one past the limit alone comes
+    /// back.
+    #[test]
+    fn a_full_pool_lets_go_of_its_oldest() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.give(1, 1, 10, 0, true), vec![]);
+        assert_eq!(spare.give(2, 4, 10, 1, true), vec![]);
+        assert_eq!(spare.give(3, 4, 10, 2, true), vec![]);
+        // 9 kept: a 4 needs 1 and 2 gone (5 bytes) to fit.
+        assert_eq!(spare.give(4, 4, 10, 3, true), vec![(1, 1), (2, 4)]);
+        assert_eq!(spare.bytes, 8);
+        assert_eq!(spare.give(5, 11, 10, 4, true), vec![(5, 11)]);
+        assert_eq!(spare.bytes, 8);
+        assert_eq!(spare.take(4), Some(4));
+        assert_eq!(spare.take(4), Some(3));
     }
 }
 
