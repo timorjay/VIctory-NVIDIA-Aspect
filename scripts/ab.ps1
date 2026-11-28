@@ -87,6 +87,7 @@ function Get-Build([string]$ref, [string]$label) {
             if (Test-Path -LiteralPath $sdk) { Copy-Item -LiteralPath $sdk -Destination $t -Recurse -Force }
         }
         Write-Host "Building $ref ($short) in $targetDir..."
+        Write-Progress -Id 1 -Activity 'A/B' -Status "building $short (a minute or two, once)" -PercentComplete -1
         Push-Location -LiteralPath $dir
         $keptTarget = $env:CARGO_TARGET_DIR; $env:CARGO_TARGET_DIR = $targetDir
         try { & cargo build --locked --profile diag -p victory --features diagnostics; if ($LASTEXITCODE) { throw "the build of $short failed" } }
@@ -111,6 +112,7 @@ foreach ($b in $builds) { if ($b.Settings.Count) { $b.Name += " [$(Format-Settin
 foreach ($b in $builds) {
     if (-not (Test-Path -LiteralPath $b.Cache)) {
         Write-Host "A copy of your cache for $($b.Name) at $($b.Cache) (once)"
+        Write-Progress -Id 1 -Activity 'A/B' -Status "copying your cache for $($b.Name) (once)" -PercentComplete -1
         & robocopy $userCache $b.Cache /E /MT:8 /NFL /NDL /NJH /NJS /NP | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "copying the cache failed ($LASTEXITCODE)" }
     }
@@ -143,6 +145,7 @@ if (-not $NoWarm) {
     foreach ($b in $builds) {
         if (Test-Path -LiteralPath (Join-Path $b.Cache 'pipelines\known-pipelines.bin')) {
             Write-Host "Making $($b.Name)'s known pipelines ahead (victory warm --used)"
+            Write-Progress -Id 1 -Activity 'A/B' -Status "making $($b.Name)'s known pipelines ahead (a few minutes after a shader change)" -PercentComplete -1
             $launcher = Join-Path $b.Dir 'scripts\play-nvidia.ps1'
             $kept = $env:VICTORY_CACHE_DIR; $env:VICTORY_CACHE_DIR = $b.Cache
             try {
@@ -155,6 +158,7 @@ if (-not $NoWarm) {
                 if ((Get-Command $launcher).Parameters.ContainsKey('Warm')) { & $launcher @w *> (Join-Path $Out "warm-$($b.Label).log") }
             } finally { $ErrorActionPreference = 'Stop'; if ($null -eq $kept) { Remove-Item Env:VICTORY_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:VICTORY_CACHE_DIR = $kept } }
         }
+        Write-Progress -Id 1 -Activity 'A/B' -Status "warm-up run of $($b.Name)" -PercentComplete -1
         $null = Invoke-Run $b "warm-$($b.Label)" 10 1800
     }
 }
@@ -176,6 +180,7 @@ $decided = $null
 for ($p = 1; $p -le $MaxPairs; $p++) {
     $order = if ($p % 2) { 0, 1 } else { 1, 0 }
     $got = @{}
+    Write-Progress -Id 1 -Activity 'A/B' -Status ("pair {0} of at most {1}" -f $p, $MaxPairs) -PercentComplete ([math]::Min(99, 100 * ($p - 1) / $MaxPairs))
     foreach ($i in $order) { $r = Invoke-Run $builds[$i] ("p{0}-{1}" -f $p, $builds[$i].Label) $Seconds 300; $runs.Add($r); $got[$builds[$i].Label] = $r }
     if ((Test-Good $got.old) -and (Test-Good $got.new)) { $pairs.Add([pscustomobject]@{ Old = $got.old.Summary; New = $got.new.Summary }) }
     if ($pairs.Count -ge $MinPairs) {
@@ -184,6 +189,7 @@ for ($p = 1; $p -le $MaxPairs; $p++) {
     }
 }
 
+Write-Progress -Id 1 -Activity 'A/B' -Completed
 # The report.
 function Get-Med($xs) { $s = @($xs | Where-Object { $null -ne $_ } | Sort-Object); if (-not $s.Count) { return $null }; $s[[int][math]::Floor(($s.Count - 1) / 2)] }
 function F($v, [string]$fmt = '0.0') { if ($null -eq $v) { '-' } else { ([double]$v).ToString($fmt, $c) } }

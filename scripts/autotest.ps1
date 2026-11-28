@@ -171,6 +171,15 @@ try {
                 else { Write-Host ("Ready {0:0} s after the world (no pipeline left to make); measuring for {1} s" -f ($readyAt - $worldAt), $Seconds) }
             }
         }
+        # Where the run is, as a progress bar (id 2: scripts\ab.ps1's own is id 1).
+        $q = if ($lastQueues.Count) { $lastQueues[$lastQueues.Count - 1] } else { 0 }
+        if (-not $worldAt) {
+            Write-Progress -Id 2 -Activity 'autotest' -Status ("waiting for the world: {0:0} s of {1}" -f $elapsed, $Timeout) -PercentComplete ([math]::Min(99, 100 * $elapsed / $Timeout))
+        } elseif (-not $readyAt) {
+            Write-Progress -Id 2 -Activity 'autotest' -Status ("the world is shown; {0} pipelines still being made" -f $q) -PercentComplete -1
+        } else {
+            Write-Progress -Id 2 -Activity 'autotest' -Status ("measuring: {0:0} s of {1}" -f ($elapsed - $readyAt), $Seconds) -PercentComplete ([math]::Min(99, 100 * ($elapsed - $readyAt) / $Seconds))
+        }
         if ($readyAt -and $elapsed -ge $readyAt + $Seconds) {
             # One more frame after the measuring (the late picture), then done.
             if ($Captures) { New-Item -ItemType File -Force -Path $trigger | Out-Null; Start-Sleep -Seconds 3 }
@@ -178,6 +187,7 @@ try {
         }
     }
 } finally {
+    Write-Progress -Id 2 -Activity 'autotest' -Completed
     if ($reader) { $reader.Dispose() }
     # Ends the title (it does not end by itself) as its close button does (WM_SYSCOMMAND SC_CLOSE: the runtime
     # suspends the title as the console would and saves its pipeline library on the way out; a plain WM_CLOSE is
