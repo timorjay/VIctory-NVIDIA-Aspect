@@ -288,6 +288,8 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     }
                 }
                 drop(r);
+                // (Seen at every round: `VICTORY_AB` may switch it.)
+                crate::cores::helper_priority_now();
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
                     Over

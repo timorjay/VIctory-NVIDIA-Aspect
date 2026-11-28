@@ -3876,7 +3876,12 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                // The submitting thread may wait for these landings
+                // (`relay_wait`; `VICTORY_HELPER_PRIORITY`).
+                crate::cores::helper_priority_now();
+                host.relay_land(items, &mut fetch)
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]

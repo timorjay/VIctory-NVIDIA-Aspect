@@ -101,8 +101,12 @@ fn give(job: Job) -> Result<(), Job> {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
         match std::thread::Builder::new().name("victory-flush-beside".into()).spawn(move || {
             crate::cores::keep_on_fast_cores("victory-flush-beside");
-            // (Each job catches its own panic: the thread outlives it.)
-            jobs.into_iter().for_each(|job| job());
+            // (Each job catches its own panic: the thread outlives it.) The
+            // submitting thread waits for each (`VICTORY_HELPER_PRIORITY`).
+            jobs.into_iter().for_each(|job| {
+                crate::cores::helper_priority_now();
+                job()
+            });
         }) {
             Ok(_) => Some(Mutex::new(send)),
             Err(e) => {
