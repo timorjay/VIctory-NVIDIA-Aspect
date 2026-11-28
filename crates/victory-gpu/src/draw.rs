@@ -1049,6 +1049,7 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
+        crate::host::warm::offer(self.heaps[0]);
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
