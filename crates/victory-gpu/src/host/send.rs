@@ -1005,8 +1005,10 @@ impl Own {
             // The masked pages, after the pairs: other words of the same
             // copies, so no barrier between. (Biskwit/VIctory-reloaded
             // 649f5df.)
-            if let Some(pass) = masked_pass(host)
-                && self.copies.iter().any(|c| c.masked.1 > 0)
+            // (Masked pages first: the pass is compiled at its first use,
+            // and with VICTORY_UNDER_MASKS off there are none.)
+            if self.copies.iter().any(|c| c.masked.1 > 0)
+                && let Some(pass) = masked_pass(host)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
