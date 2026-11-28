@@ -1,4 +1,4 @@
-# Starts the title on an NVIDIA card with the Series S settings measured on an RTX 5070 (about 18-22 fps, no device loss).
+# Starts the title on an NVIDIA card with the Series S settings measured on an RTX 5070 (1080p, about 18 fps, no device loss).
 #   scripts\play-nvidia.ps1 -Exe <path of your own copy's executable>
 # -NoSmoothMotion  run target\<build>\victory.exe itself. By default a copy named victory_sm.exe is started instead,
 #                  so a Smooth Motion profile set for that exe in the NVIDIA App applies every time.
@@ -6,8 +6,9 @@
 # -Quality         fewer stretched/jumping bodies, at about 13 fps instead of about 20
 # -RayTracing      keep the title's ray-tracing passes (off by default: see below)
 # -Resolution      the height the game renders at before the title's own upscaler: 2160, 1440, 1080, 720, 540 or 480.
-#                  Series S outputs 1080p (so up to 1080 there), Series X 2160p. Default: half the output (540 on S,
-#                  1080 on X). The play-S-*.ps1 and play-X-*.ps1 scripts next to this one call it with each.
+#                  Series S outputs 1080p (so up to 1080 there), Series X 2160p. Default: 1080 on both (on Series S
+#                  the full output, drawn 1079 lines high: see below; on Series X half the output). The play-S-*.ps1
+#                  and play-X-*.ps1 scripts next to this one call it with each.
 # -Adapter         on a PC with more than one card, the one to use: part of its name (-Adapter 5060) or its index
 #                  (-Adapter '#1'). Default: Windows' default card (the one the main display is on).
 # -Build           target\diag (the default, the build all measurements are of) or target\release
@@ -84,12 +85,17 @@ if ($Quality) {
 # The render scale is the rendered height over the output height (Series S 1080, Series X 2160).
 $outHeight = if ($SeriesX) { 2160 } else { 1080 }
 $console = if ($SeriesX) { 'X' } else { 'S' }
+if (-not $Resolution -and -not $SeriesX) { $Resolution = '1080' }
 if ($Resolution) {
     if ([int]$Resolution -gt $outHeight) {
         Write-Host "Series $console outputs ${outHeight}p: ${Resolution}p is above it."
         exit 1
     }
     $settings.VICTORY_RENDER_SCALE = ([int]$Resolution / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+    # Series S at its full output: drawn 1079 lines high (render scale 0.999), upscaled by the title's own upscaler.
+    # Drawn exactly 1080 high, the title takes a path that leaves infinities in a colour target, which the NaN scrub
+    # (below) makes black: thin railings turned black. One line short, the picture is right.
+    if (-not $SeriesX -and $Resolution -eq '1080') { $settings.VICTORY_RENDER_SCALE = '0.999' }
 }
 if ($Adapter) { $settings.VICTORY_ADAPTER = $Adapter }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
@@ -110,7 +116,13 @@ foreach ($k in $More.Keys) {
     $settings[$k] = if ($null -eq $v) { $null } else { [Convert]::ToString($v, [Globalization.CultureInfo]::InvariantCulture) }
 }
 $scale = [double]::Parse($settings.VICTORY_RENDER_SCALE, [Globalization.CultureInfo]::InvariantCulture)
-Write-Host "Series $console, rendering at $([int]($outHeight * $scale))p (render scale $($settings.VICTORY_RENDER_SCALE))"
+# Series S above its own render scales (the title's own go up to 0.667): its render-target pool and a second budget
+# at Series X's sizes, else the title runs out of the pool and stops at its breakpoint at the start (the old 1080p
+# crash; victory-loader hooks.rs). -More @{VICTORY_SERIES_S_POOLS=$null} turns that off.
+if (-not $SeriesX -and $scale -gt 0.6667 -and -not $settings.ContainsKey('VICTORY_SERIES_S_POOLS')) {
+    $settings.VICTORY_SERIES_S_POOLS = 'targets'
+}
+Write-Host "Series $console, rendering at $([int][math]::Round($outHeight * $scale))p (render scale $($settings.VICTORY_RENDER_SCALE))"
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
