@@ -68,8 +68,8 @@ thread_local! {
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
-    /// pass's own per frame.
-    static PASS_BUDGET: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    /// pass's own per frame, and whether it runs before a bake's draw.
+    static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -2103,9 +2103,9 @@ impl State {
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
-            (left, 2 << 30)
+            (left, 2 << 30, true)
         } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            (early_ms, 64 << 20, false)
         } else {
             return;
         };
@@ -2374,10 +2374,24 @@ impl State {
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
         let (span, bytes_at_most) = match PASS_BUDGET.get() {
-            Some((ms, bytes)) => {
+            Some((ms, bytes, _)) => {
                 (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
             }
             None => (span, per_frame),
+        };
+        // A frame's runs of the pass (its own and the early one, not those
+        // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
+        // ([`texspk_pass_ms`]).
+        let frame_pass = !baking && !PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let capped = texspk_pass_ms().filter(|_| frame_pass);
+        let span = match capped {
+            Some(cap) => {
+                if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+                }
+                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
+            }
+            None => span,
         };
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
@@ -2710,6 +2724,12 @@ impl State {
         }
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        if capped.is_some() {
+            PASS_FRAME_NANOS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if !served {
+                PASS_CAPPED.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -4648,6 +4668,63 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs
+/// of the pass over textures picked by index took ([`texspk_pass_ms`]).
+static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: runs of that pass, under [`texspk_pass_ms`], that left
+/// slots due for a later run.
+static PASS_CAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// [`PASS_CAPPED`], for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pass_capped() -> u64 {
+    PASS_CAPPED.load(Ordering::Relaxed)
+}
+
+/// The milliseconds a frame's runs of the pass over textures picked by index
+/// take together at most (`VICTORY_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or 0,
+/// the default: each run within `VICTORY_TEXTURE_STAGE_MS` alone, as before;
+/// with `VICTORY_AB` naming it, 8 or the variable's value, and none). The
+/// slots left wait for the next frame's runs, as those past a run's time do
+/// now; the runs before a bake keep their own budget.
+///
+/// Upstream trustno1-coder/VIctory-NVIDIA `texspk_pass_ms` (set to 8 by
+/// KyleS98/VIctory-Neo's launcher): the pass runs several times a frame (its
+/// own, and the early one at the frame's first draw), on a thread that records
+/// the frame; walking through the world it took 2.2-2.7 s of each 5 seconds
+/// in the stretches with frames over 50 ms. With 8 (RTX 4090, Ryzen 9
+/// 7950X3D, DLSS Quality, no frame cap, the walking route of the first boat
+/// mission) the mean went from 39.4 to 47.0 fps. What changes for the
+/// picture: in such a burst a texture picked by index may show a frame or
+/// more later (its slot shows what it showed until then). Check with
+/// captures of a streaming stretch before keeping it.
+fn texspk_pass_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXSPK_PASS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms.min(1000))
+    });
+    #[cfg(feature = "diagnostics")]
+    let ms = match crate::ab::pick("VICTORY_TEXSPK_PASS_MS") {
+        Some(true) => ms.or(Some(8)),
+        Some(false) => None,
+        None => ms,
+    };
+    ms
+}
+
+/// A run's time within the frame's cap of `cap_ms` milliseconds when the
+/// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
+fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
+    let cap = std::time::Duration::from_millis(cap_ms);
+    span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -4664,6 +4741,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn a_frames_pass_runs_share_the_texspk_cap() {
+        use super::pass_span_left;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // The first run of a frame: the run's own time, or the cap if less.
+        assert_eq!(pass_span_left(ms(16), 8, 0), ms(8));
+        assert_eq!(pass_span_left(ms(4), 8, 0), ms(4));
+        // Later runs: what the frame has left.
+        assert_eq!(pass_span_left(ms(16), 8, 5_000_000), ms(3));
+        // Spent: nothing (the run stops at its first slot).
+        assert_eq!(pass_span_left(ms(16), 8, 9_000_000), Duration::ZERO);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

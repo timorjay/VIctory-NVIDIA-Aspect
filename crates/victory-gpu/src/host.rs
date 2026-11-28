@@ -3549,6 +3549,66 @@ fn sync_after_ask() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_AFTER_ASK").is_none_or(|v| v != "0"))
 }
 
+/// Whether a submission sent ahead begins the round of the heaps' records
+/// (`crate::descriptor::begin_sync_heaps`) as soon as it holds the
+/// submission lock, before the steps done on the card are planned and
+/// flights are looked at (`VICTORY_HEAP_SYNC_FIRST=1`; off by default: after
+/// the write-watch asking, [`sync_after_ask`], as before; with `VICTORY_AB`
+/// naming it, on and off while the title runs).
+///
+/// Upstream trustno1-coder/VIctory-NVIDIA f1edd66 (`heap_sync_first`; set to
+/// 1 by KyleS98/VIctory-Neo's and Kemerd/VIctory-NVIDIA-RT's launchers): the
+/// submitting thread waited for those rounds at the end of its preparing,
+/// 2.7-5.8 ms a frame in its
+/// release run 233354, while the planning ahead of the round's start took
+/// 2-4 ms a frame. What changes: the round reads the heaps' pages earlier,
+/// by that planning's time. A record the title writes for this submission
+/// after submitting it (which the console's card could miss as well) is left
+/// to the next round; a submission that waited for flights to land begins
+/// another round after the wait, as the first saw title memory before they
+/// landed. Begun first, the round's own write-watch asking may meet this
+/// submission's ([`sync_after_ask`]'s reason): see "ranges held" among the
+/// lock waits on the frame line. Picture: check slots read through tables picked by
+/// index (`VICTORY_REFRESH_CHECK=1`, captures) before keeping it.
+fn heap_sync_first() -> bool {
+    crate::asked!("VICTORY_HEAP_SYNC_FIRST")
+}
+
+/// Since the last frame line, with [`heap_sync_first`]: submissions whose
+/// round of the heaps' records was begun first, and those that began
+/// another after a wait for flights.
+static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame line ([`split_line`]): the helpers' count, where they run and
+/// how they are woken, the heaps' records begun first, plans kept, the texture
+/// queue's lock left alone and the texture pass's frame cap.
+#[cfg(feature = "diagnostics")]
+fn threads_line(frames: f64) {
+    let (woken, threads, hot, chain, apart) = crate::shadow::helper_stats();
+    let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let marks = crate::descriptor::host::queue_not_taken();
+    tracing::info!(
+        "helpers per frame: {threads} kept (VICTORY_WIDE_THREADS), on processors {} (VICTORY_HELPER_CPUS), {:.1} wakes at a \
+         submission's start (VICTORY_PASSES_HOT {hot}), {:.1} wakes passed on by helpers (VICTORY_WIDE_CHAIN is {}), {:.1} times \
+         a helper left its caller's core (VICTORY_HELPER_OFF_SIBLING is {}); the heaps' records begun first {first:.1}, again \
+         after flights {again:.1} (VICTORY_HEAP_SYNC_FIRST is {}); {:.2} plans of the cut kept (VICTORY_PLAN_ONCE); the texture \
+         queue's lock left alone {:.0} times at table reads, {:.0} at slot records, {:.0} for stale slots (VICTORY_QUEUE_MARKS); \
+         {} texture passes cut short by the frame's cap so far (VICTORY_TEXSPK_PASS_MS)",
+        crate::cores::helper_cpus_now(),
+        woken[0] as f64 / frames,
+        woken[1] as f64 / frames,
+        if chain { "on" } else { "off" },
+        woken[2] as f64 / frames,
+        if apart { "on" } else { "off" },
+        if heap_sync_first() { "on" } else { "off" },
+        card_steps::plans_kept() as f64 / frames,
+        marks[0] as f64 / frames,
+        marks[1] as f64 / frames,
+        marks[2] as f64 / frames,
+        crate::draw::pass_capped(),
+    );
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
@@ -5533,6 +5593,8 @@ impl Host {
             return;
         }
         late_threads();
+        // A plan the cut keeps lives as long as this call (`VICTORY_PLAN_ONCE`).
+        let _plan = card_steps::PlanKept;
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             card_steps::cut_for(&runs)
@@ -5857,6 +5919,10 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // With [`heap_sync_first`]: the heaps' records begun now, beside the
+        // planning of steps done on the card and the look at flights.
+        let first_heaps = (late && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        let mut waited_for_flights = false;
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -5871,6 +5937,7 @@ impl Host {
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
+            waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -5888,7 +5955,22 @@ impl Host {
         // submission's one write-watch asking when that is made
         // ([`sync_after_ask`]).
         let late_sync = crate::watch::once() && sync_after_ask();
-        let mut heaps_synced = (!late_sync).then(crate::descriptor::begin_sync_heaps);
+        let mut heaps_synced = match first_heaps {
+            // Begun first ([`heap_sync_first`]), and no flight landed since.
+            Some(first) if !waited_for_flights => {
+                HEAP_SYNC_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                Some(first)
+            }
+            first => {
+                // Their landings wrote title memory after that round began:
+                // another, as before (the first is not waited for).
+                if let Some(first) = first {
+                    HEAP_SYNC_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                    std::mem::forget(first);
+                }
+                (!late_sync).then(crate::descriptor::begin_sync_heaps)
+            }
+        };
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -5924,6 +6006,9 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        // The helpers awake from here to the end (`VICTORY_PASSES_HOT`,
+        // `crate::shadow::hot`): their waking overlaps the asking.
+        let _hot = crate::shadow::hot();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -5955,7 +6040,7 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
-            if late_sync {
+            if late_sync && heaps_synced.is_none() {
                 heaps_synced = Some(crate::descriptor::begin_sync_heaps());
             }
             #[cfg(feature = "diagnostics")]
@@ -6050,7 +6135,12 @@ impl Host {
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
-        let declared = declared_writes(runs);
+        let declared = if batch.declares() {
+            crate::shadow::checks::count(crate::shadow::checks::Count::DeclaredTaken);
+            std::mem::take(&mut batch.declared)
+        } else {
+            declared_writes(runs)
+        };
         let mut card = self.card_before(&declared, &picked, flown);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -6176,6 +6266,8 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [lists];
+        // (Not awake while the card runs it.)
+        drop(_hot);
         submitting(2, runs.len());
         // The compare left for later (`card_rec`), before the lists go.
         if let Some(check) = card.as_mut().and_then(|c| c.check_later.take())
@@ -7797,6 +7889,8 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        // (And every submission's mark, `VICTORY_ASK_SHARED`.)
+                        crate::watch::wrote_unnoted();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -7812,9 +7906,20 @@ impl HostList {
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
                     batch.flush_one(shadow);
+                    if batch.declares() {
+                        batch.note_declared(shadow, *address, *len);
+                    }
+                    // A range an earlier list of the submission declared to
+                    // the copy, with no title write since: not again
+                    // ([`declare_across`]).
+                    let again = declare_across() && !batch.declared_since.insert((std::sync::Arc::as_ptr(shadow) as usize, *address, *len));
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
-                    shadow.writing(*address, *len);
+                    if again {
+                        crate::shadow::checks::count(crate::shadow::checks::Count::DeclaredAgain);
+                    } else {
+                        shadow.writing(*address, *len);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);
@@ -8011,6 +8116,8 @@ fn split_line(frames: f64) {
         e[3],
         e[4],
     );
+    crate::shadow::checks::line(frames);
+    crate::watch::hot_log(frames);
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
     let sends = sender::stats();
@@ -8038,6 +8145,7 @@ fn split_line(frames: f64) {
         sends[3] as f64 / 1e6 / frames,
         if sender::on() { "on" } else { "off" },
     );
+    threads_line(frames);
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused, {:.2} ms of it, {:.0} more answered from the placeholder list); {:.0} questions \
@@ -8166,6 +8274,24 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// With `VICTORY_NOTHING_NEW_BATCH`: the last copy [`Batch::add`] found in
+    /// `ahead` (key, from, to; key 0: none) and in `refreshes` (key, where):
+    /// most refreshes come several times on end (trustno1-coder/VIctory-NVIDIA
+    /// pull request 1278). `last_ahead` is let go at every change of `ahead`;
+    /// `last_index` is checked against `refreshes` at each use.
+    last_ahead: (usize, usize, usize),
+    last_index: (usize, usize),
+    /// Ranges declared written to copies since the submission's steps last
+    /// wrote title memory (copy, address, bytes): [`declare_across`].
+    declared_since: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// With [`batch_declared`] (decided at the submission's first use, kept
+    /// for the rest of it): the ranges its steps declare written, per copy, as
+    /// [`declared_writes`] finds them, each once; where each copy is in it;
+    /// those seen.
+    declares: Option<bool>,
+    declared: Vec<Declared>,
+    declared_at: ByCopy<usize>,
+    declared_all: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
 }
 
 thread_local! {
@@ -8404,6 +8530,72 @@ fn copy_overlap() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_OVERLAP").is_some_and(|v| v == "1"))
 }
 
+/// Whether a title copy among a submission's steps does only the pending
+/// refreshes that it writes (or that lie in another view of its pages), and
+/// forgets only those of the copies brought up to date ahead
+/// (`VICTORY_TITLE_RANGE=1`; off by default; also by `VICTORY_AB`). The
+/// others stay pending: the bytes of title memory outside the copy are as
+/// they were, so their refresh reads the same before the copy or after it.
+/// Where a page of the copy is shown at too many addresses to list, all of
+/// them are done, as before ([`Batch::title_written_range`]).
+///
+/// Every title copy flushed all pending refreshes: about 64 flushes a frame.
+/// Ports of ReZOnGithub/VIctory-lap 6a3fef39 `VICTORY_TITLE_RANGE` ("8,076
+/// title copies a frame, refreshes in 41 flushes of 8,999, 7,693 of them
+/// known to copy nothing; 1.66 ms a frame of the submitting thread in those
+/// flushes", run bop4) and of Kemerd/VIctory-NVIDIA-RT
+/// `VICTORY_TITLE_WRITE_RANGE`; naixue2233 `VICTORY_REFRESH_ONCE` (after
+/// upstream 6d021fe) is the same idea: 19,922 refresh steps a frame became
+/// 7,593 refreshes in 64 flushes. The textures go as before
+/// ([`copy_overlap`]).
+fn title_range() -> bool {
+    crate::asked!("VICTORY_TITLE_RANGE")
+}
+
+/// Whether a range shaders write is declared to its copy once a submission,
+/// until its steps write title memory, not once a list
+/// (`VICTORY_DECLARE_ACROSS_LISTS=1`; off by default; also by `VICTORY_AB`).
+///
+/// A list declares a range once until it writes title memory
+/// ([`HostList::defer_gpu_write`]), but a submission's ten to sixteen lists
+/// each declare the ranges they reach again: the views of the title's big
+/// heap dozens of times. Each repeat is a `Shadow::writing`, which takes the
+/// copy's lock (and with the relay a second), finds the range among those
+/// declared, and changes nothing. The copy's pending refresh is still done
+/// where it was (`Batch::flush_one`). Port of Kemerd/VIctory-NVIDIA-RT
+/// `VICTORY_DECLARE_ACROSS_LISTS` (no figure); trustno1-coder/VIctory-NVIDIA
+/// pull request 1345 (qlfu) leaves the repeats out for the whole submission.
+/// It assumes that what a copy's ranges declared (`pending`) is not let go
+/// between two lists of a submission: copy-backs end there only with the
+/// relay, which counts the declarations per submission
+/// (`Shadow::copy_back_done`). To check in the title: captures and
+/// `VICTORY_REFRESH_CHECK=1`.
+fn declare_across() -> bool {
+    crate::asked!("VICTORY_DECLARE_ACROSS_LISTS")
+}
+
+/// Whether the ranges a submission's shaders write are gathered by its steps
+/// as they are run ([`Batch::note_declared`]) instead of by another walk over
+/// all of its lists' steps, each list's lock taken ([`declared_writes`];
+/// some 25,000 steps a submission), and [`crate::shadow`] joins ranges in
+/// place (`VICTORY_BATCH_DECLARED=1`; off by default; also by `VICTORY_AB`,
+/// decided per submission). The same ranges in the same order. Port of
+/// trustno1-coder/VIctory-NVIDIA pull request 1345 (qlfu; with its shared
+/// dirty ranges and one-pass `send::take`, not ported here: "copies in the
+/// card's memory" 11.7-12.6 -> 8.7-11.4 ms a frame, the relay's "which pieces
+/// to fetch" 6.0-7.05 -> 3.06-3.86 ms, fps +1.6%, Ryzen 7 5700X, RTX 4070 Ti).
+fn batch_declared() -> bool {
+    crate::asked!("VICTORY_BATCH_DECLARED")
+}
+
+/// Whether title memory `[from, to)` is written by a title copy into `[at,
+/// end)` whose pages are shown at `others` too (64 KiB pages, by address):
+/// [`Batch::title_written_range`].
+fn title_copy_meets(from: usize, to: usize, at: usize, end: usize, others: &[usize]) -> bool {
+    const PAGE: usize = 1 << 16;
+    (from < end && at < to) || others.iter().any(|&o| from < o.saturating_add(PAGE) && o < to)
+}
+
 impl Batch {
     /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one.
     fn reused() -> Batch {
@@ -8424,6 +8616,13 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.last_ahead = (0, 0, 0);
+        self.last_index = (0, 0);
+        self.declared_since.clear();
+        self.declares = None;
+        self.declared.clear();
+        self.declared_at.clear();
+        self.declared_all.clear();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -8474,6 +8673,9 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if crate::shadow::checks::batched() {
+            return self.add_cached(shadow, key, address, end);
+        }
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
@@ -8489,6 +8691,61 @@ impl Batch {
         }
     }
 
+    /// [`Batch::add`] with `VICTORY_NOTHING_NEW_BATCH`: the last copy's
+    /// entries remembered ([`Batch::last_ahead`]). The same table entries.
+    fn add_cached(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, key: usize, address: usize, end: usize) {
+        if self.last_ahead.0 == key {
+            if self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+                return;
+            }
+        } else if let Some(&(from, to)) = self.ahead.get(&key) {
+            self.last_ahead = (key, from, to);
+            if from <= address && end <= to {
+                return;
+            }
+        }
+        let (last, at) = self.last_index;
+        let at = if last == key && self.refreshes.get(at).is_some_and(|r| std::sync::Arc::as_ptr(&r.0) as usize == key) {
+            Some(at)
+        } else {
+            self.index.get(&key).copied()
+        };
+        match at {
+            Some(at) => {
+                let r = &mut self.refreshes[at];
+                (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                self.last_index = (key, at);
+            }
+            None => {
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
+                self.refreshes.push((shadow.clone(), address, end));
+                self.last_index = (key, at);
+            }
+        }
+    }
+
+    /// With [`batch_declared`]: the step declares `[address, address + len)` of
+    /// `shadow`'s copy written ([`declared_writes`]' table, made as the steps
+    /// are run).
+    fn note_declared(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if !self.declared_all.insert((key, address, len)) {
+            return;
+        }
+        let i = *self.declared_at.entry(key).or_insert_with(|| {
+            self.declared.push((shadow.clone(), Vec::new()));
+            self.declared.len() - 1
+        });
+        self.declared[i].1.push((address, address + len));
+    }
+
+    /// Whether this submission gathers its declared ranges ([`batch_declared`],
+    /// asked once per submission).
+    fn declares(&mut self) -> bool {
+        *self.declares.get_or_insert_with(batch_declared)
+    }
+
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
@@ -8496,6 +8753,7 @@ impl Batch {
         // is in front of all the steps was, up to here.)
         if !self.front {
             self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.last_ahead = (0, 0, 0);
         }
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
@@ -8544,6 +8802,8 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
+        self.declared_since.clear();
         self.textures.clear();
     }
 
@@ -8558,16 +8818,74 @@ impl Batch {
     /// Only with `VICTORY_COPY_OVERLAP=1` ([`copy_overlap`]); otherwise
     /// every texture, as before.
     fn title_written_at(&mut self, at: usize, len: usize) {
+        if title_range() {
+            return self.title_written_range(at, len);
+        }
         if !copy_overlap() {
             return self.title_written();
         }
         self.title_written_over(at, len);
     }
 
+    /// [`Batch::title_written_at`] with [`title_range`]: only the pending
+    /// refreshes that a copy into title memory `[at, at + len)` writes, or
+    /// that lie in another view of its pages (64 KiB whole), are done now; the
+    /// others stay pending, and of the copies brought up to date ahead only
+    /// those are forgotten (removed, not cut). The textures as without it.
+    /// Where a page is shown in too many views to list: as before.
+    fn title_written_range(&mut self, at: usize, len: usize) {
+        use crate::shadow::checks::{Count, count, count_n};
+        let end = at.saturating_add(len);
+        count(Count::TitleCopies);
+        let Some(others) = crate::inplace::other_views(at, end) else {
+            count(Count::TitleWhole);
+            return if copy_overlap() { self.title_written_over(at, len) } else { self.title_written() };
+        };
+        // The due textures read title memory before the copy, as in a flush.
+        self.refresh_textures();
+        let (now, later): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.refreshes).into_iter().partition(|r| title_copy_meets(r.1, r.2, at, end, &others));
+        count_n(Count::TitleFlushed, now.len() as u64);
+        count_n(Count::TitleKept, later.len() as u64);
+        self.index.clear();
+        self.last_index = (0, 0);
+        if !now.is_empty() {
+            // As `flush`: timed and counted the same.
+            #[cfg(feature = "diagnostics")]
+            let (began, all) = (std::time::Instant::now(), now.len());
+            let _flush = crate::timeline::span("refreshes of copies");
+            self.refreshes = now;
+            self.flush_all();
+            #[cfg(feature = "diagnostics")]
+            {
+                SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+            }
+        }
+        self.refreshes = later;
+        for (i, r) in self.refreshes.iter().enumerate() {
+            self.index.insert(std::sync::Arc::as_ptr(&r.0) as usize, i);
+        }
+        self.ahead.retain(|_, &mut (from, to)| !title_copy_meets(from, to, at, end, &others));
+        self.last_ahead = (0, 0, 0);
+        self.declared_since.clear();
+        if copy_overlap() {
+            const PAGE: usize = 1 << 16;
+            self.textures.retain(|_, &mut (from, to)| {
+                (to <= at || end <= from) && others.iter().all(|&o| to <= o || o.saturating_add(PAGE) <= from)
+            });
+        } else {
+            self.textures.clear();
+        }
+    }
+
     /// [`Batch::title_written_at`] whatever the switch says.
     fn title_written_over(&mut self, at: usize, len: usize) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
+        self.declared_since.clear();
         let end = at.saturating_add(len);
         let Some(others) = crate::inplace::other_views(at, end) else {
             self.textures.clear();
@@ -8619,6 +8937,7 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
             .collect();
         self.front = true;
+        self.last_ahead = (0, 0, 0);
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -8634,27 +8953,43 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let mut spans = spans;
+        // Those their stamps say are fresh, all of them, here: no lock, no
+        // thread woken for them (`VICTORY_REFRESH_STAMPS`).
+        stamped_out(&mut spans);
         let many = spans.len() > FEW;
+        let batched = crate::shadow::checks::batched();
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if batched {
+                retain_changed(&mut spans);
+            } else {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        // (While the submission's asking stands `ask_ahead` asks nothing.)
+        let ahead = spans.len() > 1 && !(batched && crate::watch::asking_stands());
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // Many: their looks 32 to a job, under one read of the journal each
+        // (`VICTORY_NOTHING_NEW_BATCH`).
+        let chunked = many && batched;
+        let items = if chunked { spans.len().div_ceil(CHUNK) } else { spans.len() };
+        crate::shadow::wide_each(items + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
+            if chunked {
+                return update_chunk(&spans[i * CHUNK..((i + 1) * CHUNK).min(spans.len())]);
+            }
             let (shadow, from, to) = &spans[i];
             if many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
@@ -8700,6 +9035,7 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        self.last_ahead = (0, 0, 0);
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -8707,12 +9043,18 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
-        });
+        let mut due = due;
+        stamped_out(&mut due);
+        if crate::shadow::checks::batched() {
+            crate::shadow::wide_each(due.len().div_ceil(CHUNK), move |i| update_chunk(&due[i * CHUNK..((i + 1) * CHUNK).min(due.len())]));
+        } else {
+            crate::shadow::wide_each(due.len(), move |i| {
+                let (shadow, from, to) = &due[i];
+                if !shadow.nothing_new(*from, *to - *from) {
+                    Self::update(shadow, *from, *to);
+                }
+            });
+        }
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -8798,18 +9140,32 @@ impl Batch {
         // Kajcsi).
         self.refreshes.retain(|(shadow, _, _)| !shadow.in_place());
         let light = crate::watch::light();
+        let batched = crate::shadow::checks::batched();
+        if light {
+            // Those their stamps say are fresh, however many: no lock, no
+            // thread woken for them (`VICTORY_REFRESH_STAMPS`).
+            let started = std::time::Instant::now();
+            if stamped_out(&mut self.refreshes) {
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if batched {
+                retain_changed(&mut self.refreshes);
+            } else {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
-        // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        // not one per copy. (While the submission's asking stands
+        // `ask_ahead` asks nothing.)
+        let ahead = self.refreshes.len() > 1 && !(batched && crate::watch::asking_stands());
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -8829,7 +9185,14 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
-            if light {
+            if light && batched && self.refreshes.len() > FEW {
+                // Their looks 32 to a job, under one read of the journal each
+                // (`VICTORY_NOTHING_NEW_BATCH`).
+                let refreshes = std::mem::take(&mut self.refreshes);
+                crate::shadow::wide_each(refreshes.len().div_ceil(CHUNK), move |i| {
+                    update_chunk(&refreshes[i * CHUNK..((i + 1) * CHUNK).min(refreshes.len())]);
+                });
+            } else if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
@@ -8860,6 +9223,49 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// Refreshes looked at together, under one read of the journal
+/// (`VICTORY_NOTHING_NEW_BATCH`).
+const CHUNK: usize = 32;
+
+/// A submission's refreshes: copy, from, to.
+type Refreshes = Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>;
+
+/// Of `refreshes`, those that copy something are kept, in order: their looks
+/// [`CHUNK`] at a time ([`crate::shadow::nothing_new_chunk`]).
+fn retain_changed(refreshes: &mut Refreshes) {
+    crate::shadow::checks::retain_by_chunks(refreshes, |chunk| crate::shadow::nothing_new_chunk(chunk).0);
+}
+
+/// The refreshes of `chunk` (up to [`CHUNK`]) that copy something are done,
+/// on this thread.
+fn update_chunk(chunk: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
+    let (mut changed, _same) = crate::shadow::nothing_new_chunk(chunk);
+    #[cfg(feature = "diagnostics")]
+    FLUSHES[2].fetch_add(_same, Ordering::Relaxed);
+    while changed != 0 {
+        let k = changed.trailing_zeros() as usize;
+        changed &= changed - 1;
+        let (shadow, from, to) = &chunk[k];
+        Batch::update(shadow, *from, *to);
+    }
+}
+
+/// With `VICTORY_REFRESH_STAMPS` on: the refreshes their copies' stamps say
+/// are fresh are taken out (`Shadow::fresh`), on this thread; whether any
+/// was.
+fn stamped_out(refreshes: &mut Refreshes) -> bool {
+    if !crate::shadow::checks::stamps_skip() {
+        return false;
+    }
+    let all = refreshes.len();
+    refreshes.retain(|(shadow, from, to)| !shadow.fresh(*from, *to - *from));
+    let out = (all - refreshes.len()) as u64;
+    crate::shadow::checks::count_n(crate::shadow::checks::Count::StampedOut, out);
+    #[cfg(feature = "diagnostics")]
+    FLUSHES[2].fetch_add(out, Ordering::Relaxed);
+    out > 0
 }
 
 /// Copies title memory at submission. The ranges were checked against their
@@ -8898,6 +9304,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if ask_first && !crate::texture::committed(dst, len) {
         return;
     }
+    // (`VICTORY_ASK_SHARED`: a floor where it lies once the bytes are in.)
+    let _floor = title_dst.then(|| crate::watch::we_write(dst as usize, len));
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
@@ -9111,6 +9519,8 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let direct = direct_writes();
     let since = crate::watch::changes();
+    // (`VICTORY_ASK_SHARED`: a floor where it lies once the bytes are in.)
+    let _floor = crate::watch::we_write(dst as usize, len);
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
         if crate::safecopy::on() {
@@ -11193,6 +11603,20 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     /// A copy into title memory makes due again only the textures whose
     /// memory it overlaps (no title views here: none shown twice).
+    /// A title copy (`VICTORY_TITLE_RANGE`) does the pending refreshes whose
+    /// bytes it writes, or whose bytes lie in another view of its pages.
+    #[test]
+    fn a_title_copy_meets_what_it_writes_and_its_other_views() {
+        use super::title_copy_meets;
+        const P: usize = 1 << 16;
+        assert!(title_copy_meets(0x1000, 0x2000, 0x1fff, 0x2001, &[]));
+        assert!(!title_copy_meets(0x1000, 0x2000, 0x2000, 0x3000, &[]));
+        assert!(!title_copy_meets(0x3000, 0x4000, 0x2000, 0x3000, &[]));
+        assert!(title_copy_meets(10 * P + 5, 10 * P + 6, 0, 1, &[10 * P]));
+        assert!(!title_copy_meets(11 * P, 12 * P, 0, 1, &[10 * P]));
+        assert!(!title_copy_meets(9 * P, 10 * P, 0, 1, &[10 * P]));
+    }
+
     #[test]
     fn a_title_copy_makes_due_only_the_textures_it_writes() {
         let mut batch = Batch::default();

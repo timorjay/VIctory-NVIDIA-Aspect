@@ -90,6 +90,9 @@ struct Entry<W> {
     number: u64,
     queue: usize,
     what: W,
+    /// The write watch's asking number when it was put in the line
+    /// (`crate::watch::set_ask_mark`, `VICTORY_ASK_SHARED`).
+    mark: u64,
 }
 
 struct State<W> {
@@ -107,6 +110,10 @@ struct State<W> {
     /// Presents and submissions in the line or being done.
     presents: usize,
     runs: usize,
+    /// By queue, the write watch's asking number when a wait of it last went:
+    /// what the title wrote before meeting it is for what follows it
+    /// (`crate::watch::set_ask_mark`).
+    passed: Vec<(usize, u64)>,
 }
 
 /// See the module's text.
@@ -129,6 +136,7 @@ impl<W: Work> Lane<W> {
                 served: 0,
                 presents: 0,
                 runs: 0,
+                passed: Vec::new(),
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -144,7 +152,9 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what });
+        // (With the lock held: after what the title wrote before its call.)
+        let mark = if crate::watch::marks_kept() { crate::watch::asking_now() } else { 0 };
+        state.items.push_back(Entry { number, queue, what, mark });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -255,12 +265,12 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs) = (entry.number, entry.queue, usize::from(entry.what.runs()));
+        let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what });
+            state.items.insert(at + i, Entry { number, queue, what, mark });
         }
     }
 
@@ -317,6 +327,10 @@ impl<W: Work> Lane<W> {
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+        // (`VICTORY_ASK_SHARED`: the latest of its parts' marks and of the
+        // waits it goes past.)
+        let mut mark = entry.mark;
+        let waits = crate::watch::marks_kept() && entry.what.ask().is_some();
         if entry.what.folded() {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
@@ -351,14 +365,36 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what } = next;
+            let Entry { number, queue, what, mark: theirs } = next;
+            let wait = crate::watch::marks_kept() && what.ask().is_some();
             match entry.what.take_along(what) {
-                Ok(run) => runs += usize::from(run),
+                Ok(run) => {
+                    runs += usize::from(run);
+                    mark = mark.max(theirs);
+                    if wait {
+                        mark = mark.max(crate::watch::asking_now());
+                    }
+                }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
                     break;
                 }
             }
+        }
+        if crate::watch::marks_kept() {
+            let mut state = self.lock();
+            let passed = state.passed.iter().position(|p| p.0 == entry.queue);
+            if waits {
+                let now = crate::watch::asking_now();
+                match passed {
+                    Some(i) => state.passed[i].1 = now,
+                    None => state.passed.push((entry.queue, now)),
+                }
+            } else if let Some(i) = passed {
+                mark = mark.max(state.passed[i].1);
+            }
+            drop(state);
+            crate::watch::set_ask_mark(if runs > 0 { mark } else { 0 });
         }
         entry.what.go(forced);
         {
