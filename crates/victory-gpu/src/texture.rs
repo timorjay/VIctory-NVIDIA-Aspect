@@ -158,6 +158,15 @@ struct Last {
     turn_hashed: u64,
 }
 
+impl Last {
+    /// Forgets what was detiled: the next check reads and detiles the
+    /// texture whatever the write watch or its hash say.
+    fn forget(&mut self) {
+        self.hash = None;
+        self.asked = 0;
+    }
+}
+
 /// Whether a guarded texture the guard saw no write to is hashed on its turn
 /// once that frame, not at every refresh of it that frame
 /// (`VICTORY_TURN_ONCE=0`: at every one, as before; also by `VICTORY_AB`).
@@ -1407,7 +1416,11 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                if !self.detile(read) {
+                    // No memory to detile into: forgotten, so that the next check
+                    // looks at it again.
+                    last.forget();
+                }
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1515,7 +1528,11 @@ impl Staging {
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
-                self.detile(read);
+                if !self.detile(read) {
+                    // No memory to detile into: forgotten, so that the next check
+                    // looks at it again.
+                    last.forget();
+                }
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1538,7 +1555,11 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(tiled);
+                if !self.detile(tiled) {
+                    // No memory to detile into: forgotten, so that the next check
+                    // looks at it again.
+                    last.forget();
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1556,7 +1577,11 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        if !self.detile(tiled) {
+            // No memory to detile into: forgotten, so that the next check
+            // looks at it again.
+            last.forget();
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1578,7 +1603,11 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(read);
+                if !self.detile(read) {
+                    // No memory to detile into: forgotten, so that the next check
+                    // looks at it again.
+                    last.forget();
+                }
             }
             true
         });
@@ -1618,7 +1647,11 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
-                self.detile(read);
+                if !self.detile(read) {
+                    // No memory to detile into: forgotten, so that the next check
+                    // looks at it again.
+                    last.forget();
+                }
             }
             got
         });
@@ -1634,13 +1667,15 @@ impl Staging {
         size
     }
 
-    /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
+    /// Detiles `tiled` (the texture's memory) into the staging buffer;
+    /// whether it could (`false`: no staging memory could be had, and the
+    /// caller forgets what it noted of the texture, [`Last::forget`]).
+    fn detile(&self, tiled: &[u8]) -> bool {
         // Taken again if it was let go (under the lock of what was last
         // detiled, which every detiling holds).
         let Some(room) = self.room() else {
             once!("no staging memory to detile a texture into");
-            return;
+            return false;
         };
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         self.detiled_at.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
@@ -1689,9 +1724,10 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                return true;
             }
         }
+        true
     }
 }
 
