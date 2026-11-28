@@ -1448,8 +1448,13 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        // (Stores and atomics through flat global addresses go to title memory
+        // through a view of ours too: a group barrier makes them visible to
+        // the group as it does image and buffer stores. They were left out,
+        // and such programs' barriers had no fence for them: list review
+        // SH-4.)
         let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
         let mut console_lanes = false;
