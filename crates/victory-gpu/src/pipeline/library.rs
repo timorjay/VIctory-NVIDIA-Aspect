@@ -574,7 +574,10 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        let began = std::time::Instant::now();
+        let made = create();
+        DRIVER_MS.set(Some(began.elapsed().as_millis() as u64));
+        return made;
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -588,6 +591,7 @@ pub(crate) fn pipeline(
     TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
+            DRIVER_MS.set(Some(began.elapsed().as_millis() as u64));
             LOADED.fetch_add(1, Ordering::Relaxed);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
@@ -598,10 +602,12 @@ pub(crate) fn pipeline(
         Err(e) => e,
     };
     // Compiled outside any lock: compiles take up to seconds.
+    let compiling = std::time::Instant::now();
     let pso = {
         let _call = call("make", name);
         create()?
     };
+    DRIVER_MS.set(Some(compiling.elapsed().as_millis() as u64));
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
@@ -884,8 +890,52 @@ pub(crate) fn slow(key: &str) -> bool {
     slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
 }
 
+thread_local! {
+    /// What the driver took for the last pipeline this thread made through
+    /// [`pipeline`]: the library's load, or the compile (ms).
+    static DRIVER_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`DRIVER_MS`], taken: what the driver took for the pipeline this thread
+/// made last, if it made one since the last call.
+pub(crate) fn take_driver_ms() -> Option<u64> {
+    DRIVER_MS.take()
+}
+
+/// Whether a pipeline's time in the slow list is the driver's last (the
+/// library's load or the compile), not the longest the whole make ever took
+/// (`VICTORY_SLOW_BY_DRIVER=0`: the longest, as before).
+///
+/// The whole make counts the translation of its shaders and the waits for
+/// another worker translating them, at "lowest" priority, and the list kept
+/// the longest time ever seen and never forgot a pipeline: 1,754 of the
+/// 4,716 early pipelines were "slow" (258 at 10 s or more), and those are
+/// made two at a time ([`super::make`]'s `slow_limit`). After a change of the
+/// translator the first launch then took 221 s after the world to be ready
+/// with 6 processors idle, though every pipeline loaded from the library in
+/// milliseconds (list review PL-1).
+pub(crate) fn slow_by_driver() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOW_BY_DRIVER").is_none_or(|v| v != "0"))
+}
+
 /// The title pipeline with `key` took `ms` to make.
 pub(crate) fn note_time(key: &str, ms: u64) {
+    if slow_by_driver() {
+        // The last time: a pipeline the library now serves leaves the list.
+        let mut slow = slow_ones();
+        let slow = slow.get_or_insert_default();
+        let changed = if ms < SLOW_MS {
+            slow.remove(key).is_some()
+        } else {
+            slow.insert(key.to_owned(), ms) != Some(ms)
+        };
+        if changed {
+            // With the next save of the early list.
+            USED_CHANGED.store(true, Ordering::Relaxed);
+        }
+        return;
+    }
     if ms < SLOW_MS {
         return;
     }

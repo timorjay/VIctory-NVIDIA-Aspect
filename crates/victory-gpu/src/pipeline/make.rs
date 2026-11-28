@@ -96,8 +96,16 @@ impl Pending {
     fn make(&self) {
         self.make_with(|| {
             let began = Instant::now();
+            let _ = super::library::take_driver_ms();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            let whole = began.elapsed().as_millis() as u64;
+            // The driver's part where it was reached ([`super::library::slow_by_driver`]).
+            let ms = if super::library::slow_by_driver() {
+                super::library::take_driver_ms().unwrap_or(whole)
+            } else {
+                whole
+            };
+            super::library::note_time(&self.key, ms);
             made
         });
     }
