@@ -14,13 +14,14 @@ moved since, so the branch merges as a fast-forward:
 - **Round 1:** the helper pool, the send thread and a few switches.
 - **Round 2:** 13 packages, A to L, plus a review of L.
 - **Round 3:** 6 packages, M to R, from VIctory-NVIDIA's commits since the split.
+- **Round 4:** 8 packages, S to Z, from stellarr-studio/kelvaroq's public patches.
 
 **None of it has run in the title.** It was made on a Linux machine without Windows or a card. It was checked as
 follows:
 - `cargo check` and `cargo clippy` for `x86_64-pc-windows-msvc`, on the whole workspace with all features and
   targets. There are no new warnings: victory-gpu has 14, 7 with diagnostics, 8 in lib tests, and clippy 24/32.
 - `cargo xtask policy`.
-- `cargo test` for `xtask` (8), `victory-formats` (52) and `victory-shader` (222).
+- `cargo test` for `xtask` (8), `victory-formats` (52) and `victory-shader` (226).
 - Linux runs of each package's pure logic in scratch copies.
 
 The rest of the `victory-gpu` tests only compile here; run them on Windows (step 3).
@@ -55,13 +56,15 @@ Full findings: [cpu-research.md](cpu-research.md), with 19 source reports in [cp
 
 ## 2. What the branch changes
 
-Every new behaviour is behind a switch that is **off by default**. There are three exceptions:
+Every new behaviour is behind a switch that is **off by default**. There are four exceptions:
 - `VICTORY_WIDE_OWN` is on. A caller of the helper pool runs only its own jobs; `=0` restores the old behaviour.
 - Textures due in a refresh are ordered largest first.
 - `VICTORY_PLACED_WAITS` is on. It is a correctness fix that only refuses more card-step plans; `=0` is the old
   behaviour.
+- The CLZERO fix in `console_insn.rs` has no switch. A guarded line is zeroed with plain stores, which fault and
+  open it; before, the emulation crashed in a loop (Kelvaroq issue #14).
 
-[cpu-switches.md](cpu-switches.md) lists every switch, about 75, with:
+[cpu-switches.md](cpu-switches.md) lists every switch, about 95, with:
 - its default;
 - whether `VICTORY_AB` can flip it;
 - its source;
@@ -100,6 +103,15 @@ Every new behaviour is behind a switch that is **off by default**. There are thr
 | `09cf17b` | P: EARLY_DEPTH, WAVE_MEETINGS_LEAN (victory-shader) |
 | `89f9275` | O: PLACED_SNAPSHOT (`host/place.rs`), PLACED_ORDER only with it; PLACED_SOURCE / PLACED_WAITS refusals in card_steps.rs. The merge commit also adds the `VICTORY_PLACED_WAITS` switch |
 | `44575ad` | Q: SOFT_VIEWS=copies (victory-hle xmem books, guards, reads) |
+| `fb4b800` | docs: round 3 |
+| `ac882f0` | U: ASYNC_PRESENT, FRAMES_AHEAD (`queue/behind.rs`) |
+| `7e7ea69` | T: WATCH_RESERVATION (`watch/reservation.rs`), TRIM_SUBMIT_CLOCKS, REFRESH_SCRATCH, NO_DRAWS |
+| `b3b997c` | V: BATCHED_RESIDENCY (`texture/residency.rs`), SHORT_REMAP_LOCK, TEXTURE_SCOPED_REMAP (`watch/scoped.rs`, xmem extents), STAGING_CLASSES |
+| `3144495` | S: DIRECT_CONSTANTS (+ `_ORDER`) (`host/direct.rs`) |
+| `6365955` | X: REBAR_COPIES_MB (`shadow/rebar.rs`), FETCH_QUEUE2 (`host/lane.rs`) |
+| `dc444e9` | W: MESH_LAUNCH (`launch.rs`, `victory-shader` `emit/launch.rs`), SCOPED_CARD_BARRIERS, RELAY_COPY_RUNS (`host/fetch_runs.rs`) |
+| `87e3335` | Y: SIZE_FROM_PC (`host/pc.rs`), ADAPTER_PREFER_HIGH, the CLZERO fix (`console_insn.rs`), WAVE64_PAIRED (`paired.rs`) |
+| `57c6237` | Z: UMA_POOL (xmem slabs, `inplace/pool.rs`), UMA (`host/uma.rs`) |
 
 Each package merge has one commit per change under it. Every commit body names its source and the source's
 measured numbers. Each says "not run in the title".
@@ -121,6 +133,16 @@ measured numbers. Each says "not run in the title".
   `disjoint.rs` gives way.
 - **HEAP_SYNC_AT_SUBMIT with HEAP_SYNC_FIRST:** FIRST gives way when a mark is known.
 - **SOFT_VIEWS with CARD_MERGE and in-place:** both are refused on soft memory, which reads as a placeholder.
+- **DIRECT_CONSTANTS with UMA:** a fill shown on its host copy is skipped before UMA could bind it, so direct
+  wins.
+- **TRIM_SUBMIT_CLOCKS with DIRECT_CONSTANTS:** both live in `run_deferred`'s loop. Kept fills are skipped, and the
+  clock rows close around them.
+- **UMA_POOL with CARD_MERGE:** the 174 MB copy opens across slabs side by side, after a per-driver self-test.
+  UMA_POOL never opens a soft view's slab.
+- **SHORT_REMAP_LOCK with TEXTURE_IN_PLACE_READ:** the short lock gives way. In-place reads keep the lock until
+  detiling ends.
+- **REBAR_COPIES with copy-back:** BAR memory is never read by the CPU. A copy that shaders write goes by the queue.
+- **ASYNC_PRESENT with the send thread:** Present still drains the send thread first.
 - **SOFT_VIEWS and the guards:** a view is made real through the lock-free fault path's bits, never while holding
   the views lock. This differs from the source, to avoid a lock-order deadlock found here.
 
@@ -186,6 +208,20 @@ cache, `-NoSmoothMotion`.
        log line, and the three tests that came with it.
      - `VICTORY_BUDGET_PACK` and `VICTORY_PLACED_SNAPSHOT`: the debug layer.
      - `VICTORY_PLACED_WAITS`: A/B it off against on, and check that late waits stay small.
+   - **Fourth round:**
+     - `VICTORY_DIRECT_CONSTANTS`, then `_ORDER` separately: captures of the opening cutscene and a crowded
+       scene, `VICTORY_REFRESH_CHECK=1`, the debug layer once.
+     - `VICTORY_TEXTURE_SCOPED_REMAP`: watch for access violations in `Staging::refresh_now` while the world
+       streams in.
+     - `VICTORY_SCOPED_CARD_BARRIERS`: `VICTORY_REFRESH_CHECK=1` and `upcheck`.
+     - `VICTORY_MESH_LAUNCH`: captures of mesh draws, and check that the PSO is accepted.
+     - The UMA switches: `VICTORY_UMA_POOL=1 VICTORY_INPLACE_PROBE=2` first. Then the memory line, then
+       `CARD_MERGE` with the pool, then `VICTORY_UMA` with captures (mandatory).
+     - `VICTORY_WAVE64_PAIRED`: black or red blocks, and long runs for crashes.
+     - `VICTORY_ASYNC_PRESENT`: input latency, with `VICTORY_ASYNC_SUBMIT=1`.
+     - `VICTORY_REBAR_COPIES_MB`: needs Windows 11 with GPU upload heaps; on 19044 it is inert.
+     - The CLZERO fix runs by default. Its Windows test (guarded, read-only, reserved and free pages) was only
+       compiled.
 6. **Record for each result:** the Windows build, CPU, GPU, RAM and driver; median and p95 frame ms; the
    submitting thread's ms; card idle; peak VRAM; crashes; visual defects. Measure the cutscene and the route
    separately. Then combine only what gained, and A/B the combination again.
@@ -219,9 +255,14 @@ Each item below is not done or only partly done. Follow the same rules as before
    - the lock-by-place counters of 4cee21f3;
    - the one-lane wave meeting of 89cfae29, which needs pair meetings;
    - the `1` and `pool` modes of soft views.
-9. **Doc fix:** the `VICTORY_HELPER_PRIORITY` comment in `cores.rs` says the preparing thread is time-critical. With
+9. **Fourth round's partial items:** see "Not done, or partial" in [cpu-switches.md](cpu-switches.md). In short:
+   - `FILL_WAIT` and `COPY_SMALL`;
+   - two `SIZE_FROM_PC` sizes;
+   - UMA's directory pooling and private read-only buffers;
+   - Kelvaroq's order fence for `FETCH_QUEUE2`.
+10. **Doc fix:** the `VICTORY_HELPER_PRIORITY` comment in `cores.rs` says the preparing thread is time-critical. With
    `VICTORY_ASYNC_SUBMIT=1` it is `victory-submit` at above-normal (`queue/behind.rs`).
-10. **Decided against for now:**
+11. **Decided against for now:**
    - **A sparse mirror of title memory on the card (Xenia SharedMemory, shadPS4 PR 5047/5100):** a rewrite of
      the copy model.
    - **Dolphin's sampled hashing and PPSSPP's partial-height hash:** they can miss changes.
@@ -305,6 +346,15 @@ All ports keep the source's GPL-3.0 terms and name the source in the code and th
 
 The comparison that chose them is "VIctory-NVIDIA vs VIctory-NVIDIA-Aspect: why upstream runs faster" (the user's
 notes, 28 November).
+
+**Round 4, stellarr-studio/kelvaroq** (main at 92606ea7, GPL-3.0-or-later; its engine is fxceless/victory-fork
+f85101b plus patches):
+- patches 0002, 0004, 0012, 0030, 0032, 0037, 0038, 0039, 0040, 0041, 0045, 0046, 0048, 0052, 0053, 0061, 0063;
+- its launcher's hardware sizing;
+- issue #14 (CLZERO), #29 (laptop adapter), #11, #19, #22 (testers' numbers).
+
+The review that chose them is "Kelvaroq: what VIctory-NVIDIA-Aspect can take from it" (the user's notes,
+28 November).
 
 **Other projects and papers:**
 - DXVK (doitsujin): `dxvk_queue.cpp`, submission thread.

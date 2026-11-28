@@ -154,7 +154,55 @@ Both are in the shader cache's key, so each setting has its own cache. Measure w
 | `VICTORY_BUDGET_PACK` | off | yes (new lists) | Lists' mapped indirect budgets packed into shared 64 KiB buffers | same | debug layer once |
 | `VICTORY_SLOT_EVICT` (+ `_PERCENT`, `_LOW_PERCENT`, `_MB`) | off | yes | Above 85% of the card's budget, idle texture copies only table-read slots show are let go and made again when needed | same | **picture risk:** a slot picked by index can read a null view until remade; captures |
 
+## 10. Fourth round: from Kelvaroq (`CPU-WORK` after `fb4b800`)
+
+The source for every row is stellarr-studio/kelvaroq (GPL-3.0-or-later): the patch numbers in `native/patches/` and
+the issue numbers named in the rows. Its measurements come from an RTX 5080 at 4K on its own, slower base, so expect
+smaller gains here.
+
+| Switch | Default | A/B | What | Source | Check |
+|---|---|---|---|---|---|
+| `VICTORY_DIRECT_CONSTANTS` (+ `_ORDER`) | off | yes | A table's constant view shown on its host copy instead of filled into upload memory at submission. The view is given back to its fill whenever its bytes could differ from the fill's. `_ORDER` lets draws read earlier card writes of their own submission in queue order, which changes the picture | 0038 (all of their submitting thread's waits, 170-590 ms a frame) | captures; `VICTORY_REFRESH_CHECK=1`; debug layer once |
+| `VICTORY_WATCH_RESERVATION` | off | yes | The submission's asking cut at reservation ends. Views and guarded groups are not sent to the kernel | 0045 (heavy median 129 -> 110 ms) | kernel askings and refusals; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_TRIM_SUBMIT_CLOCKS`, `VICTORY_REFRESH_SCRATCH` | off | yes | One clock read per row of timed steps; no range list while the submission's asking stands; per-thread page buffers | 0053 | preparing ms (small) |
+| `VICTORY_NO_DRAWS` | off | yes | Diagnostics only: nothing drawn (black), to measure the CPU floor | 0061 | not for play |
+| `VICTORY_ASYNC_PRESENT` (+ `VICTORY_FRAMES_AHEAD=2`) | off | yes | With `VICTORY_ASYNC_SUBMIT=1`: the title's present returns while at most n of its frames are not done. Adds up to n frames of latency, not blur | 0046, 0048 (p95 568 -> 262 ms) | latency; scene cuts with `SOFT_VIEWS` |
+| `VICTORY_BATCHED_RESIDENCY` | off | yes | Up to 256 blocks asked about in one QueryWorkingSetEx | 0002 (256 blocks 104 -> 6.6 µs) | heap pass time |
+| `VICTORY_SHORT_REMAP_LOCK` | off | yes | The remap lock released once a copy of the texture is made (not with in-place reads) | 0004 (no gain in game for M1LK) | captures |
+| `VICTORY_TEXTURE_SCOPED_REMAP` | off | yes | Texture refreshes wait only for remaps that overlap them (`watch/scoped.rs`, xmem extents) | 0037 | **access violations in `refresh_now` while the world streams** (runs 71, 74 before the lock) |
+| `VICTORY_STAGING_CLASSES` (+ `_MB`) | off | yes | Staging buffers over 8 MiB reused by quarter-octave size classes within a budget | 0012 | |
+| `VICTORY_MESH_LAUNCH` | off | no (pipelines) | Indirect mesh draws launched by an amplification stage of ours, written with the translator's DXIL writer; no clamp pass. When a list's budget runs out, the card's order decides which records run empty | 0041 (3,200 draws 30.5 -> 0.6 ms synthetic) | captures of mesh draws; PSO accepted; "records refused" unchanged; debug layer |
+| `VICTORY_SCOPED_CARD_BARRIERS` | off | yes | The compare list's first barrier names its buffers instead of all writes (falls back for in-place copies or more than 32 buffers) | 0030 | **picture risk:** `VICTORY_REFRESH_CHECK=1`, `upcheck` |
+| `VICTORY_RELAY_COPY_RUNS` | off | yes | Adjacent copy-back copies joined | 0032 | landing time |
+| `VICTORY_REBAR_COPIES_MB=<MiB>` (+ `_WINDOWS`, `_QUEUED`) | 0 | no | GPU-read-only title buffers given a card side in CPU-visible VRAM, written at refresh while no shader writes them. **Needs GPU upload heaps (Windows 11); falls back on Windows 10 19044** | 0039 | captures; card time; debug layer |
+| `VICTORY_FETCH_QUEUE2` | off | yes | `card_back`'s fetch on a second copy queue | 0040 | only without the relay or with `LATE_WAIT=1` |
+| `VICTORY_SIZE_FROM_PC` | off | no | Card buffers (256/512/1,024 MB) and helper count from the PC's size, where nothing else set them. Note: 1,024 MB is below the 2,048 MB default for large cards | Kelvaroq launcher | peak VRAM |
+| `VICTORY_ADAPTER_PREFER_HIGH` | off | no | The high-performance adapter (`EnumAdapterByGpuPreference`), for hybrid laptops; `VICTORY_ADAPTER` wins | issue #29 | log names both adapters |
+| `VICTORY_WAVE64_PAIRED` | off | no (shader) | Wave64 programs still refused after every other retry translated with two console lanes per host lane | 0052 (6 -> 1 refused pipelines, but slower and one crash there) | black or red blocks; long runs |
+| `VICTORY_UMA_POOL` (+ `_COMMIT_MB=8192`, `_OPEN_MB=256`) | off | no | The title's physical pages in 64 MiB pagefile slabs, committed while under the cap, so the card can open them. Refused on 16 GB PCs unless both caps are set | 0063 | `VICTORY_INPLACE_PROBE=2` first; commit charge |
+| `VICTORY_UMA` | off | no | With the pool: constant-buffer fills whose source is in a slab point their slot at it instead of being copied | 0063 | **captures mandatory**: the card reads constants when it runs |
+
+**One fix with no switch, from Kelvaroq issue #14:** CLZERO on a guarded line returned 0 and crashed in a loop. A
+guarded line is now zeroed with plain stores, which fault and open it (`console_insn.rs`).
+
+**Where the round's switches meet the earlier ones:**
+- **`DIRECT_CONSTANTS` with `UMA`:** a fill shown on its host copy is skipped before UMA could bind it, so direct
+  wins.
+- **`VICTORY_UMA_POOL` with `CARD_MERGE`:** the 174 MB heap opens across slabs side by side. A per-driver self-test
+  decides whether that works, and the copy stays on the CPU if it does not.
+
 ## Not done, or partial
+
+- **Fourth round:**
+  - Kelvaroq's `FILL_WAIT` per-block wait was not ported: it draws the first changed block with old bytes.
+  - `COPY_SMALL`: this tree has no small-read kernel path.
+  - `TEXTURE_STAGE_PER_FRAME`, `PIPELINE_WAIT_MS=4` and `TEXTURE_NO_WAIT` on were not ported: they delay
+    textures or drop draws.
+  - `SIZE_FROM_PC`: texture staging and landing sizes were not ported. The first would only delay textures, and
+    the second has no equivalent pool here.
+  - UMA: raw-address directory pooling, small private read-only buffers, and `VICTORY_INPLACE` over view memory
+    are not done (reasons in `host/uma.rs` and `inplace/pool.rs`).
+  - `FETCH_QUEUE2`: Kelvaroq's order fence is not ported.
 
 - **Third round:**
   - `VICTORY_QUEUE_*`: the lock-by-place counters of 4cee21f3 are not ported; sorting outside the lock was already
