@@ -1617,6 +1617,9 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// The most of `batch_args`' buffers a recording used since the last
+    /// trim ([`HostList::trim_indirect`]).
+    batches_used: std::sync::atomic::AtomicUsize,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -4710,6 +4713,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 indirect_asked: std::sync::atomic::AtomicU64::new(0),
                 batch_args: Mutex::default(),
+                batches_used: std::sync::atomic::AtomicUsize::new(0),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
@@ -7746,7 +7750,22 @@ impl HostList {
     /// room, in the card's memory. The next execution makes one of the size
     /// it needs. Called with every submission of the list run; the buffer is
     /// retired, not dropped.
+    ///
+    /// The same for the buffers of batched records (64 KiB each, as many as
+    /// the most batches one recording made): past the most a recording since
+    /// then used, they go.
     fn trim_indirect(&self) {
+        let used = self.batches_used.swap(0, Ordering::Relaxed);
+        let gone: Vec<ID3D12Resource> = {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            if args.0.len() > used { args.0.split_off(used) } else { Vec::new() }
+        };
+        for buffer in gone {
+            INDIRECT_TRIMMED[0].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: a live buffer.
+            INDIRECT_TRIMMED[1].fetch_add(unsafe { buffer.GetDesc() }.Width, Ordering::Relaxed);
+            retire_resource(buffer);
+        }
         let asked = self.indirect_asked.swap(0, Ordering::Relaxed);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|(_, cap)| asked.saturating_mul(4) < *cap) {
@@ -7784,6 +7803,7 @@ impl HostList {
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        self.batches_used.fetch_max(used, Ordering::Relaxed);
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
