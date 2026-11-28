@@ -1190,6 +1190,57 @@ mod tests {
         }
     }
 
+    /// Constants read at a copy's place (`VICTORY_PLACED_SNAPSHOT`): what the
+    /// copy put there, and what a shader wrote over it behind the copy; over
+    /// its edge, beside it, or under a copy done on the CPU later, filled at
+    /// submission as before.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_PLACED_SNAPSHOT=1 and a process of its own"]
+    fn constants_are_read_at_a_copys_place() {
+        let Some(host) = host() else {
+            return;
+        };
+        assert!(super::super::place::snapshot(), "set VICTORY_PLACED_SNAPSHOT=1");
+        let (title, start, shadow) = title_of(0x9480, true, LEN);
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        title[0..512].fill(1);
+        const D: usize = 0x10000;
+        let list = host.new_list().unwrap();
+        assert!(list.place_copy(start + D, start, 512));
+        assert!(list.place_constant(start + D - 16, 64).is_none(), "over its edge");
+        assert!(list.place_constant(start + D + 480, 64).is_none(), "over its end");
+        assert!(list.place_constant(start + D + 4096, 64).is_none(), "beside it");
+        let (first, at) = list.place_constant(start + D, 256).expect("what it wrote");
+        // A shader writes the rest behind it.
+        shadow.gpu_writes(&list, (start + D + 256) as u64, 256);
+        write(host, &list, &shadow, D + 256, &[7; 256]);
+        let (second, at_second) = list.place_constant(start + D + 256, 256).expect("what it wrote, and the shader over it");
+        assert_eq!((at % 256, at_second % 256), (0, 0), "constant buffers' alignment");
+        list.defer_copy((start + D) as *mut u8, (start + 0x20000) as *const u8, 64);
+        assert!(list.place_constant(start + D, 256).is_none(), "under a copy on the CPU");
+        // SAFETY: an open list; live buffers, the ranges inside them.
+        unsafe {
+            list.list.CopyBufferRegion(&out, 0, &first, at - first.GetGPUVirtualAddress(), 256);
+            list.list.CopyBufferRegion(&out, 256, &second, at_second - second.GetGPUVirtualAddress(), 256);
+        }
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        // SAFETY: the mapping; the copies into it have run.
+        let read = unsafe { std::slice::from_raw_parts(out_data, 512) };
+        assert!(read[..256].iter().all(|&b| b == 1), "what the copy put");
+        assert!(read[256..].iter().all(|&b| b == 7), "what the shader wrote behind it");
+        // With the debug layer.
+        if let Some(said) = host.log_messages() {
+            eprintln!("{said}");
+        }
+    }
+
     /// Declared writes beside the title's own, in the same 64 KiB pieces and
     /// dword by dword, flights landing while later ones are in the air: in
     /// the end title memory and the card hold what each wrote last. (A byte
