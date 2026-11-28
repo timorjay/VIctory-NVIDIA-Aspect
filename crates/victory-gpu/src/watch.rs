@@ -552,10 +552,36 @@ fn early() -> Option<std::time::Duration> {
     *EVERY.get_or_init(|| {
         let ms = match std::env::var("VICTORY_ASK_EARLY") {
             Ok(v) => v.trim().parse::<f64>().unwrap_or(2.0),
+            // Named by `VICTORY_AB` only: the thread is made, every 2 ms, and
+            // asks in the phases that have the switch on ([`early_on`]).
+            #[cfg(feature = "diagnostics")]
+            Err(_) if crate::ab::bit("VICTORY_ASK_EARLY").is_some() => 2.0,
             Err(_) => 0.0,
         };
         std::time::Duration::try_from_secs_f64(ms / 1000.0).ok().filter(|d| !d.is_zero())
     })
+}
+
+/// Whether [`early`]'s thread asks now: always when it is made, unless
+/// `VICTORY_AB` names `VICTORY_ASK_EARLY` (then in the phases that have it
+/// on). It ignored `VICTORY_AB` before, and the launchers clear every
+/// `VICTORY_*` they are not given (`-More`): a run that named it there
+/// counted 0 pieces with the thread never made (research 2026-11-28,
+/// `docs/cpu-research.md`).
+fn early_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_EARLY") {
+        return on;
+    }
+    true
+}
+
+/// The pages a piece's count must reach for [`ask_early`] to ask it:
+/// `VICTORY_ASK_EARLY_MIN` (16). The count is fed by the submissions' own
+/// kernel askings only, not by guarded memory, whose writes come by faults.
+fn early_min() -> u32 {
+    static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("VICTORY_ASK_EARLY_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16).max(1))
 }
 
 /// The pieces of memory (by [`EARLY_PIECE`] pages) that submissions' askings
@@ -568,13 +594,16 @@ const EARLY_PIECE: usize = (2 << 20) / PAGE;
 /// Told when a submission asked.
 static HOT_MOVED: Condvar = Condvar::new();
 
-/// Since the last frame line: pieces asked early, the microseconds of it.
-static EARLY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Since the last frame line: pieces asked early, the microseconds of it;
+/// pieces left because the submission's asking or the view bits hold them
+/// ([`published`]); pieces written lately but under [`early_min`]; pages the
+/// submissions' askings found written (what feeds the counts).
+static EARLY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// [`EARLY`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn early_asks() -> [u64; 2] {
-    [0, 1].map(|i| EARLY[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+pub(crate) fn early_asks() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| EARLY[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A submission's asking found `written` (pages).
@@ -582,6 +611,10 @@ fn note_hot(written: &[(usize, u16)]) {
     let Some(every) = early() else {
         return;
     };
+    if !early_on() {
+        return;
+    }
+    EARLY[4].fetch_add(written.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
     for (page, _) in written {
         let n = hot.entry(page / EARLY_PIECE).or_default();
@@ -604,6 +637,9 @@ fn ask_early(every: std::time::Duration) {
     let mut last = 0u64;
     loop {
         std::thread::sleep(every);
+        if !early_on() {
+            continue;
+        }
         let pieces: Vec<usize> = {
             let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
             let now = ASKED.load(Relaxed);
@@ -621,7 +657,9 @@ fn ask_early(every: std::time::Duration) {
             }
             // The most written: a piece with a few pages is as dear to ask as
             // one with many.
-            let mut most: Vec<(u32, usize)> = hot.iter().filter(|h| *h.1 >= 16).map(|(&p, &n)| (n, p)).collect();
+            let min = early_min();
+            EARLY[3].fetch_add(hot.values().filter(|&&n| n < min).count() as u64, Relaxed);
+            let mut most: Vec<(u32, usize)> = hot.iter().filter(|h| *h.1 >= min).map(|(&p, &n)| (n, p)).collect();
             most.sort_unstable_by(|a, b| b.cmp(a));
             most.into_iter().take(EARLY_MOST).map(|(_, p)| p).collect()
         };
@@ -631,6 +669,7 @@ fn ask_early(every: std::time::Duration) {
             // (A submission's asking stands: what it holds is answered from
             // the journal, and costs nothing here.)
             if published(piece * EARLY_PIECE * PAGE, (piece + 1) * EARLY_PIECE * PAGE) {
+                EARLY[2].fetch_add(1, Relaxed);
                 continue;
             }
             asked += 1;

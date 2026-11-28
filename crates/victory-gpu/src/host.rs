@@ -7810,7 +7810,8 @@ fn split_line(frames: f64) {
          several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
-         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
+         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms, {:.0} left as held, {:.0} under \
+         the count, of {:.0} pages found written by the submissions' askings (VICTORY_ASK_EARLY)",
         ms[0],
         ms[8],
         ms[1],
@@ -7834,6 +7835,9 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+        e[2],
+        e[3],
+        e[4],
     );
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
