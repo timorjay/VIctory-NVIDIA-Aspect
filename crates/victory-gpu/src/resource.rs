@@ -2260,6 +2260,11 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    // Over the card's line: dead copies the host renders to go first, and
+    // count against what must go ([`dead_targets`]).
+    if most != u64::MAX {
+        bytes += dead_targets(&all, most);
+    }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -2347,6 +2352,76 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Host copies the host renders to or wrote, let go by [`dead_targets`]
+/// since the start, and their bytes (twins included).
+#[cfg(windows)]
+pub(crate) static DEAD_TARGETS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// While the card is over its line ([`let_go_idle`]'s `most` bytes must go):
+/// lets go of host copies the sweep otherwise keeps for the run (those the
+/// host renders to, or copied into) that are dead weight by every count the
+/// memory line has: placed, their title memory not mapped at all now (its
+/// first page), unused for 30 s and 60 frames, and held by no list and no
+/// slot (render-target and depth views are made at each bind from the
+/// current host copy, and a list that recorded one holds the texture).
+/// Render-target copies grew from 2,319 to 3,075 MB in run 197's first 150 s
+/// of the world and never shrank, while 26,517 copies of filled textures,
+/// live ones among them, were let go to stay under the line: those go
+/// first now, the dead ones. A title that maps the memory again and draws
+/// with the texture gets a new host copy, as one made the first time (its
+/// contents were the host's, and its memory was given up); what the sweep
+/// noted of it is forgotten (`crate::texture::forget`). The bytes let go.
+/// `VICTORY_DEAD_TARGETS=0`: kept, as before.
+#[cfg(windows)]
+fn dead_targets(all: &std::collections::BTreeSet<usize>, most: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEAD_TARGETS").is_none_or(|v| v != "0")) {
+        return 0;
+    }
+    let mut bytes = 0u64;
+    for &at in all.iter() {
+        if bytes >= most {
+            break;
+        }
+        // SAFETY: as in `let_go_idle`, under the same lock.
+        let r = unsafe { &*(at as *const Resource) };
+        // (Cheap tests first, without the texture's lock.)
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !r.host.placed.load(Relaxed) || !crate::host::long_ago(used, 30_000, 60) {
+            continue;
+        }
+        if fills(&r.desc) && !crate::texture::host_wrote(at) {
+            // The usual sweep's.
+            continue;
+        }
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let dead = made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            }) && !crate::texture::committed(r.data().cast_const(), 1);
+            if dead { made.take() } else { None }
+        };
+        let Some((host, twin)) = gone else { continue };
+        crate::texture::forget(at);
+        r.host.gone.store(true, Relaxed);
+        let size = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+        bytes += size;
+        DEAD_TARGETS[0].fetch_add(1, Relaxed);
+        DEAD_TARGETS[1].fetch_add(size, Relaxed);
+        crate::host::retire(host);
+        if let Some(twin) = twin {
+            crate::host::retire(twin);
+        }
+    }
+    if bytes > 0 {
+        crate::host::trail(|| format!("sweep: dead render-target copies let go over the card's line ({} KiB)", bytes >> 10));
+    }
+    bytes
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
