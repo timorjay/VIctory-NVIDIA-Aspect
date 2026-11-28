@@ -51,6 +51,9 @@ pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+// The heaps' records asked for at the title's submit (VICTORY_HEAP_SYNC_AT_SUBMIT).
+#[cfg(windows)]
+mod heap_marks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
