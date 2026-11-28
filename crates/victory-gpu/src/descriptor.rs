@@ -341,11 +341,25 @@ pub(crate) fn sync_heaps() {
         kinds[4] += before.len() as u64 - of_tables;
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
+        // Only the slots that have a host slot (`mirrored_count`): past the
+        // cap (500,000 of the title's 1,245,184 on NVIDIA) lies the title's
+        // ring of per-draw tables, which draws read where it is. It was
+        // asked about and read every round all the same, and the reads
+        // thrown away: about 32 MB of the 47 MB read a frame. Asked up to the
+        // page that holds the last mirrored slot (a part of a page asked
+        // stays written for the next asking, `watch::Tracked::take`).
+        let mirrored_end = (start + u64::from(mirrored_count) * step).min(end);
+        let asked_end = if mirrored_only() {
+            (mirrored_end as usize).next_multiple_of(crate::watch::PAGE).min(end as usize)
+        } else {
+            end as usize
+        };
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
+        let taken = written.take(start as usize, asked_end);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
+            let range_end = if mirrored_only() { range_end.min(mirrored_end as usize) } else { range_end };
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
@@ -393,15 +407,26 @@ pub(crate) fn sync_heaps() {
                 } else {
                     // The page's records are read through the kernel, into a
                     // copy: a page the title unmaps meanwhile fails the read
-                    // where 2,048 reads in place would fault.
-                    page_bytes.resize(to - from, 0);
-                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    // where 2,048 reads in place would fault. Only the
+                    // records that have host slots are read.
+                    let count = if mirrored_only() {
+                        (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first))
+                    } else {
+                        u64::MAX
+                    };
+                    if count == 0 {
+                        continue;
+                    }
+                    let (read_from, read_len) =
+                        if count == u64::MAX { (from, to - from) } else { (lead, (count * step) as usize) };
+                    page_bytes.resize(read_len, 0);
+                    if !crate::host::read_into(read_from as *const u8, &mut page_bytes) {
                         continue;
                     }
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
-                    out.bytes += (to - from) as u64;
-                    let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
+                    out.bytes += read_len as u64;
+                    let Some(records) = page_bytes.get(lead.wrapping_sub(read_from)..) else {
                         continue;
                     };
                     let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
@@ -508,6 +533,19 @@ pub(crate) fn sync_heaps() {
 /// ([`sync_in_place`]), since the last frame line.
 #[cfg(windows)]
 static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+/// Whether the heap-record sync asks about and reads only the title slots
+/// that have host slots (`VICTORY_SYNC_MIRRORED_ONLY=0`: the whole heap, as
+/// before). Diagnostics: `VICTORY_AB=<s>,VICTORY_SYNC_MIRRORED_ONLY`.
+fn mirrored_only() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SYNC_MIRRORED_ONLY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_MIRRORED_ONLY").is_none_or(|v| v != "0"))
+}
 
 /// Whether [`sync_heaps`] reads a changed page's records where they are, each
 /// once, and compares each with the one last seen as it reads it, 32 bytes at
