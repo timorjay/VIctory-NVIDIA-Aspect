@@ -2752,6 +2752,8 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// What constants read at a copy's place need (`VICTORY_PLACED_SNAPSHOT`).
+    placed: place::Snapshots,
 }
 
 impl Deferred {
@@ -7632,6 +7634,7 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        deferred.placed.title_copy(dst as usize, len);
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
@@ -8074,6 +8077,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
+        deferred.placed.title_run();
         drop(deferred);
         self.changed_something();
     }
@@ -8498,6 +8502,7 @@ fn split_line(frames: f64) {
     card_rec::line(frames);
     crate::texture::card::line(frames);
     merge::line(frames);
+    place::snapshot_line(frames);
     memory_stack_line();
 }
 

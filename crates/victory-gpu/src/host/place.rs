@@ -50,6 +50,131 @@ const MOST: usize = 8 << 20;
 /// out of a host copy, and texture copies out of one.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether a constant buffer that reads only bytes a copy at its place wrote
+/// earlier in the same list is read out of that copy's destination on the
+/// card, at the draw's place ([`HostList::place_constant`];
+/// `VICTORY_PLACED_SNAPSHOT=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs: what a recording records while it is
+/// off is filled as before).
+///
+/// Before: such constants (a slot of a descriptor table, or a root constant
+/// buffer that is not 256-byte aligned in its host copy) are a fill of the
+/// list's upload memory at submission, out of title memory, which takes the
+/// copy at submission too ([`Placed::prepare`]). So they read the copy as the
+/// CPU made it there: its source as title memory held it at submission, not
+/// as a dispatch ahead of it in the submission left it (the card's copy reads
+/// that), and not what a dispatch between the copy and the draw wrote over
+/// it. Where flights in the air may write the source or the destination,
+/// title memory is not given the copy at submission at all, and the fill is
+/// a step that reads the destination on the CPU: the submission waits for
+/// those flights ([`Waits::ForReaders`]). With the steps done on the card
+/// (`VICTORY_CARD_STEPS`) such a fill is taken to the card, in front of all
+/// the lists, so ahead of the copy that stands before it in its list: the
+/// plan refuses it, and a submission cannot be cut inside one list, so it
+/// waits as well (`card_steps::placed_order`). The title's ring of constants
+/// is written that way, one copy of a few hundred bytes a frame with the
+/// draws behind it reading it (run n19: 40 to 60 ms stood until the flights
+/// had landed).
+///
+/// Now: the list copies the bytes out of the destination's host copy, behind
+/// a barrier for everything recorded before, into a buffer of its own, and
+/// the constants are read there. That is what a root constant buffer that is
+/// aligned in its host copy already reads (`draw::root_view` points it at the
+/// host copy itself), and what D3D12's order says the draw sees. No step is
+/// added: nothing is read on the CPU, so nothing waits for it, and the plan
+/// of steps done on the card has no fill behind the copy to refuse. Taken
+/// only where the last copy at its place in this recording that meets the
+/// bytes wrote all of them, into one host copy; a buffer copy done on the CPU
+/// over them, or a step of ours that may write anything, recorded since,
+/// gives them back to the fill ([`Snapshots`]).
+///
+/// Beside the other switches: nothing is written on the CPU's side of a host
+/// copy or in title memory (the copy's own `Shadow::placed_copy`, which waits
+/// for the sends' copies, is as it was), so `VICTORY_SEND_FUSED`,
+/// `VICTORY_SEND_DMA` and the send thread have nothing new to wait for: the
+/// sends reach the card ahead of the lists, the copy after them, the read
+/// after the copy. `VICTORY_CARD_MERGE`'s pass runs ahead of the lists too,
+/// and keeps the copy's bytes off the card's side until the copy's place
+/// (`merge::placed_writing`): the read is behind it. No step is done at
+/// submission, so `VICTORY_ONE_JOIN` has nothing to join (the copy stays a
+/// point where it joins). It is recorded into the title's list by the thread
+/// that records it, as the copy is; `VICTORY_CARD_RECORD_SEND` records only
+/// lists of ours on the send thread, and they stand ahead of the title's.
+///
+/// Ported from trustno1-coder/VIctory-NVIDIA af242dab (`place_constant`,
+/// GPL-3.0), where it is on by default and turns `VICTORY_PLACED_ORDER` on
+/// with it. It changes the bytes a draw reads where a dispatch wrote the
+/// copy's source earlier in the submission, or its destination between the
+/// copy and the draw (the card's bytes now, the CPU's before): to be checked
+/// in the title (the opening and a crowded scene, captures against the switch
+/// off, `VICTORY_REFRESH_CHECK=1`).
+pub(super) fn snapshot() -> bool {
+    crate::asked!("VICTORY_PLACED_SNAPSHOT")
+}
+
+/// Since the last frame line: constants read at a copy's place
+/// ([`snapshot`]), and their bytes.
+static SNAPSHOT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The buffers constants are read into at a copy's place hold at least this
+/// many bytes (one constant buffer of the most a view shows).
+const SNAPSHOT_BUFFER: u64 = 64 << 10;
+
+/// What a recording keeps for [`HostList::place_constant`]; emptied with the
+/// list's other steps.
+#[derive(Default)]
+pub(super) struct Snapshots {
+    /// What copies at their place wrote, in the list's order:
+    /// `[dst, dst + len)` and the destination's host copy.
+    written: Vec<(usize, usize, std::sync::Arc<Shadow>)>,
+    /// The buffer constants are copied into: its bytes, the bytes used.
+    buffer: Option<(ID3D12Resource, u64, u64)>,
+}
+
+impl Snapshots {
+    /// A buffer copy done on the CPU at submission writes title memory
+    /// `[at, at + len)`: a copy at its place is not the last to write it any
+    /// more, and a fill reads it as before.
+    pub(super) fn title_copy(&mut self, at: usize, len: usize) {
+        if !self.written.is_empty() {
+            forget_under(&mut self.written, at, at.saturating_add(len));
+        }
+    }
+
+    /// A step of ours that may write any title memory was recorded.
+    pub(super) fn title_run(&mut self) {
+        self.written.clear();
+    }
+}
+
+/// Of `written`, what meets `[from, to)` goes: all of it, however little
+/// meets (a copy at its place is the last word on all of its bytes or on
+/// none).
+fn forget_under<T>(written: &mut Vec<(usize, usize, T)>, from: usize, to: usize) {
+    written.retain(|&(a, b, _)| b <= from || to <= a);
+}
+
+/// Of `written` (ranges in the order they were written, each with what wrote
+/// it): what wrote `[from, to)` last, if that wrote all of it. `None` if the
+/// last one that meets it leaves some of it out, or none meets it.
+fn last_cover<T>(written: &[(usize, usize, T)], from: usize, to: usize) -> Option<&T> {
+    let (a, b, by) = written.iter().rev().find(|&&(a, b, _)| a < to && from < b)?;
+    (*a <= from && to <= *b).then_some(by)
+}
+
+/// [`SNAPSHOT_STATS`] on a line of its own, at the frame line.
+#[cfg(feature = "diagnostics")]
+pub(super) fn snapshot_line(frames: f64) {
+    let [n, bytes] = std::array::from_fn(|i| SNAPSHOT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if n == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "constants read at a copy's place in its list per frame (VICTORY_PLACED_SNAPSHOT): {n:.1}, {:.1} KB",
+        bytes / 1e3
+    );
+}
+
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
     pub(super) dst: usize,
@@ -62,6 +187,12 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether the source is taken on the CPU at submission (into upload
+    /// memory of the list), not read out of a host copy on the card.
+    pub(super) fn source_on_cpu(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -248,6 +379,9 @@ impl HostList {
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
+        if snapshot() {
+            deferred.placed.written.push((dst, dst + len, to.clone()));
+        }
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,
@@ -258,6 +392,68 @@ impl HostList {
         deferred.title_written();
         self.changed_something();
         true
+    }
+
+    /// For a constant buffer of `len` bytes of title memory at `src`, with
+    /// [`snapshot`]: if a copy at its place earlier in this recording wrote
+    /// all of them last, a buffer that holds them as the card has them here
+    /// (readable as constants), and their address on the card. `None`: they
+    /// are filled at submission, as before.
+    pub(crate) fn place_constant(&self, src: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
+        if len == 0 || !on() || !snapshot() {
+            return None;
+        }
+        let host = host()?;
+        let end = src.checked_add(len)?;
+        let room = (len as u64).next_multiple_of(256);
+        let (from, ready) = {
+            let mut deferred = self.deferred();
+            let from = last_cover(&deferred.placed.written, src, end)?.clone();
+            let (start, bytes) = from.span();
+            if from.in_place() || (src as u64) < start || end as u64 > start + bytes {
+                return None;
+            }
+            let ready = match &mut deferred.placed.buffer {
+                Some((buffer, cap, used)) if *used + room <= *cap => {
+                    let at = *used;
+                    *used += room;
+                    Some((buffer.clone(), at))
+                }
+                _ => None,
+            };
+            (from, ready)
+        };
+        let (buffer, at) = match ready {
+            Some(ready) => ready,
+            None => {
+                let cap = room.max(SNAPSHOT_BUFFER);
+                let buffer = host.uav_buffer(cap)?;
+                name(&buffer, || "constants read at a copy's place".into());
+                self.keep(&buffer);
+                self.deferred().placed.buffer = Some((buffer.clone(), cap, room));
+                (buffer, 0)
+            }
+        };
+        SNAPSHOT_STATS[0].fetch_add(1, Ordering::Relaxed);
+        SNAPSHOT_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.note_op(|| format!("constants of {len} bytes at {src:#x} read at a copy's place (VICTORY_PLACED_SNAPSHOT)"));
+        let (read, dest) = (D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: an open list; the buffer is the list's until it is reset
+        // (kept), `from` a live host copy (the copy's step holds it) that
+        // holds `[src, end)`, and `at..at + len` lies in the buffer. The
+        // buffer is promoted from the common state by its first copy, and
+        // left readable after each.
+        unsafe {
+            if at > 0 {
+                self.list.ResourceBarrier(&[transition(&buffer, read, dest)]);
+            }
+            wait_for_all(host, &self.list);
+            self.list.CopyBufferRegion(&buffer, at, &from.buffer, from.offset(src as u64), len as u64);
+            self.list.ResourceBarrier(&[transition(&buffer, dest, read)]);
+            let gpu = buffer.GetGPUVirtualAddress() + at;
+            Some((buffer, gpu))
+        }
     }
 
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by
@@ -293,6 +489,33 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    /// The last copy that meets a range is the one that counts, and only if
+    /// it wrote all of it ([`super::snapshot`]).
+    #[test]
+    fn constants_are_read_at_a_copy_only_where_it_wrote_them_last() {
+        let written = [(1000, 1512, 'a'), (2000, 2256, 'b'), (1256, 1512, 'c')];
+        let cover = |from, to| super::last_cover(&written, from, to).copied();
+        assert_eq!(cover(1000, 1256), Some('a'));
+        // A later copy over part of the first.
+        assert_eq!(cover(1256, 1512), Some('c'));
+        assert_eq!(cover(1300, 1400), Some('c'));
+        assert_eq!(cover(1000, 1512), None, "the last one leaves some of it out");
+        assert_eq!(cover(2000, 2256), Some('b'));
+        assert_eq!(cover(1990, 2010), None);
+        assert_eq!(cover(2256, 2300), None, "none meets it");
+        assert_eq!(cover(0, 1000), None);
+        assert!(super::last_cover::<()>(&[], 0, 1).is_none());
+        // A copy on the CPU over a byte of the second takes it away; the
+        // others are kept (and read through).
+        let mut left = written.to_vec();
+        super::forget_under(&mut left, 2255, 2260);
+        assert_eq!(left, [(1000, 1512, 'a'), (1256, 1512, 'c')]);
+        super::forget_under(&mut left, 1512, 2000);
+        assert_eq!(left.len(), 2, "next to them, not over them");
+        super::forget_under(&mut left, 1300, 1301);
+        assert_eq!(super::last_cover(&left, 1300, 1400), None, "both go");
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.
