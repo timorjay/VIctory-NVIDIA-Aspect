@@ -567,6 +567,11 @@ fn bury(finished: u64) {
 /// Only what is already due is sent ([`bury_lag`] and [`land`]'s lag are
 /// unchanged).
 fn reaper() -> Option<&'static std::sync::mpsc::Sender<Reaped>> {
+    // Diagnostics: on and off while the title runs (`VICTORY_AB=<s>,VICTORY_REAPER`).
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_REAPER") == Some(false) {
+        return None;
+    }
     static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Reaped>>> = OnceLock::new();
     REAPER
         .get_or_init(|| {
