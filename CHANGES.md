@@ -8,6 +8,38 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## The submitting thread, rounds three and four (2026-11-28, branch `CPU-WORK`)
+
+**Round three:** six packages (M to R) from trustno1-coder/VIctory-NVIDIA's commits since the split:
+- card room from the budget, the heap-record round at submit, wider helper priority;
+- exact texture refreshes, texture queue batching;
+- the placed-constant snapshot;
+- early depth, lean wave meetings;
+- soft views (`copies`);
+- the memory stack.
+
+**Round four:** eight packages (S to Z) from stellarr-studio/kelvaroq's public patches:
+- constants shown on host copies, write-watch askings by reservation, trimmed submit clocks, a draws-off mode;
+- asynchronous present;
+- batched residency, short and scoped remap locks, staging classes;
+- mesh launch by an amplification stage, scoped compare barriers, joined fetch copies;
+- read-only copies in CPU-visible VRAM, a second fetch queue;
+- PC-size settings, the high-performance adapter, paired wave64;
+- the title's page pool in committed slabs opened for the card (UMA).
+
+Every new switch is off by default. They are listed with their sources and in-game checks in
+[docs/cpu-switches.md](docs/cpu-switches.md) (sections 9 and 10). The steps for testing them are in
+[docs/CPU-WORK-HANDOFF.md](docs/CPU-WORK-HANDOFF.md).
+
+Two changes act without a switch being set:
+- `VICTORY_PLACED_WAITS` is on: with card steps, a copy at its place that waits for flights refuses the plan. `=0`
+  restores the old behaviour.
+- The CLZERO emulation no longer crashes on a guarded line (`console_insn.rs`; Kelvaroq issue #14).
+
+**None was run in the title.** Each was type-checked for `x86_64-pc-windows-msvc`, with and without diagnostics and
+with the tests, and checked with clippy; no new warnings. The `xtask`, `victory-formats` and `victory-shader` tests
+pass.
+
 ## The submitting thread, second round: every finding behind a switch (2026-11-28, branch `CPU-WORK`)
 
 The rest of the research's findings, made in 13 packages and merged one by one. Each package is a merge commit,
