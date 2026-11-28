@@ -210,7 +210,7 @@ impl Tables {
             })
             .collect();
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|entry| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -222,10 +222,17 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // Every entry but the first repeats its widths here (unused)
+                // and keeps 31 indices; the first stores 32 indices instead.
+                // Only 15 slots for set 1 are read past the first entry, which
+                // no entry uses (0 bits).
+                let count = if entry == 0 {
+                    32
+                } else {
+                    r.u16();
+                    31
+                };
+                for v in &mut ix.ix.as_flattened_mut()[..count] {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -1193,6 +1200,22 @@ mod tests {
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
+    }
+
+    /// The first BC7 dictionary entry does not repeat its widths: its first
+    /// u16 is already index 0 (2, 1, then zeros in the shipped file), where
+    /// every later entry's first u16 is its widths again.
+    #[test]
+    fn the_first_bc7_entry_keeps_its_first_index() {
+        let t = super::Tables::builtin().unwrap();
+        let (_, first) = &t.bc7[0];
+        assert_eq!(first.bits, [4, 0]);
+        assert_eq!(first.ix[0][..3], [2, 1, 0]);
+        assert!(first.ix[0][3..].iter().all(|&v| v == 0));
+        // Entry 1 (widths 3) starts with its widths repeated, which is skipped.
+        let (_, second) = &t.bc7[1];
+        assert_eq!(second.bits, [3, 0]);
+        assert_eq!(second.ix[0][..2], [1, 0]);
     }
 
     use super::*;
