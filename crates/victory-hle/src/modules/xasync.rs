@@ -234,6 +234,14 @@ impl Queue {
             delayed.insert(id, task);
         }
         let queue = self.clone();
+        // A thread each (2 MB of stack reserved, every DLL told of it): how
+        // many, to know whether one timer thread is worth it (list review
+        // H-4).
+        static SPAWNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SPAWNED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 64 {
+            tracing::info!(threads = n, delay_ms, "delayed task queue callbacks so far, a thread each");
+        }
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
             // Gone if the queue was terminated meanwhile, which canceled it.
