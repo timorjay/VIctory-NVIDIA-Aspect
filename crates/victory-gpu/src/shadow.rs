@@ -2470,6 +2470,160 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     }
 }
 
+/// A call of [`wide_each`] begun and not waited for ([`wide_each_begun`]):
+/// its items are on the helpers' queue and the caller goes on with other
+/// work. [`Begun::finish`] (or dropping it) does the items no helper has
+/// taken and waits for the rest; until then nothing the items write may be
+/// read, nor anything they read written.
+///
+/// `wide_each` forks and joins: some 64 flushes of refreshes a frame each
+/// woke the helpers and waited for the last item, the longest deciding
+/// (Victory-Blueyes fm14: 7.6 ms a frame of such waiting). RPCS3's DMA
+/// offload thread takes copies off the thread that records and is waited for
+/// once, before the submit (`rsx::dma_manager::sync`, VKGSRender.cpp
+/// `close_and_submit_command_buffer`); research 2026-11-28,
+/// `docs/cpu-research/16-emulator-mirrors.md` design 1.
+///
+/// An item may spread work of its own ([`wide_each`] inside it: `take_all`'s
+/// pieces, a texture's bands with `VICTORY_TEXTURE_PIECES`), on a helper or on
+/// the thread that finishes: that inner call is joined as always, and with
+/// [`own_only`] its caller takes only that call's jobs, never another item
+/// of this one (the texture bands need that, and are off without it).
+pub(crate) struct Begun {
+    spread: Option<Spread>,
+    ends: Arc<AtomicU64>,
+    work: Arc<dyn Fn(usize) + Send + Sync>,
+}
+
+/// [`wide_each`], begun: every item to the helpers (the caller is not
+/// there to take any until [`Begun::finish`]), nothing waited for. With
+/// [`two_ends`] the caller takes its items from the back when it finishes.
+/// No probe ([`probe_us`]): the point is that the caller goes on.
+pub(crate) fn wide_each_begun(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Begun {
+    let ends = Arc::new(AtomicU64::new((n as u64) << 32));
+    let work: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(work);
+    if n == 0 {
+        return Begun { spread: None, ends, work };
+    }
+    #[cfg(feature = "diagnostics")]
+    counted(0, 1);
+    let jobs = (0..wide_threads().min(n))
+        .map(|_| {
+            let (ends, work) = (ends.clone(), work.clone());
+            Box::new(move || {
+                while let Some(i) = next_item(&ends, false) {
+                    work(i);
+                }
+            }) as Job
+        })
+        .collect();
+    Begun { spread: Some(Spread::start(jobs, 0)), ends, work }
+}
+
+/// [`wide_each`]'s next item from the front, or from the back, of those not
+/// taken yet: [front, end) as end << 32 | front.
+fn next_item(ends: &AtomicU64, back: bool) -> Option<usize> {
+    let mut now = ends.load(Ordering::Relaxed);
+    loop {
+        let (front, end) = (now & 0xffff_ffff, now >> 32);
+        if front >= end {
+            return None;
+        }
+        let (next, i) = if back { ((end - 1) << 32 | front, end - 1) } else { (end << 32 | (front + 1), front) };
+        match ends.compare_exchange_weak(now, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(i as usize),
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+impl Begun {
+    /// Whether every item is done already (nothing would be waited for).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn done(&self) -> bool {
+        self.spread.as_ref().is_none_or(|s| s.left.n.load(Ordering::Acquire) == 0)
+    }
+
+    /// The items no helper has taken, here, and then the wait for the rest.
+    pub(crate) fn finish(mut self) {
+        self.join();
+    }
+
+    fn join(&mut self) {
+        let Some(spread) = self.spread.take() else {
+            return;
+        };
+        let _waiting = crate::timeline::span("work handed to threads, waited for");
+        let back = two_ends();
+        while let Some(i) = next_item(&self.ends, back) {
+            (self.work)(i);
+        }
+        spread.finish();
+    }
+}
+
+impl Drop for Begun {
+    /// Never left running: whoever drops it waits as [`Begun::finish`] does.
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+#[cfg(test)]
+mod begun_tests {
+    use super::{wide_each, wide_each_begun};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A begun call's items are each done once, whatever spread work the
+    /// caller does meanwhile; finishing or dropping it waits for all; two
+    /// stand at once, from several callers, with calls nested in items.
+    #[test]
+    fn begun_items_are_done_once_and_waited_for() {
+        let callers: Vec<_> = (0..3)
+            .map(|c| {
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        let n = [0, 1, 2, 3, 17, 300][(round + c) % 6];
+                        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..2 * n).map(|_| AtomicUsize::new(0)).collect());
+                        let (a, b) = (seen.clone(), seen.clone());
+                        let first = wide_each_begun(n, move |i| {
+                            if i % 5 == 0 {
+                                let a = a.clone();
+                                wide_each(3, move |k| {
+                                    if k == 0 {
+                                        a[i].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                });
+                            } else {
+                                a[i].fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                        let other = Arc::new(AtomicUsize::new(0));
+                        let o = other.clone();
+                        wide_each(40, move |_| {
+                            o.fetch_add(1, Ordering::Relaxed);
+                        });
+                        assert_eq!(other.load(Ordering::Relaxed), 40);
+                        let second = wide_each_begun(n, move |i| {
+                            b[n + i].fetch_add(1, Ordering::Relaxed);
+                        });
+                        if round % 2 == 0 {
+                            second.finish();
+                            first.finish();
+                        } else {
+                            drop(first);
+                            drop(second);
+                        }
+                        assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == 1), "caller {c}, {n} items");
+                    }
+                })
+            })
+            .collect();
+        callers.into_iter().for_each(|c| c.join().unwrap());
+    }
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
