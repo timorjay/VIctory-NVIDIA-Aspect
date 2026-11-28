@@ -1337,6 +1337,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// The prelude was reset with the list and left open and empty
+    /// ([`reset_aside`]): its next recording begins without a reset.
+    prelude_open: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1393,6 +1396,30 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a host list's reset ([`HostList::reset`]) resets its prelude too,
+/// and leaves it open and empty, so that the submission that next records
+/// it (`HostList::prelude`, on the submitting thread, for every list with a
+/// texture transition or a twin copy) does not reset it
+/// (`VICTORY_RESET_ASIDE=1`; off by default; also by `VICTORY_AB`).
+///
+/// The reset runs where the list's own does: on `victory-reaper`
+/// ([`reaper`]) for landed lists, or on the title's thread that resets the
+/// list. Every submission of the list has run then, its prelude's with it.
+/// A prelude left open and not needed by the next submission stays open
+/// (it is not executed). The switch decides only whether a reset opens the
+/// prelude; `prelude` always honours what it finds, so it can flip while
+/// the title runs.
+///
+/// Ported from kylepelham/El1xr 5875dfcc88df (`VICTORY_RESET_ASIDE`, the
+/// prelude half: `run_wait::reset_ahead` and `run_wait::open`). Our landed
+/// lists were already reset on `victory-reaper`. El1xr measured, for both
+/// halves together, prep -1.0 ms and run_other -0.57 ms a frame (batch 5M,
+/// RTX 5090 / Ryzen 9 9950X3D); the prelude reset alone moved run_other
+/// -1.1 ms (5g).
+fn reset_aside() -> bool {
+    crate::asked!("VICTORY_RESET_ASIDE")
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -4377,6 +4404,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                prelude_open: std::sync::atomic::AtomicBool::new(false),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -6628,8 +6656,29 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        if reset_aside() {
+            self.prelude_ahead();
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// [`reset_aside`]: the prelude, if the list has one that is not open
+    /// already, is reset and left open. Only from [`HostList::reset`].
+    fn prelude_ahead(&self) {
+        let Some(Some((allocator, list))) = self.prelude.get() else {
+            return;
+        };
+        if self.prelude_open.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: every submission of the list has run, its prelude's
+        // with it; the prelude is closed (it is open only when marked).
+        let reset = unsafe { allocator.Reset().and_then(|()| list.Reset(allocator, None)) };
+        match reset {
+            Ok(()) => self.prelude_open.store(true, Ordering::Release),
+            Err(e) => fail(format_args!("a host state prelude did not reset ({e})")),
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -6978,11 +7027,16 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // Reset and left open by the list's reset ([`reset_aside`]): as a
+        // reset here would leave it.
+        let open = self.prelude_open.swap(false, Ordering::AcqRel);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            (if open { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                if !open {
+                    list.Reset(allocator, None)?;
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
