@@ -33,7 +33,8 @@ use super::host::{GraphicsState, HostPipeline, TargetFormats};
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    /// Shared by every pending pipeline with the same state ([`shared`]).
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
@@ -63,6 +64,40 @@ pub(crate) struct Pending {
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
 unsafe impl Send for Pending {}
+
+/// A graphics state in [`STATES`], held there weakly.
+struct Kept(std::sync::Weak<GraphicsState>);
+
+// SAFETY: as for [`Pending`]: a shared state is only read once made, and
+// its input elements point into its own names, which move with it.
+unsafe impl Send for Kept {}
+
+/// The graphics states of the pending pipelines, by the BLAKE3 of their
+/// description ([`GraphicsState::describe`], which names every field).
+/// The title creates some 84,000 pipelines from a few thousand states, and
+/// each held its own copy (some 600 bytes, and its input names): now
+/// pipelines with the same state share one.
+static STATES: Mutex<Option<std::collections::HashMap<[u8; 32], Kept>>> = Mutex::new(None);
+
+/// The state of `graphics` (whose description is `described`) shared with
+/// the pending pipelines that have the same one.
+fn shared(graphics: Box<GraphicsState>, described: &str) -> Arc<GraphicsState> {
+    let id = *blake3::hash(described.as_bytes()).as_bytes();
+    let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let states = states.get_or_insert_with(Default::default);
+    if let Some(kept) = states.get(&id).and_then(|k| k.0.upgrade()) {
+        return kept;
+    }
+    // Those no pipeline holds any more go when the table has doubled since.
+    static PRUNED_AT: AtomicUsize = AtomicUsize::new(1024);
+    if states.len() >= PRUNED_AT.load(Ordering::Relaxed) {
+        states.retain(|_, k| k.0.strong_count() > 0);
+        PRUNED_AT.store((states.len() * 2).max(1024), Ordering::Relaxed);
+    }
+    let graphics: Arc<GraphicsState> = Arc::from(graphics);
+    states.insert(id, Kept(Arc::downgrade(&graphics)));
+    graphics
+}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
@@ -73,7 +108,9 @@ impl Pending {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let described = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
+        key.update(described.as_bytes());
+        let graphics = graphics.map(|g| shared(g, &described));
         Pending {
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
