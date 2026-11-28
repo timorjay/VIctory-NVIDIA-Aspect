@@ -1371,6 +1371,10 @@ pub(crate) struct HostList {
     /// and a submission of it without one closes it first. Nothing records
     /// into such a list: its title list is closed until that Reset.
     pristine: std::sync::atomic::AtomicBool,
+    /// A texture detiled on the card (`crate::texture::card`) set the
+    /// list's compute root signature and pipeline since a draw or dispatch
+    /// last bound its own: the next one binds again (`crate::draw`).
+    pub(crate) card_state: std::sync::atomic::AtomicBool,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -4388,6 +4392,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 pristine: std::sync::atomic::AtomicBool::new(false),
+                card_state: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -7923,6 +7928,7 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    crate::texture::card::line(frames);
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,

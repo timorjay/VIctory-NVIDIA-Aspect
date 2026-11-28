@@ -32,6 +32,8 @@
 
 use std::sync::OnceLock;
 
+pub mod card;
+
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Swizzle(pub u32);

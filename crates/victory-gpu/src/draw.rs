@@ -1539,6 +1539,13 @@ impl State {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
+        // A texture detiled on the card since the last bind (an upload for
+        // a copy, or the ones just above) set the shader's own compute root
+        // signature and pipeline (`crate::texture::card`).
+        if list.card_state.swap(false, Ordering::Relaxed) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1784,6 +1791,15 @@ impl State {
                     return false;
                 }
             }
+        }
+        // A texture this bind uploaded was detiled on the card, whose shader
+        // replaced the pipeline, and the compute root signature with a
+        // dispatch's root arguments (`crate::texture::card`): bound again.
+        // Its uploads are recorded by now, so that binding records none.
+        if list.card_state.swap(false, Ordering::Relaxed) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            return self.bind(list, p, compute);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
