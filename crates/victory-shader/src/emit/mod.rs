@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod disjoint;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -190,6 +191,35 @@ pub fn group_sync() -> u8 {
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+}
+
+/// Whether a console waterfall loop over a first-lane table offset that the
+/// per-lane proof cannot follow may be proven by its exact shape, and so run
+/// as one pass where each lane loads its own entry (`resource.rs`
+/// `Tracer::waterfall_shape`; KyleS98/VIctory-Neo 37b0ace, tiadiff/
+/// VIctory-NVIDIA-LowStutter d780a1f20d). `VICTORY_WATERFALL_SHAPE=1` turns
+/// it on; off by default. A card-side gain (theirs: the card 27.6 -> 24.4 ms a
+/// frame on an RTX 3090 Ti), worth trying where the card is the limit. Read
+/// once: part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does). Picture to compare in game: Neo once suspected it of
+/// a dark patch on a wall, then saw the patch as often without it.
+pub fn waterfall_shape() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_SHAPE").is_some_and(|v| v != "0"))
+}
+
+/// Whether the group barriers before LDS writes of a console wave64 program run as two host
+/// waves of 32 (NVIDIA) are left out where the writes since the last barrier cannot touch the
+/// same bytes: constant dword slots, or byte residues modulo a stride of one address
+/// (`disjoint.rs`; after ToLIManl/VIctory-Hydra's DisjointConst and DisjointStride, there 60-67%
+/// fewer such barriers, checked bit-exact on an RTX 3060 and on WARP). Also the barrier before
+/// a read after a read, and before the first access after the title's own waiting
+/// `s_barrier`. `VICTORY_DISJOINT_BARRIERS=1` turns it on; off by default. A card-side gain
+/// only. Read once: part of the translation, so the shader cache keys on it (`victory-gpu`'s
+/// does). To compare in game: the picture of programs with LDS in groups over 32 threads.
+pub fn disjoint_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DISJOINT_BARRIERS").is_some_and(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
