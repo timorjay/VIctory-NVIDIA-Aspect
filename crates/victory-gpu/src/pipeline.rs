@@ -194,7 +194,15 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// The host shader, but for its code, which is in `dxil`.
     pub(crate) host: victory_shader::emit::HostShader,
+    /// The host shader's code ([`Translated::dxil`]): packed while no
+    /// pipeline has asked for it in a minute ([`pack_waiting`]).
+    dxil: Mutex<Dxil>,
+    /// Its bytes.
+    dxil_len: usize,
+    /// When a pipeline last asked for it ([`crate::host::now_ms`]).
+    dxil_used: std::sync::atomic::AtomicU64,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -206,6 +214,73 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+}
+
+/// A translation's code: as made, or packed (zlib) while no pipeline asks
+/// for it.
+#[cfg(windows)]
+enum Dxil {
+    Plain(Arc<[u8]>),
+    Packed(Box<[u8]>),
+}
+
+#[cfg(windows)]
+impl Translated {
+    /// The host shader's code, unpacked again if it was packed (and kept so).
+    pub(crate) fn dxil(&self) -> Arc<[u8]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.dxil_used.store(crate::host::now_ms(), Relaxed);
+        let mut dxil = self.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Dxil::Packed(packed) = &*dxil {
+            let mut out = vec![0u8; self.dxil_len];
+            let (done, rc) = zlib_rs::decompress_slice(&mut out, packed, zlib_rs::InflateConfig::default());
+            // (Packed by us from these bytes: an error is a bug, said once.)
+            if rc != zlib_rs::ReturnCode::Ok || done.len() != self.dxil_len {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::error!(?rc, "a packed translation does not unpack"));
+            }
+            let saved = (self.dxil_len - packed.len()) as u64;
+            KEPT[3].fetch_add(saved, Relaxed);
+            PACKED[2].fetch_sub(1, Relaxed);
+            PACKED[3].fetch_sub(saved, Relaxed);
+            *dxil = Dxil::Plain(out.into());
+        }
+        match &*dxil {
+            Dxil::Plain(bytes) => bytes.clone(),
+            Dxil::Packed(_) => unreachable!("unpacked above"),
+        }
+    }
+
+    /// Packs its code if no pipeline asked for it in `ms` by `now` and none
+    /// holds it now; the bytes that saved.
+    fn pack_if_idle(&self, ms: u64, now: u64) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if now.saturating_sub(self.dxil_used.load(Relaxed)) < ms {
+            return 0;
+        }
+        let plain = {
+            let Ok(dxil) = self.dxil.try_lock() else { return 0 };
+            match &*dxil {
+                // (One a pipeline being made holds is left for next time.)
+                Dxil::Plain(bytes) if Arc::strong_count(bytes) == 1 => bytes.clone(),
+                _ => return 0,
+            }
+        };
+        let Some(packed) = pack(&plain) else { return 0 };
+        let mut dxil = self.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        // Still idle and the same bytes (the copy above holds one count)?
+        let same = matches!(&*dxil, Dxil::Plain(bytes) if Arc::ptr_eq(bytes, &plain) && Arc::strong_count(bytes) == 2);
+        if !same || now.saturating_sub(self.dxil_used.load(Relaxed)) < ms {
+            return 0;
+        }
+        let saved = (plain.len() - packed.len()) as u64;
+        *dxil = Dxil::Packed(packed);
+        // (Counted under the lock, as the unpacking counts it back.)
+        KEPT[3].fetch_sub(saved, Relaxed);
+        PACKED[2].fetch_add(1, Relaxed);
+        PACKED[3].fetch_add(saved, Relaxed);
+        saved
+    }
 }
 
 #[cfg(windows)]
@@ -233,12 +308,12 @@ impl Shader {
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), bytes);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &*t.dxil());
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.dxil_len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -309,9 +384,9 @@ impl Shader {
 }
 
 /// Containers packed while they waited untranslated, and the bytes that
-/// saved.
+/// saved; translations packed now, and the bytes that saves.
 #[cfg(windows)]
-pub(crate) static PACKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) static PACKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Starts the thread that packs waiting containers ([`pack_waiting`]), once
 /// (`VICTORY_SHADER_PACK=0`: not, containers stay as they were given).
@@ -349,17 +424,26 @@ fn pack_waiting() {
     const WAITED_MS: u64 = 60_000;
     use std::sync::atomic::Ordering::Relaxed;
     let now = crate::host::now_ms();
-    let waiting: Vec<Arc<Shader>> = {
+    let (waiting, translated): (Vec<Arc<Shader>>, Vec<Arc<Shader>>) = {
         let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(shaders) = shaders.as_ref() else { return };
-        shaders
+        let waiting = shaders
             .values()
             .filter(|s| {
                 !s.pack_tried.load(Relaxed) && s.translated.get().is_none() && now.saturating_sub(s.made) >= WAITED_MS
             })
             .cloned()
-            .collect()
+            .collect();
+        let translated = shaders.values().filter(|s| s.translated.get().is_some_and(Option::is_some)).cloned().collect();
+        (waiting, translated)
     };
+    // Translations no pipeline asked for in a minute: their code packed too
+    // (a pipeline made later unpacks it first, and makes the same).
+    for shader in translated {
+        if let Some(Some(t)) = shader.translated.get() {
+            t.pack_if_idle(WAITED_MS, now);
+        }
+    }
     for shader in waiting {
         let plain = {
             // (Held by a translation now: looked at again next time.)
@@ -421,8 +505,13 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
+    let mut host = host;
+    let dxil: Arc<[u8]> = std::mem::take(&mut host.dxil).into();
     Ok(Translated {
         host,
+        dxil_len: dxil.len(),
+        dxil: Mutex::new(Dxil::Plain(dxil)),
+        dxil_used: std::sync::atomic::AtomicU64::new(crate::host::now_ms()),
         threads,
         used,
         stores,

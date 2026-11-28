@@ -781,13 +781,15 @@ fn log_memory() {
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB ({} packed while \
          untranslated, {:.0} MB saved; VICTORY_SHADER_PACK), {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
+         {:.0} MB ({} packed now while no pipeline asks for them, {:.0} MB saved); the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
         kept[0],
         mb(kept[1]),
         crate::pipeline::PACKED[0].load(Relaxed),
         mb(crate::pipeline::PACKED[1].load(Relaxed)),
         kept[2],
         mb(kept[3]),
+        crate::pipeline::PACKED[2].load(Relaxed),
+        mb(crate::pipeline::PACKED[3].load(Relaxed)),
         mb(kept[4]),
         mb(kept[5]),
     );
