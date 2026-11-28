@@ -334,6 +334,46 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## CPU list, first round (2026-11-28)
+
+From the separate CPU list (`target/reports/cpu-list-2026-11-28.md`, merged from eight research reports), highest
+expected gain first. Every change was measured in the title, and only those with a gain or no cost were kept.
+
+| Item | Commit | What it does | Switch (default) |
+|---|---|---|---|
+| 4 | `1ed26e3` | Copies that are title memory in place leave a refresh batch before anything is asked or scheduled (Pyxasis, Kajcsi) | |
+| small | `fa933ab` | A refresh with no shader writes pending takes no lock (Marvisak/VIctory pull request 2848) | |
+| 8 | `225af0d` | The journal's write lock is taken only when a submission's asking stands or not as needed; a pipeline bound before is not written again | |
+| 2 | `93d32e7` | A title list's next host list is left open and its reset skipped (about a hundred empty closes and resets a frame) | `VICTORY_PRISTINE_LISTS` (on) |
+| 18 | `744e9d3` | The heap buffer pass looks at a slot once when it is both due and written (Pyxasis, Kajcsi) | |
+| 19 | `72d8e21` | The heap pass's ranges kept by part, not by slot: its spans 1.1-1.4 -> 0.8-0.9 ms a frame (tiadiff a18910fb) | |
+| 13 | `51b31a5` | A contiguous descriptor copy is mirrored with one heap lookup (Marvisak pull request 3265) | |
+| profile | `f4243e4` | Texture read-back buffers kept and used again: 3% of the title threads' samples went to making them | `VICTORY_TEXBACK_POOL` (on) |
+
+### How it was measured
+
+- In-run A/B (`VICTORY_AB`) with 30-second phases lined up with a cycle of the scene: the title's draws a frame went
+  from about 5,600 to 11,400 and back, and the phases with a switch on had more or fewer of them by chance. With
+  23-second phases and a least-squares fit of each switch's effect beside the scene's load (list calls or draws),
+  the effects come out with an error of about 1-3 ms a frame of recording.
+- A CPU profile of the title's busiest threads (`VICTORY_PROFILE`, 2 ms samples over 30 s of the world, named with
+  the PDB through dbghelp): our binding is a third of their samples (`State::bind`, mostly under
+  `execute_indirect`), the submission on the title's thread 12%, descriptors made for indirect draws
+  (`make_listed`, `buffer_srv`) 14%, the Opus audio decode 3%; our own threads are mostly waiting.
+
+### Tried and taken out (no gain that could be measured)
+
+- One hold of the guards' lock for a refresh batch (Marvisak pull request 3585, ported): lock rounds 775 -> 440 and
+  waits 3.5 -> 1.2 ms a frame, but more blocks guarded and more time changing protections; frames the same.
+- Refresh cost by dirty pages (TaynanGT, ported, 1,080 lines): no stale copy with
+  `VICTORY_REFRESH_CHECK=1`, but refreshes and recording no faster here (their 21-54 ms was not this tree's cost).
+- The guards' spin only for faults and the submitting thread; a thread-local view cache; a draw's vertex and index
+  views kept; the targets' states skipped when the list changed nothing (`b05f743`, reverted in `13c203f`); a lock
+  skip in `keep_ref` (dynamic slots hold another resource at nearly every draw); lists' deferred work cleared in
+  place (bigger sets cost more to clear and fill than small ones to grow).
+- Not applicable here: pooling upload buffers (406 made in a whole run), skipping the hash of textures written by
+  the guard's account (none are; all hashing is turn hashes).
+
 ## The list, third pass: memory, correctness, load time, picture options (2026-11-28)
 
 The rest of the open list that needed no precise measurement (the PC was in use), easiest first. Each change was
