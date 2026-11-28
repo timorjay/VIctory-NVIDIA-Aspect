@@ -1479,6 +1479,17 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
+        // As a buffer copy is (`VICTORY_MEMORY_COPY_STEP=1`): a step that
+        // tells the write watch where it wrote, so the submission's one
+        // asking stands and only the textures it overlaps are due again. As
+        // a step of ours (unset), every later flush of the submission asked
+        // the kernel again and every texture was due again (list review
+        // SP-2). Its copy takes the mapped parts of both ranges, where the
+        // step of ours took nothing unless both were wholly committed.
+        if memory_copy_step() {
+            list.defer_copy(dst as *mut u8, src as *const u8, len);
+            return;
+        }
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
@@ -1490,6 +1501,18 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
+}
+
+/// Whether `CopyMemoryToMemoryX` is deferred as a buffer copy is
+/// ([`copy_memory`]; `VICTORY_MEMORY_COPY_STEP=1`, also by `VICTORY_AB`).
+#[cfg(windows)]
+fn memory_copy_step() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_MEMORY_COPY_STEP") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_COPY_STEP").is_some_and(|v| v == "1"))
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
