@@ -834,12 +834,15 @@ fn log_memory() {
     );
     tracing::info!(
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
-         {:.0} MB; of the windows alive, {:.0} MB lie between the lowest and highest address \
-         asked for in each",
+         {:.0} MB, {} staging buffers of unchanged textures emptied {:.0} MB \
+         (VICTORY_STAGING_QUIET_S); of the windows alive, {:.0} MB lie between the lowest and \
+         highest address asked for in each",
         windows[0],
         mb(windows[1]),
         stagings[0],
         mb(stagings[1]),
+        crate::texture::ROOM_LET_GO[0].load(Relaxed),
+        mb(crate::texture::ROOM_LET_GO[1].load(Relaxed)),
         mb(windows[2]),
     );
     tracing::info!(
