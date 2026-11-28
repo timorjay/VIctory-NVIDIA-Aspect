@@ -399,6 +399,54 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     // Those idle too long go, outside the pool's lock.
     let gone = idle_too_long(&mut IDLE.lock().unwrap_or_else(|e| e.into_inner()), crate::host::now_ms());
     drop(gone);
+    trim_idle_lists();
+}
+
+/// The most idle lists looked at by one [`recycle`] ([`trim_idle_lists`]):
+/// each may make an allocator, outside the pool's lock.
+#[cfg(windows)]
+const IDLE_TRIMS: usize = 8;
+
+/// Gives the oldest idle lists that waited 30 s or more a fresh allocator
+/// (`HostList::trim_idle`; it does nothing to one made less than 30 s ago):
+/// a few at a time, taken out of the pool and put back where they were.
+#[cfg(windows)]
+fn trim_idle_lists() {
+    const WAITED_MS: u64 = 30_000;
+    let now = crate::host::now_ms();
+    let taken: Vec<(usize, Idle)> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // Round the pool from the bottom (the oldest), a few a call.
+        let len = idle.0.len();
+        if len == 0 {
+            return;
+        }
+        let from = NEXT.load(std::sync::atomic::Ordering::Relaxed) % len;
+        let mut out = Vec::new();
+        let mut i = from;
+        while i < len && out.len() < IDLE_TRIMS {
+            if now.saturating_sub(idle.0[i].2) >= WAITED_MS {
+                out.push(i);
+            }
+            i += 1;
+        }
+        NEXT.store(if i >= len { 0 } else { i }, std::sync::atomic::Ordering::Relaxed);
+        // Taken from the top down, so that the places stay right.
+        out.iter().rev().map(|&i| (i, idle.0.remove(i))).collect()
+    };
+    if taken.is_empty() {
+        return;
+    }
+    for (_, idle) in &taken {
+        idle.0.trim_idle();
+    }
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    // Back in their places (lowest first), within what the pool has now.
+    for (at, list) in taken.into_iter().rev() {
+        let at = at.min(idle.0.len());
+        idle.0.insert(at, list);
+    }
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut

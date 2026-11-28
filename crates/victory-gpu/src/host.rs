@@ -7769,6 +7769,45 @@ impl HostList {
         Some(buffer)
     }
 
+    /// An idle host list of the pool (reset after its submissions ran, open,
+    /// nothing recorded since): its allocator made again if it is
+    /// [`allocator_trim_ms`] old, and its other kept memory looked at
+    /// ([`HostList::trim_indirect`]). A list going idle kept what its
+    /// recordings since the last trim took, for as long as it waited (the
+    /// pool keeps 256 however long). The list is closed and reset onto the
+    /// new allocator; the old one is retired.
+    pub(crate) fn trim_idle(&self) {
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = allocator_trim_ms();
+        let now = now_ms();
+        if ms == 0 || now.saturating_sub(allocator.1) < ms {
+            return;
+        }
+        let Some(host) = host() else { return };
+        // SAFETY: plain object creation; the list is idle (open, empty), and
+        // its old allocator's last list has run.
+        let swapped = unsafe {
+            host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT).and_then(|new| {
+                self.list.Close()?;
+                match self.list.Reset(&new, None) {
+                    Ok(()) => Ok(new),
+                    Err(e) => {
+                        // Back onto the old one: the list stays usable.
+                        self.list.Reset(&allocator.0, None)?;
+                        Err(e)
+                    }
+                }
+            })
+        };
+        allocator.1 = now;
+        if let Ok(new) = swapped {
+            retire(std::mem::replace(&mut allocator.0, new));
+            ALLOCATORS_TRIMMED.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(allocator);
+        self.trim_indirect();
+    }
+
     /// At a reset where the allocator was made again ([`trim_allocator`],
     /// every 30 s): the list's buffer for clamped indirect arguments goes if
     /// its recordings since the last such reset asked for less than a
