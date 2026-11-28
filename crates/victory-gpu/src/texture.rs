@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod card;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -95,6 +96,11 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// Detiled on the card ([`card`]): the staging buffer holds the
+    /// title's bytes as they lie, and the list's shader detiles them.
+    card: Option<card::Card>,
+    /// Whether `VICTORY_CARD_DETILE` was on when it was made.
+    card_asked: bool,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -945,6 +951,15 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
+    // Detiled on the card ([`card`]): here, ahead of the copies, which
+    // read the card's buffer then.
+    let (source, base) = match &staging.card {
+        Some(card) if card::record(list, &staging.buffer, staging.base, card) => (card::source(card), 0),
+        // (Not recorded: no shader, which a staging buffer of the card's
+        // way is never made without.)
+        Some(_) => return,
+        None => (&staging.buffer, staging.base),
+    };
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
@@ -952,7 +967,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
-            let (gpu, d) = unsafe { (staging.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
+            let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -965,14 +980,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                         d.MipLevels,
                         staging.footprints.len(),
                         staging.size,
-                        staging.base + footprint.Offset,
+                        base + footprint.Offset,
                         f.Width,
                         f.Height,
                         f.Depth,
                         f.RowPitch
                     )
                 },
-                (gpu + staging.base + footprint.Offset, len),
+                (gpu + base + footprint.Offset, len),
             );
         }
         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -985,17 +1000,20 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+            pResource: unsafe { std::mem::transmute_copy(source) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: staging.base + footprint.Offset,
+                    Offset: base + footprint.Offset,
                     ..*footprint
                 },
             },
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    }
+    if let Some(card) = &staging.card {
+        card::copied(list, card);
     }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
@@ -1543,6 +1561,21 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(card) = &self.card {
+            // SAFETY: the staging buffer's mapping, of `card.raw` bytes,
+            // written only here, under `last`'s lock.
+            unsafe { card::stage(card, self.data, tiled) };
+            return;
+        }
+        let started = self.card_asked.then(std::time::Instant::now);
+        self.detile_here(tiled);
+        if let Some(started) = started {
+            card::detiled_on_pc(started.elapsed().as_nanos() as u64);
+        }
+    }
+
+    /// [`Staging::detile`] on the PC.
+    fn detile_here(&self, tiled: &[u8]) {
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -1893,9 +1926,13 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let on_demand = crate::resource::host_tiled(resource).is_some();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
+    // One made with `VICTORY_CARD_DETILE` the other way is made again (by
+    // `VICTORY_AB`); levels on demand are detiled on the PC either way.
+    let card_asked = card::on();
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
+        && (s.card_asked == card_asked || on_demand)
     {
         return Some(s.clone());
     }
@@ -1968,10 +2005,18 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
+    let mips_staged = mips - first;
+    let card = if card_asked {
+        card::plan(&layout, read, on_demand, &footprints, &rows, |i| (first + i as u32 % mips_staged, i as u32 / mips_staged), total)
+    } else {
+        None
+    };
+    // The card's way: the staging buffer holds the tiled bytes only.
+    let staged = card.as_ref().map_or(total, |card| card.raw);
+    let (piece, buffer, base, data) = match crate::pool::staging(host, staged) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = host.upload_buffer(staged)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
@@ -1983,13 +2028,13 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    STAGED[1].fetch_add(staged, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         buffer,
         base,
         _piece: piece,
         #[cfg(feature = "diagnostics")]
-        size: total,
+        size: staged,
         data,
         footprints,
         rows,
@@ -2001,7 +2046,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         serial: copy.serial,
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
-        bytes: total,
+        bytes: staged,
         memory,
         guard_view,
         last: Mutex::default(),
@@ -2013,6 +2058,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        card,
+        card_asked,
     });
     map.insert(resource as usize, s.clone());
     Some(s)
