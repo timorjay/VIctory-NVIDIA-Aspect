@@ -475,7 +475,7 @@ struct Pipeline {
     builder: bool,
     /// Which of `shaders` `VICTORY_SKIP_PIPELINES` names, if any: looked up
     /// at the first draw or dispatch, not at each ([`skipped_shader`]).
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "harness")))]
     skipped: OnceLock<Option<usize>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
@@ -544,7 +544,7 @@ pub(crate) fn making() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "harness")))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -564,7 +564,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "harness")))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     // The launcher's ray-tracing list names 1,034 shaders, and this is asked
     // at every draw and dispatch: the answer is kept with the pipeline, and
@@ -583,7 +583,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     at.map(|i| p.shaders[i].hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "harness")))]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
@@ -666,7 +666,7 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(all(windows, any(feature = "diagnostics", feature = "harness")))]
         skipped: OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)

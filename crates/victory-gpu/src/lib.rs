@@ -19,6 +19,8 @@
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(all(windows, feature = "harness", not(feature = "diagnostics")))]
+mod harness;
 pub mod console;
 // LOCAL (port of fxceless): Series S interface plane laid over the game (VICTORY_COMPOSE=1).
 #[cfg(windows)]
@@ -120,6 +122,12 @@ pub fn switched(switch: &str) -> Option<bool> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn world_shown_for() -> std::time::Duration {
     capture::world_for()
+}
+
+/// [`world_shown_for`] in a build with `harness` and without `diagnostics`.
+#[cfg(all(windows, feature = "harness", not(feature = "diagnostics")))]
+pub fn world_shown_for() -> std::time::Duration {
+    harness::world_for()
 }
 
 /// What the frame is at (`copystat::phase`), for the sampling profiler.

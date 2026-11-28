@@ -23,6 +23,9 @@ walkdir.workspace = true
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
+# A plain release build that scripts/autotest.ps1 can drive and measure
+# (scripted keys, the world mark, VICTORY_SKIP_PIPELINES): see victory-gpu's harness.
+harness = ["victory-hle/harness"]
 diagnostics = [
     "victory-core/diagnostics",
     "victory-hle/diagnostics",

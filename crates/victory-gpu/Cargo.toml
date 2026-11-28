@@ -25,6 +25,9 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# What scripts/autotest.ps1 needs of a build without `diagnostics` (src/harness.rs):
+# a plain release build measured the same way.
+harness = []
 
 [lints]
 workspace = true

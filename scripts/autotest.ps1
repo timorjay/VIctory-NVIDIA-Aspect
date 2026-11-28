@@ -25,6 +25,9 @@
 #                `victory warm --used` can make them ahead of the next run of a new build)
 # -Root          another clone (a worktree of an older commit, say) whose target\diag\victory.exe and
 #                scripts\play-nvidia.ps1 are run instead of this one's: scripts\ab.ps1 measures two builds so
+# -Build         diag (the default) or release: target\<build>\victory.exe. A release build to measure is built with
+#                `cargo build --release -p victory --features harness` (scripted keys and the world mark without the
+#                rest of diagnostics); it writes no captures, CPU or memory lines, so those parts of the summary are empty.
 # -Quality, -SeriesX, -Resolution, -Adapter, -More: as play-nvidia.ps1. Smooth Motion is always off here.
 # Writes summary.txt (for people), summary.json (for scripts\ab.ps1) and warnings.txt (each kind of warning and error
 # the log has, with its count) to -Out.
@@ -37,6 +40,7 @@ param(
     [ValidateRange(0, 3600)][int]$ReadyTimeout = 300,
     [string]$Out,
     [switch]$Captures,
+    [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$FreshCache,
     [switch]$KeepSaves,
     [switch]$NoBook,
@@ -52,8 +56,12 @@ $ErrorActionPreference = 'Stop'
 $own = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $clone = if ($Root) { (Resolve-Path -LiteralPath $Root).Path } else { $own }
 $launcher = Join-Path $clone 'scripts\play-nvidia.ps1'
-$victory = Join-Path $clone 'target\diag\victory.exe'
-if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { Write-Host "No $victory. Build the diagnostics build first (README.md)."; exit 1 }
+$victory = Join-Path $clone "target\$Build\victory.exe"
+if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) {
+    $how = if ($Build -eq 'release') { '`cargo build --release -p victory --features harness`' } else { 'the diagnostics build (README.md)' }
+    Write-Host "No $victory. Build it first: $how."
+    exit 1
+}
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Write-Host "No $Exe."; exit 1 }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 
@@ -100,7 +108,7 @@ if ($Captures) {
 # Seconds after the world at which a frame is captured (-Captures).
 $captureAt = @(2, 5, 8, 11, 14, 17)
 $captureNext = 0
-$launch = @{ Exe = $Exe; NoSmoothMotion = $true; More = $settings }
+$launch = @{ Exe = $Exe; NoSmoothMotion = $true; More = $settings; Build = $Build }
 if ($Quality) { $launch.Quality = $true }
 if ($SeriesX) { $launch.SeriesX = $true }
 if ($Resolution) { $launch.Resolution = $Resolution }

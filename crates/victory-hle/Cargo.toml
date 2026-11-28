@@ -54,6 +54,8 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows", "dep:windows-core"]
+# Scripted keys in a build without `diagnostics` (victory-gpu's `harness`).
+harness = ["victory-gpu/harness"]
 
 [lints]
 workspace = true
