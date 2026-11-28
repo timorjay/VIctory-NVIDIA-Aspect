@@ -193,6 +193,9 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    // (the samplers numbered as in a run: else what the driver keeps of the
+    // pipelines made here names them by other numbers)
+    victory_hle::known_pipelines::use_sampler_order(dir.to_path_buf());
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {

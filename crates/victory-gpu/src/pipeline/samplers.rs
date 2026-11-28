@@ -177,6 +177,18 @@ impl Order {
         order
     }
 
+    /// Makes the samplers the list in `dir` names, in its order, and
+    /// writes nothing ([`read_order_from`]).
+    fn read(device: &ID3D12Device, dir: &Path) -> Order {
+        let keys = std::fs::read_to_string(dir.join(LIST_FILE)).map(|t| parse(&t)).unwrap_or_default();
+        let mut order = Order { seen: HashSet::new(), kept: Vec::new(), file: None };
+        for k in &keys {
+            order.make(device, k);
+        }
+        tracing::info!(samplers = keys.len(), "static samplers are made in the order of the cache's list, which is only read");
+        order
+    }
+
     fn make(&mut self, device: &ID3D12Device, k: &Key) {
         if !self.seen.insert(*k) {
             return;
@@ -215,6 +227,22 @@ impl Order {
 
 static ORDER: Mutex<Option<Order>> = Mutex::new(None);
 
+/// The folder of a list that is read but never written, for a process
+/// with no library of its own ([`read_order_from`]).
+static READ_ONLY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Makes the static samplers in the order of the list in `dir` (the
+/// library's folder) without using that library or writing the list: for
+/// `victory warm`'s processes (list review PL-2). They made the samplers
+/// in the order their pipelines asked for them, so what the driver
+/// compiled there, and kept in its cache on disk for the runs, named the
+/// samplers by other numbers than a run's (see the module's notes on
+/// what that does to a pipeline kept with them). A sampler not in the list
+/// goes after the listed ones, as in a run, but is not added to it.
+pub fn read_order_from(dir: PathBuf) {
+    let _ = READ_ONLY.set(dir);
+}
+
 /// Called before a root signature with `samplers` is made on `device`
 /// (also with none: the first call of a launch makes the list's). `dir`:
 /// the folder of the pipeline library, if there is one.
@@ -229,7 +257,10 @@ pub(crate) fn before(device: &ID3D12Device, samplers: &[D3D12_STATIC_SAMPLER_DES
     }
     let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let first = order.is_none();
-    let order = order.get_or_insert_with(|| Order::start(device, dir));
+    let order = order.get_or_insert_with(|| match (dir, READ_ONLY.get()) {
+        (None, Some(listed)) => Order::read(device, listed),
+        _ => Order::start(device, dir),
+    });
     #[cfg(feature = "diagnostics")]
     if first {
         extra(device, Some(order));

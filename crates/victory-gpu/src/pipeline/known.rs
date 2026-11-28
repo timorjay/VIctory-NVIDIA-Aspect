@@ -214,6 +214,13 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
+/// The static samplers are made in the order of the list in `dir` (the
+/// library's folder), which is only read, as a run makes them
+/// ([`super::samplers::read_order_from`]).
+pub fn use_sampler_order(dir: PathBuf) {
+    super::samplers::read_order_from(dir);
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
