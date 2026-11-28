@@ -3953,6 +3953,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
+pub(crate) mod merge;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
@@ -4547,9 +4548,11 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        // (Ahead of the dirty lists: a copy given back to the CPU puts its runs there.)
+        let merging = merge::take(self, sent_as);
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && merging.is_none() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4672,6 +4675,18 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
+        }
+        // Behind the sends: the copies merged on the card (`merge`).
+        if let Some(merging) = merging {
+            let Some(list) = work.sync.pop().or_else(|| self.make_prelude()) else {
+                fail(format_args!("no host list for the card's merge of copies in its memory"));
+            };
+            // SAFETY: the list's last run finished, as the one above; the
+            // submission lock is held.
+            if let Err(e) = unsafe { merging.record(self, &list, work) } {
+                fail(format_args!("the card's merge of copies in its memory could not be recorded ({e})"));
+            }
+            used.push((false, list));
         }
         drop(order);
         let mut plan = CardPlan {
@@ -7591,6 +7606,7 @@ impl HostList {
                     }
                     batch.fill();
                     batch.title_written_at(dst, len);
+                    merge::title_writing(dst, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7621,6 +7637,7 @@ impl HostList {
                     batch.fill();
                     if free {
                         batch.title_written();
+                        merge::placed_writing(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -7642,6 +7659,7 @@ impl HostList {
                     let started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
+                        merge::title_writing(0, usize::MAX);
                     }
                     let _step = crate::timeline::span("a step of ours");
                     work();
@@ -7923,6 +7941,7 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    merge::line(frames);
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
