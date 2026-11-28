@@ -110,12 +110,14 @@ pub(crate) fn nan_scrub() -> bool {
 
 /// `VICTORY_NAN_SCRUB`: 0 off, 1 every colour and image store, 2 as 1 but
 /// an image store's channel only where a float operation of the program
-/// made it ([`Lower::scrub_nan`]).
+/// made it, 3 as 1 but an infinity made the largest value every float
+/// target format holds, with its sign, instead of 0 ([`Lower::scrub_nan`]).
 fn nan_scrub_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var_os("VICTORY_NAN_SCRUB") {
         Some(v) if v == "1" => 1,
         Some(v) if v == "2" => 2,
+        Some(v) if v == "3" => 3,
         _ => 0,
     })
 }
@@ -12292,6 +12294,20 @@ impl<'a> Lower<'a> {
         let inf = self.s.m.f32(0x7f80_0000);
         let bad = self.s.m.cmp(c, pred::UGE, a, inf);
         let zero = self.s.m.f32(0);
+        if nan_scrub_mode() == 3 {
+            // LOCAL (list item Q3): NaN 0, an infinity the largest finite
+            // value of the smallest float target format (10-bit floats,
+            // 64512; half floats and 11-bit floats hold it too), with its
+            // sign. Exactly 1,080 lines drawn at Series S left infinities in
+            // a colour target that scrubbing to 0 showed as black railings.
+            let nan = self.s.m.cmp(c, pred::UNO, f, f);
+            let most = self.s.m.f32(64512.0f32.to_bits());
+            let least = self.s.m.f32((-64512.0f32).to_bits());
+            let held = self.binary(35, f, least);
+            let held = self.binary(36, held, most);
+            let finite = self.s.m.select(c, bad, held, f);
+            return self.s.m.select(c, nan, zero, finite);
+        }
         self.s.m.select(c, bad, zero, f)
     }
 
