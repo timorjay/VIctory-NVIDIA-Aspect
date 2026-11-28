@@ -21,6 +21,7 @@ pub(crate) mod ahead;
 pub(crate) mod card;
 mod behind;
 mod quick;
+mod residency;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -2493,6 +2494,52 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+/// Whether [`mapped_bytes`] asks the kernel about the blocks of a texture
+/// in batches, one question for up to 256 of them, where it asked one
+/// question per block (`VICTORY_BATCHED_RESIDENCY=1`; off by default; also
+/// by `VICTORY_AB`). The same page of each block is asked about and read
+/// the same way when it is not in the working set ([`probe_pages`]), so the
+/// answers are those of the walk ([`residency`]'s tests); a texture whose
+/// first page is there costs one question less.
+///
+/// stellarr-studio/kelvaroq patch 0002 (`BATCHED_RESIDENCY`; GPL-3.0-or-
+/// later): 256 blocks there took 104.3 us one by one, 6.57 us batched; a
+/// tester's synthetic run, 512 blocks: 113.9 -> 9.0 us. The pass over the
+/// heap's views asks this for every texture slot that is due. To measure:
+/// `look_costs` below.
+fn batched_residency() -> bool {
+    crate::asked!("VICTORY_BATCHED_RESIDENCY")
+}
+
+/// For [`residency`]: whether each page at `asked` (at most
+/// [`residency::MAX_BATCH`]) can be read, all asked in one question to the
+/// kernel, as [`readable`] asks: in the working set, or else a one-byte
+/// read through the kernel says.
+fn probe_pages(asked: &[usize], there: &mut [bool]) {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; residency::MAX_BATCH] = unsafe { std::mem::zeroed() };
+    let n = asked.len().min(info.len());
+    for (entry, &at) in info[..n].iter_mut().zip(asked) {
+        entry.VirtualAddress = at as *mut _;
+    }
+    // SAFETY: `n` entries of the size given; our own process.
+    let answered = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            info.as_mut_ptr().cast(),
+            (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+        )
+    } != 0;
+    for ((out, entry), &at) in there.iter_mut().zip(&info[..n]).zip(asked) {
+        // Bit 0 of the answer: the page is in the working set.
+        // SAFETY: plain data the query filled in.
+        let valid = answered && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+        *out = valid || crate::host::read_into(at as *const u8, &mut [0u8]);
+    }
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
@@ -2533,12 +2580,19 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     {
         return there;
     }
+    static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let by_page = || *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1"));
+    // By block, the blocks asked about in batches ([`batched_residency`]);
+    // not with views in the runtime's books alone, which `committed` counts
+    // as there for the two ends.
+    if !by_query() && !by_page() && batched_residency() && crate::watch::soft().is_none() {
+        return residency::mapped_bytes(start, len, probe_pages);
+    }
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
     if !by_query() {
-        static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
+        if by_page() {
             // By page, without the walk: whole pages, cut to the range.
             let (there, _) = readable(start, len, false);
             return (there as u64 * 4096).min(len as u64);
@@ -2840,6 +2894,60 @@ mod partial_tests {
 mod title_memory_tests {
     use super::with_title;
 
+    /// The blocks asked about in batches ([`super::batched_residency`]) give
+    /// the answers the walk block by block gave, on memory of the host's
+    /// own: holes of whole blocks, a block with its first page away, ranges
+    /// off the block and page grid, one past a batch.
+    #[test]
+    fn batched_blocks_answer_as_the_walk() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = super::residency::BLOCK;
+        let blocks = super::residency::MAX_BATCH + 7;
+        // The old walk ([`super::mapped_bytes`] with the switch off).
+        let walk = |start: usize, len: usize| -> u64 {
+            let end = start + len;
+            if super::readable(start, 1, true).0 == 0 && super::readable(end - 1, 1, true).0 == 0 {
+                return 0;
+            }
+            let mut there = 0;
+            let mut block = start & !(BLOCK - 1);
+            while block < end {
+                let (lo, hi) = (block.max(start), (block + BLOCK).min(end));
+                if super::readable(lo, 1, true).0 == 1 {
+                    there += (hi - lo) as u64;
+                }
+                block += BLOCK;
+            }
+            there
+        };
+        // SAFETY: a reservation of our own; only committed pages are
+        // written, and it is released at the end.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            for i in (0..blocks).filter(|i| i % 4 != 2) {
+                let at = base.add(i * BLOCK);
+                assert_eq!(VirtualAlloc(at.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), at.cast());
+                // Touched or not: in the working set, or read to tell.
+                if i % 3 == 0 {
+                    at.write_volatile(1);
+                }
+            }
+            assert_ne!(VirtualFree(base.add(BLOCK).cast(), 4096, MEM_DECOMMIT), 0);
+            let at = base as usize;
+            for (start, len) in [
+                (at + 12_345, (blocks - 3) * BLOCK + 89),
+                (at, blocks * BLOCK),
+                (at + 2 * BLOCK + 7, 11),
+                (at + BLOCK + 75, 2 * BLOCK),
+                (at + 3 * BLOCK - 1, 2),
+            ] {
+                assert_eq!(super::residency::mapped_bytes(start, len, super::probe_pages), walk(start, len), "{:#x} {len}", start - at);
+            }
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
     /// memory a page of which is taken away between two reads, and the
@@ -3034,6 +3142,13 @@ mod allocation_costs {
                 }
                 println!("{name}, {how}: {:.1} us a look", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
             }
+            // The blocks asked about in batches (`VICTORY_BATCHED_RESIDENCY`).
+            const N: u32 = 200;
+            let began = std::time::Instant::now();
+            for _ in 0..N {
+                assert_eq!(super::residency::mapped_bytes(asked, blocks * BLOCK, super::probe_pages), (there * BLOCK) as u64);
+            }
+            println!("{name}, asking the host in batches: {:.1} us a look", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
             crate::inplace::views_gone(noted, blocks * BLOCK);
         }
     }
