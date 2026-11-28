@@ -161,6 +161,48 @@ fn mirror(handle: u64) {
     }
 }
 
+/// [`mirror`] of `count` descriptors `step` bytes apart from `start`, the
+/// heap found and its host looked at once for all of them where they lie in
+/// one heap (each on its own otherwise). A `CopyDescriptorsSimple` of 300
+/// descriptors read the heaps' list, locked it and the heap's `pending`
+/// 300 times (after Marvisak/VIctory pull request 3265; CPU list item 13).
+#[cfg(windows)]
+fn mirror_range(start: u64, count: u64, step: u64) {
+    if count <= 1 {
+        if count == 1 {
+            mirror(start);
+        }
+        return;
+    }
+    let end = start + (count - 1) * step;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(first, last, _)| (first..last).contains(&start) && (first..last).contains(&end))
+    else {
+        drop(heaps);
+        for i in 0..count {
+            mirror(start + i * step);
+        }
+        return;
+    };
+    // SAFETY: as in `mirror`: the heap stays while `SHADER_HEAPS` is held.
+    let heap = unsafe { &*(at as *const Heap) };
+    let indices = (0..count).filter_map(|i| heap.index(start + i * step).map(|index| (index, start + i * step)));
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => pending.extend(indices.map(|(index, _)| index)),
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                for (index, handle) in indices {
+                    host.mirror(index, handle, false);
+                }
+            }
+        }
+    }
+}
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {
@@ -1736,9 +1778,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
+        mirror_range(dst, u64::from(count), step);
     }
 }
 
