@@ -79,6 +79,8 @@ pub mod replay;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod runs;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
@@ -106,10 +108,17 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod wc;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+
+/// The title pinned one of its threads to processors (`VICTORY_HELPER_CPUS=auto`
+/// keeps helpers off them).
+#[cfg(windows)]
+pub use cores::title_affinity;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -137,6 +146,8 @@ pub fn world_shown_for() -> std::time::Duration {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
+#[cfg(windows)]
+pub use wc::{title_memory_protected, title_memory_unprotected};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

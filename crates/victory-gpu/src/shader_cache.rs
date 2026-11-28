@@ -82,6 +82,10 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // Neo 37b0ace: waterfall loops proven by their shape.
+            "VICTORY_WATERFALL_SHAPE",
+            // ToLIManl/VIctory-Hydra: LDS barriers between disjoint writes left out.
+            "VICTORY_DISJOINT_BARRIERS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

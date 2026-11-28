@@ -547,17 +547,111 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if first + 1 == runs.len() {
         return None;
     }
-    let written = line().written.clone();
+    let written = line().blocking().clone();
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    let chosen = plan(&does, stage(), true, &mut behind);
+    if chosen != Err(BEHIND_PLACED) {
+        // Not cut: kept for the same submission's steps ([`plan_once`]).
+        if plan_once() {
+            let kept = Planned { lists: lists_of(runs), written, stage: stage(), does, steps, chosen };
+            PLANNED.with(|p| *p.borrow_mut() = Some(kept));
+        }
         return None;
     }
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
     (place(reader)? >= cut).then_some(cut)
+}
+
+/// Whether the plan [`cut_for`] makes for a submission it does not cut is
+/// kept for that submission's steps on the card ([`Host::card_steps`]), which
+/// made it again moments later (`VICTORY_PLAN_ONCE=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// Biskwit/VIctory-reloaded `VICTORY_PLAN_ONCE` (card_steps.rs `plan_of`,
+/// GPL-3.0): of its lane's 3.3 ms a frame in the steps' choice and list, 1.2
+/// ms were the cut's [`does_of`] and [`plan`] and 0.95 ms the same again
+/// (profile land-c3a6-prof1); kept, the submitting thread's card steps 0.5 ms
+/// shorter in 3 launches. Here the cut plans only submissions with a copy at
+/// its place and flights in the way, so fewer are planned twice.
+///
+/// Taken only for the same: the same lists (by address, with their steps'
+/// counts and epochs), what flights may write, and the stage of the steps;
+/// and only within the [`Host::execute_parts`] call that made it
+/// ([`PlanKept`]): nothing records into a submission's lists between the two,
+/// and the plan is made of nothing else.
+fn plan_once() -> bool {
+    crate::asked!("VICTORY_PLAN_ONCE")
+}
+
+/// A plan of [`cut_for`]'s, kept ([`plan_once`]): what it was made of, and
+/// what [`does_of`] and [`plan`] found.
+struct Planned {
+    lists: Vec<(usize, usize, u64)>,
+    written: Vec<(usize, usize)>,
+    stage: u32,
+    does: Vec<Does>,
+    steps: Vec<(usize, usize)>,
+    chosen: Result<Vec<(usize, u32)>, &'static str>,
+}
+
+thread_local! {
+    /// The plan [`cut_for`] kept on this thread ([`plan_once`]).
+    static PLANNED: std::cell::RefCell<Option<Planned>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Since the last frame line: plans of [`cut_for`]'s taken again ([`plan_once`]).
+static PLANS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// While it lives, a plan [`cut_for`] keeps may be taken; dropped at the end
+/// of the [`Host::execute_parts`] call that made it, it lets it go.
+pub(super) struct PlanKept;
+
+impl Drop for PlanKept {
+    fn drop(&mut self) {
+        PLANNED.with(|p| p.borrow_mut().take());
+    }
+}
+
+/// The lists of `runs` by address, with their steps' counts and epochs.
+fn lists_of(runs: &[&HostList]) -> Vec<(usize, usize, u64)> {
+    runs.iter()
+        .map(|l| (std::ptr::from_ref::<HostList>(l) as usize, l.deferred().copies.len(), l.epoch()))
+        .collect()
+}
+
+/// What [`does_of`] and [`plan`] say of `runs` (in [`placed_order`]): the
+/// plan [`cut_for`] kept if it is of the same ([`plan_once`]), else made now.
+/// The kept one is let go either way.
+#[allow(clippy::type_complexity)]
+fn plan_of(
+    written: &[(usize, usize)],
+    runs: &[&HostList],
+) -> (Vec<Does>, Vec<(usize, usize)>, Result<Vec<(usize, u32)>, &'static str>) {
+    let by_order = placed_order();
+    let kept = PLANNED.with(|p| p.borrow_mut().take());
+    if let Some(p) = kept
+        && by_order
+        && plan_once()
+        && p.stage == stage()
+        && p.written == written
+        && p.lists == lists_of(runs)
+    {
+        PLANS_KEPT.fetch_add(1, Ordering::Relaxed);
+        return (p.does, p.steps, p.chosen);
+    }
+    let (does, steps) = does_of(written, runs);
+    let chosen = plan(&does, stage(), by_order, &mut None);
+    (does, steps, chosen)
+}
+
+/// [`PLANS_KEPT`], taken, for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(super) fn plans_kept() -> u64 {
+    PLANS_KEPT.swap(0, Ordering::Relaxed)
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -735,10 +829,10 @@ impl Host {
         }
         let (written, copies) = {
             let line = line();
-            if line.written.is_empty() {
+            if line.blocking().is_empty() {
                 return None;
             }
-            (line.written.clone(), copies(&line))
+            (line.blocking().clone(), copies(&line))
         };
         blocked_by(&written, runs, false)?;
         let taken = if copied_read(&copies, runs) {
@@ -761,8 +855,8 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let timed = Parts::begin();
-        let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let (does, steps, chosen) = plan_of(written, runs);
+        let chosen = chosen?;
         timed.part(0);
         if chosen.is_empty() {
             return Ok(None);

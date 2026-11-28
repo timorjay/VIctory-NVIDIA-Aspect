@@ -496,6 +496,12 @@ pub extern "system" fn SetThreadGroupAffinity(
         // SAFETY: the title's out-pointer, and its thread handle.
         return unsafe { GetThreadGroupAffinity(thread, previous) };
     }
+    if !affinity.is_null() {
+        // SAFETY: as above.
+        let (mask, group) = unsafe { ((*affinity).Mask, (*affinity).Group) };
+        // Which processors the title leaves (`VICTORY_HELPER_CPUS=auto`).
+        victory_gpu::title_affinity(mask, group);
+    }
     // SAFETY: the title's arguments, passed on.
     unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, affinity, previous) }
 }
