@@ -227,7 +227,9 @@ Also in, on by default:
     DirectStorage walls-trace list, compressed bytes once inflated;
   - title memory reads zero only the bytes no run covers, card memory by
     address is counted right, and array views of held copies show the right
-    levels.
+    levels;
+  - DirectStorage runs one worker per physical core (8 instead of 16 here,
+    about 9 ms less CPU a frame; `VICTORY_DSTORAGE_WORKERS=<n>` sets the count).
 
 Also in, off by default:
 
@@ -260,6 +262,9 @@ Also in, off by default:
 - `VICTORY_HEAP_SAMPLE=<KiB>` (diagnostics builds): one allocation in every
   that many KiB is noted with its call stack, and the memory line names the
   stacks holding the most heap (tuffn3ss/victory-plus).
+- `VICTORY_COPY_OVERLAP=1`: a copy into title memory makes due again only the
+  textures it writes (other views of its pages included), not all of them. No
+  measurable gain here, and a texture it missed would show stale.
 - `VICTORY_ALLOCATOR=mimalloc`: the runtime's own heap is mimalloc instead of
   Windows' process heap. About 0.5 fps more and 2.5 ms less on the submitting
   thread here, but about 1.1 GB more private memory, so it is off by default.
