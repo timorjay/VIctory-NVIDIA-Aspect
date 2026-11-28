@@ -248,6 +248,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        hurry(p);
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
@@ -417,6 +418,10 @@ struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
+    /// Requested ones a draw is waiting for now ([`hurry`]): before the other
+    /// requested ones. Each is in `requested` too; whichever place a worker
+    /// takes it from first, the other finds it claimed.
+    urgent: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -429,6 +434,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            urgent: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -467,7 +473,13 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            // (Requested ones are claimed once: one moved ahead is in both.)
+            let requested = |list: &mut VecDeque<Arc<Pending>>| {
+                std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+            };
+            p = requested(&mut self.urgent)
+                .or_else(|| requested(&mut self.requested))
+                .or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -510,6 +522,31 @@ fn start(p: &Arc<Pending>, priority: u8) {
 
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
+
+/// Moves `p`, which a draw is about to wait for, ahead of the other requested
+/// pipelines if no worker has taken it yet (`VICTORY_PIPELINE_URGENT=0`: it
+/// waits its turn, as before). Requested pipelines were made in the order
+/// first asked for; at the world's first frames up to 1,400 were queued, and
+/// a draw that waited for one waited behind all of them, its budget spent
+/// and the draw dropped, while pipelines no draw waited for were made
+/// (list review PL-3).
+fn hurry(p: &Arc<Pending>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_URGENT").is_none_or(|v| v != "0")) {
+        return;
+    }
+    if p.queue_state.load(Ordering::Relaxed) != REQUESTED || p.screen && screens_first() || !workers() {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.queue_state.load(Ordering::Relaxed) == REQUESTED && !queue.urgent.iter().any(|q| Arc::ptr_eq(q, p)) {
+        queue.urgent.push_back(p.clone());
+        HURRIED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Pipelines moved ahead for a waiting draw, since the start.
+static HURRIED: AtomicU64 = AtomicU64::new(0);
 
 /// Each worker's thread handle (0: none yet), and whether a waiting draw
 /// raised its priority ([`boost`]).
@@ -678,6 +715,7 @@ fn drained() {
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             raised_for_a_draw = BOOSTS.load(Ordering::Relaxed),
+            moved_ahead_for_a_draw = HURRIED.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
