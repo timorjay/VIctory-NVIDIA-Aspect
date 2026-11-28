@@ -23,6 +23,8 @@ pub mod console;
 // LOCAL (port of fxceless): Series S interface plane laid over the game (VICTORY_COMPOSE=1).
 #[cfg(windows)]
 mod compose;
+// Counters added to at every draw, by many threads (list review RC-4).
+mod striped;
 // What the host device and Windows offer, logged once (list item N1).
 #[cfg(windows)]
 mod census;
