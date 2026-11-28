@@ -1363,6 +1363,12 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Left open with nothing recorded since its last reset or making, as
+    /// the next host list of a title list at that list's submission
+    /// (`crate::list::detach`): the title's next Reset has nothing to do,
+    /// and a submission of it without one closes it first. Nothing records
+    /// into such a list: its title list is closed until that Reset.
+    pristine: std::sync::atomic::AtomicBool,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -4279,6 +4285,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
+                pristine: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -5630,6 +5637,9 @@ impl Host {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
+        for list in runs {
+            list.close_pristine();
+        }
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
@@ -6369,7 +6379,27 @@ impl HostList {
         times
     }
 
+    /// Marks an open list, reset or new and recorded into by no one, as
+    /// [`HostList::pristine`].
+    pub(crate) fn leave_pristine(&self) {
+        self.pristine.store(true, Ordering::Release);
+    }
+
+    /// Whether it is [`HostList::pristine`].
+    pub(crate) fn is_pristine(&self) -> bool {
+        self.pristine.load(Ordering::Acquire)
+    }
+
+    /// A pristine list about to be submitted (its title list submitted
+    /// again without a reset) is closed first: it is empty.
+    fn close_pristine(&self) {
+        if self.pristine.swap(false, Ordering::AcqRel) {
+            self.close();
+        }
+    }
+
     pub(crate) fn close(&self) {
+        self.pristine.store(false, Ordering::Release);
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
@@ -6422,6 +6452,13 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        if self.pristine.swap(false, Ordering::AcqRel) {
+            // Reset or made, left open, nothing recorded since: as a reset
+            // leaves it.
+            self.changed_something();
+            self._alive.used();
+            return;
+        }
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();

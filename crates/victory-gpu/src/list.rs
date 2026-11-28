@@ -266,6 +266,33 @@ fn idle_too_long(idle: &mut (Vec<Idle>, u64), now: u64) -> Vec<Idle> {
     gone
 }
 
+/// Whether the host list a submitted list is given for its next reset is
+/// left open and marked pristine (on by default; `VICTORY_PRISTINE_LISTS=0`:
+/// closed at once, and reset again by the title's Reset, as before). Each
+/// such list was closed empty on the title's submitting thread, then reset
+/// again by the title's Reset: about a hundred of each a frame (CPU list
+/// item 2).
+#[cfg(windows)]
+fn pristine_lists() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PRISTINE_LISTS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRISTINE_LISTS").is_none_or(|v| v != "0"))
+}
+
+/// A list submitted again without a reset runs nothing: its host list is
+/// the empty one its first submission left (as before pristine lists, when
+/// it was empty and closed). Said once, to know whether a title does it.
+#[cfg(windows)]
+fn resubmitted(host: &crate::host::HostList) {
+    if host.is_pristine() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a command list was submitted again without a reset: it runs nothing"));
+    }
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -436,14 +463,20 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
+        // reset, which wants it closed: left open and marked instead (the
+        // reset then has nothing to do), unless `VICTORY_PRISTINE_LISTS=0`.
+        if pristine_lists() {
+            fresh.leave_pristine();
+        } else {
+            fresh.close();
+        }
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        resubmitted(&host);
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -508,8 +541,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
+        // reset, which wants it closed: left open and marked instead (the
+        // reset then has nothing to do), unless `VICTORY_PRISTINE_LISTS=0`.
+        if pristine_lists() {
+            fresh.leave_pristine();
+        } else {
+            fresh.close();
+        }
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -517,6 +555,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
+            resubmitted(&host);
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
