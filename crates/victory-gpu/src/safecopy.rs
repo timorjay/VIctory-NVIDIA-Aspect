@@ -401,6 +401,139 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len) != 0 }
 }
 
+/// Whether copies into write-combined memory (the submissions' send memory,
+/// `crate::host::send`, an `UPLOAD` heap or with `VICTORY_SEND_BAR=1` the
+/// card's memory over the bus) are made by streaming stores
+/// ([`stream_copy`]; `VICTORY_STREAM_COPY=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// On write-combined memory every store is combined into lines already; a
+/// streaming store only makes sure each line is written whole, once and in
+/// order, where memcpy may write the heads and tails of its pieces twice,
+/// overlapping, or in smaller parts. Research 10 §5.3 puts it at 0 to -1 ms
+/// a frame of the 3 ms the sends' memcpy takes (73-93 MB): to be measured
+/// with `copy_costs` (ignored) on the PC and in-run with `VICTORY_AB`. It
+/// writes the same bytes. Not run in the title.
+pub(crate) fn stream() -> bool {
+    crate::asked!("VICTORY_STREAM_COPY")
+}
+
+/// Copies `len` bytes into write-combined memory: plain stores up to the
+/// destination's 32-byte line (16 without AVX2), then 128 bytes a step of
+/// streaming stores, then 32 (16) a step, then the tail plain. No fence:
+/// [`stream_fence`] on the same thread before the card is told about the
+/// bytes (before a piece of work's end is signalled, or the list is put on
+/// a queue).
+///
+/// # Safety
+/// Both ranges are valid our memory (no title memory: a fault is not
+/// caught), and do not overlap.
+pub(crate) unsafe fn stream_copy(dst: *mut u8, src: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVX2: OnceLock<bool> = OnceLock::new();
+        if *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+            // SAFETY: the processor has AVX2; the caller's.
+            unsafe { stream_copy_avx2(dst, src, len) };
+        } else {
+            // SAFETY: SSE2 is in every x86-64; the caller's.
+            unsafe { stream_copy_sse2(dst, src, len) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: the caller's.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, len)
+    };
+}
+
+/// What [`stream_copy`]'s streaming stores wrote is out of this thread's
+/// write-combining buffers.
+pub(crate) fn stream_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a plain fence.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+}
+
+/// # Safety
+/// AVX2; [`stream_copy`]'s.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_copy_avx2(mut dst: *mut u8, mut src: *const u8, mut n: usize) {
+    use std::arch::x86_64::*;
+    // SAFETY: every load and store is inside the caller's ranges; the
+    // streaming stores' addresses are on 32 bytes.
+    unsafe {
+        let head = (dst as usize).wrapping_neg() & 31;
+        if head >= n {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+            return;
+        }
+        if head != 0 {
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            (dst, src, n) = (dst.add(head), src.add(head), n - head);
+        }
+        while n >= 128 {
+            let a = _mm256_loadu_si256(src.cast());
+            let b = _mm256_loadu_si256(src.add(32).cast());
+            let c = _mm256_loadu_si256(src.add(64).cast());
+            let d = _mm256_loadu_si256(src.add(96).cast());
+            _mm256_stream_si256(dst.cast(), a);
+            _mm256_stream_si256(dst.add(32).cast(), b);
+            _mm256_stream_si256(dst.add(64).cast(), c);
+            _mm256_stream_si256(dst.add(96).cast(), d);
+            (dst, src, n) = (dst.add(128), src.add(128), n - 128);
+        }
+        while n >= 32 {
+            _mm256_stream_si256(dst.cast(), _mm256_loadu_si256(src.cast()));
+            (dst, src, n) = (dst.add(32), src.add(32), n - 32);
+        }
+        if n != 0 {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+        }
+    }
+}
+
+/// # Safety
+/// [`stream_copy`]'s.
+#[cfg(target_arch = "x86_64")]
+unsafe fn stream_copy_sse2(mut dst: *mut u8, mut src: *const u8, mut n: usize) {
+    use std::arch::x86_64::*;
+    // SAFETY: every load and store is inside the caller's ranges; the
+    // streaming stores' addresses are on 16 bytes.
+    unsafe {
+        let head = (dst as usize).wrapping_neg() & 15;
+        if head >= n {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+            return;
+        }
+        if head != 0 {
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            (dst, src, n) = (dst.add(head), src.add(head), n - head);
+        }
+        while n >= 64 {
+            let a = _mm_loadu_si128(src.cast());
+            let b = _mm_loadu_si128(src.add(16).cast());
+            let c = _mm_loadu_si128(src.add(32).cast());
+            let d = _mm_loadu_si128(src.add(48).cast());
+            _mm_stream_si128(dst.cast(), a);
+            _mm_stream_si128(dst.add(16).cast(), b);
+            _mm_stream_si128(dst.add(32).cast(), c);
+            _mm_stream_si128(dst.add(48).cast(), d);
+            (dst, src, n) = (dst.add(64), src.add(64), n - 64);
+        }
+        while n >= 16 {
+            _mm_stream_si128(dst.cast(), _mm_loadu_si128(src.cast()));
+            (dst, src, n) = (dst.add(16), src.add(16), n - 16);
+        }
+        if n != 0 {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+        }
+    }
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
@@ -449,6 +582,31 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: our allocation.
             unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The streamed copy writes the bytes, every one of them and no other,
+    /// for every length about its steps and every head and tail, on both
+    /// paths (AVX2 where there is one, and SSE2).
+    #[test]
+    fn streamed_copies_every_length_and_alignment() {
+        let from: Vec<u8> = (0..4096 + 64).map(|i| (i * 31 + 7) as u8).collect();
+        let mut to = vec![0u8; 4096 + 128];
+        let lens = (0..=300).chain([511, 512, 513, 1000, 4095, 4096]);
+        let paths: [unsafe fn(*mut u8, *const u8, usize); 2] = [stream_copy, stream_copy_sse2];
+        for len in lens {
+            for da in 0..33 {
+                for sa in [0usize, 1, 5, 16, 31] {
+                    for path in paths {
+                        to.fill(0xEE);
+                        // SAFETY: inside the two vectors, which do not overlap.
+                        unsafe { path(to.as_mut_ptr().add(da), from.as_ptr().add(sa), len) };
+                        stream_fence();
+                        assert_eq!(to[da..da + len], from[sa..sa + len], "len {len}, at {da}, from {sa}");
+                        assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE), "len {len}, at {da}, from {sa}");
+                    }
+                }
+            }
         }
     }
 
@@ -744,9 +902,11 @@ mod tests {
         let from = Pages::new(N);
         from.fill();
         let (_buffer, shared) = host.shared_buffer(N as u64).expect("a shared buffer");
+        // The sends' memory: write-combined, in the PC's memory.
+        let (_upload, upload) = host.upload_buffer(N as u64).expect("an upload buffer");
         let plain = Pages::new(N);
         plain.fill();
-        for (what, to) in [("a buffer the card reads", shared), ("plain memory", plain.0)] {
+        for (what, to) in [("a buffer the card reads", shared), ("upload memory (write-combined)", upload), ("plain memory", plain.0)] {
             for piece in [256usize, 4 << 10, 64 << 10] {
                 let count = (N / piece).min(4096);
                 // A different, scattered piece each time.
@@ -774,9 +934,16 @@ mod tests {
                     std::ptr::copy_nonoverlapping(from.0.add(o), to.add(o), piece);
                     true
                 });
+                // SAFETY: as above.
+                let streamed = time(&|o| unsafe {
+                    stream_copy(to.add(o), from.0.add(o), piece);
+                    stream_fence();
+                    true
+                });
                 println!(
-                    "{piece:>6} bytes into {what}: kernel {:.2} us ({:.1} GB/s), rep movsb {:.2} us ({:.1} GB/s), memcpy {:.2} us ({:.1} GB/s)",
-                    kernel.0, kernel.1, here.0, here.1, std_copy.0, std_copy.1
+                    "{piece:>6} bytes into {what}: kernel {:.2} us ({:.1} GB/s), rep movsb {:.2} us ({:.1} GB/s), memcpy {:.2} us ({:.1} GB/s), \
+                     streamed {:.2} us ({:.1} GB/s)",
+                    kernel.0, kernel.1, here.0, here.1, std_copy.0, std_copy.1, streamed.0, streamed.1
                 );
             }
         }

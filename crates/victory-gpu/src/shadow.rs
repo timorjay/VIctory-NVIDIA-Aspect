@@ -146,6 +146,15 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<SentRuns>,
+    /// With `VICTORY_UNDER_MASKS` ([`crate::masked`]): the title's words
+    /// under flights' writes by mask, not taken yet, and sent. Locked inside
+    /// `dirty`'s lock.
+    masks: Mutex<crate::masked::Masks>,
+    /// With `VICTORY_SEND_FUSED` (`crate::host::send`): runs a refresh also
+    /// wrote into the sends' arena, which hold the CPU side's bytes: from ->
+    /// (to, the arena's generation, its memory, the offset in it). In order
+    /// and apart.
+    fused: Mutex<BTreeMap<usize, (usize, u64, u32, u64)>>,
     /// Whether something was put into `dirty` since it was last taken.
     /// Shared with the copy's entry in [`CARDED`], so that [`card_dirty`]
     /// can pass over a copy with nothing to go up without making it alive.
@@ -710,10 +719,15 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                     sent.forget(fetched);
                     sent.note_joined(sent_as, ranges.clone());
                 }
-                ranges
+                // The masks with them, numbered as they are (a copy with
+                // masks alone is there with no range): the send takes their
+                // words by that number (`Shadow::card_masks_of`).
+                let masked = !c.masks.lock().unwrap_or_else(|e| e.into_inner()).take(sent_as, relay(), fetched).is_empty();
+                (ranges, masked)
             })
             .unwrap_or_default();
-        if !ranges.is_empty() {
+        let (ranges, masked) = ranges;
+        if !ranges.is_empty() || masked {
             out.push((shadow, ranges));
         }
         true
@@ -792,6 +806,21 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
         // SAFETY: the caller's ranges.
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
     }
+}
+
+/// [`copy_all`] into write-combined memory (the sends' memory,
+/// `crate::host::send`) by streaming stores ([`crate::safecopy::stream`]).
+pub(crate) fn copy_all_streamed(copies: Vec<(usize, usize, usize)>) {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes > 4 << 20 {
+        wide(copy_jobs_with(copies, true));
+        return;
+    }
+    for (src, dst, len) in copies {
+        // SAFETY: the caller's ranges.
+        unsafe { crate::safecopy::stream_copy(dst as *mut u8, src as *const u8, len) };
+    }
+    crate::safecopy::stream_fence();
 }
 
 /// What [`Shadow::nothing_new_snap`] found.
@@ -2655,36 +2684,65 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut group: Vec<(usize, usize, usize)> = Vec::new();
-    let mut bytes = 0;
-    let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if !group.is_empty() {
-            jobs.push(Box::new(move || {
+    copy_jobs_with(copies, false)
+}
+
+/// [`copy_jobs`]; `streamed`: by [`crate::safecopy::stream_copy`], each
+/// piece of work with its own fence at the end ([`job_groups`]).
+fn copy_jobs_with(copies: Vec<(usize, usize, usize)>, streamed: bool) -> Vec<Job> {
+    job_groups(copies, streamed)
+        .into_iter()
+        .map(|group| -> Job {
+            Box::new(move || {
                 for (src, dst, len) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    unsafe {
+                        if streamed {
+                            crate::safecopy::stream_copy(dst as *mut u8, src as *const u8, len);
+                        } else {
+                            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
+                        }
+                    }
                 }
-            }));
-        }
-    };
+                if streamed {
+                    crate::safecopy::stream_fence();
+                }
+            })
+        })
+        .collect()
+}
+
+/// The copies of each piece of work of [`copy_jobs_with`]: long ones cut,
+/// short ones together; `streamed`: a long one cut where its destination is
+/// on a line of 64 bytes, and the piece of work ends there, so that no two
+/// threads write parts of one line of write-combined memory there.
+fn job_groups(copies: Vec<(usize, usize, usize)>, streamed: bool) -> Vec<Vec<(usize, usize, usize)>> {
+    let mut groups = Vec::new();
+    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+    let mut bytes = 0;
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let mut n = (WIDE_JOB - bytes).min(len - at);
+            let cut = streamed && n < len - at;
+            if cut {
+                let (from, end) = (dst + at, dst + at + n);
+                n = if end & !63 > from { (end & !63) - from } else { (end.next_multiple_of(64) - from).min(len - at) };
+            }
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+            if bytes >= WIDE_JOB || cut {
+                groups.push(std::mem::take(&mut group));
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    jobs
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    groups
 }
 
 /// With [`wide_back`]: for each of `work` (a copy not in the card's memory
@@ -2823,7 +2881,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, threads_of, wide, wide_each};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_with, find_pieces, job_groups, threads_of, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2908,6 +2966,29 @@ mod wide_tests {
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
+    }
+
+    /// Streamed, too, and each long copy is cut where its destination is on
+    /// a line of 64 bytes (no two threads write one line).
+    #[test]
+    fn streamed_copies_cut_into_jobs_copy_the_same_bytes() {
+        let len = 3 * WIDE_JOB + 12345;
+        let src: Vec<u8> = (0..len).map(|i| (i * 31 + i / 977) as u8).collect();
+        let mut dst = vec![0u8; len + 128];
+        let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+        let d = d + (d.wrapping_neg() & 63) + 5;
+        let cuts = [0, 1, 1, 4096, 70_000, WIDE_JOB + 3, 2 * WIDE_JOB + 3, 2 * WIDE_JOB + 9, len];
+        let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
+        for group in job_groups(copies.clone(), true) {
+            let (_, dst, n) = group[group.len() - 1];
+            let whole = copies.iter().any(|c| c.1 + c.2 == dst + n);
+            assert!(whole || (dst + n) % 64 == 0, "a cut off the line");
+        }
+        let jobs = copy_jobs_with(copies, true);
+        assert!(jobs.len() >= 3);
+        wide(jobs);
+        let at = d - dst.as_ptr() as usize;
+        assert!(src[..] == dst[at..at + len]);
     }
 
     /// The pieces found on several threads are the ones a walk piece by
@@ -4733,6 +4814,9 @@ impl Shadow {
             if stale.is_empty() {
                 continue;
             }
+            if self.card.is_some() {
+                crate::host::sends_copied();
+            }
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -4765,6 +4849,7 @@ impl Shadow {
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
                 if lo < hi && !over.load(Ordering::Relaxed) {
+                    self.card_fused_drop(lo - start, hi - start);
                     // SAFETY: the reference holds the copy's bytes at the
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
@@ -4846,6 +4931,24 @@ impl Shadow {
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            if self.card.is_some() && crate::host::words_under() && relay() && crate::masked::on() && at.is_multiple_of(4) && n.is_multiple_of(4) {
+                // The words that differ, by mask, 4 KiB at a time
+                // ([`crate::masked`]): the CPU side takes the title's (where
+                // they are the same it holds them already), and no run.
+                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let mut masks = Vec::new();
+                for (k, (title, held)) in title.chunks(crate::masked::WORDS * 4).zip(held.chunks_mut(crate::masked::WORDS * 4)).enumerate() {
+                    if let Some(mask) = crate::masked::Masked::of(at + k * crate::masked::WORDS * 4, title, held) {
+                        held.copy_from_slice(title);
+                        masks.push(mask);
+                    }
+                }
+                if let Some(was) = was.filter(|_| !masks.is_empty()) {
+                    crate::host::upcheck::note(self.id, at, &was, held);
+                }
+                self.card_masked(masks);
+                return Ok(Some(Vec::new()));
+            }
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
@@ -5266,6 +5369,7 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let start = self.start as usize;
+        self.card_fused_drop(from.saturating_sub(start), to.saturating_sub(start));
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
@@ -5371,6 +5475,9 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        if self.card.is_some() {
+            crate::host::sends_copied();
+        }
         let changes = self.changes_only.load(Ordering::Relaxed) || send_changed();
         if let Some(side) = self.merging_now() {
             // The card does what the lines below would (`crate::host::merge`).
@@ -5406,9 +5513,15 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                if !runs.is_empty() {
+                    self.card_fused_drop(at - start, at - start + n);
+                }
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
+                }
+                if !runs.is_empty() && crate::host::send_fused() {
+                    self.card_fused_put(at - start, title, &runs);
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
@@ -5437,6 +5550,10 @@ impl Shadow {
                 self.changed(from - start, to - start);
             }
             return to.saturating_sub(from);
+        }
+        if self.card.is_some() {
+            crate::host::sends_copied();
+            self.card_fused_drop(from - start, to - start);
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
@@ -5479,6 +5596,97 @@ impl Shadow {
         self.card_changed_runs(std::iter::once((from, to)));
     }
 
+    /// Pages of the title's words under flights' writes, by mask, to go to
+    /// the card's side with its changed runs ([`crate::masked`]).
+    fn card_masked(&self, pages: Vec<crate::masked::Masked>) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if pages.is_empty() {
+            return;
+        }
+        crate::masked::EVER.store(true, Ordering::Relaxed);
+        crate::masked::MADE[0].fetch_add(pages.len() as u64, Ordering::Relaxed);
+        crate::masked::MADE[1].fetch_add(pages.iter().map(|p| u64::from(p.count())).sum(), Ordering::Relaxed);
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        card.masks.lock().unwrap_or_else(|e| e.into_inner()).put(pages);
+        // (Under the lock: what takes the list sees them or finds it set.)
+        card.touched.store(true, Ordering::Release);
+    }
+
+    /// The masks [`card_dirty`] took for the send numbered `sent_as`
+    /// ([`crate::masked`]; with the relay).
+    pub(crate) fn card_masks_of(&self, sent_as: u64) -> Vec<crate::masked::Masked> {
+        self.card.as_ref().map_or_else(Vec::new, |c| c.masks.lock().unwrap_or_else(|e| e.into_inner()).taken_as(sent_as))
+    }
+
+    /// With `VICTORY_SEND_FUSED` (`crate::host::send::fused`): the CPU
+    /// side's offsets `[from, to)` are about to be written otherwise than by
+    /// a refresh that notes them: the notes of the arena they overlap go.
+    fn card_fused_drop(&self, from: usize, to: usize) {
+        if from >= to || !crate::host::send_fused_ever() {
+            return;
+        }
+        let Some(card) = &self.card else {
+            return;
+        };
+        let mut fused = card.fused.lock().unwrap_or_else(|e| e.into_inner());
+        // (In order and apart: their ends are in order too.)
+        let gone: Vec<usize> = fused.range(..to).rev().take_while(|(_, v)| v.0 > from).map(|(&k, _)| k).collect();
+        for k in gone {
+            fused.remove(&k);
+        }
+    }
+
+    /// Of [`Shadow::take`]: the runs (offset in `title`, bytes) it just put
+    /// into the CPU side at offset `at` of the copy go into the sends' arena
+    /// too, and are noted; those that go as pairs do not. The caller let go
+    /// of the notes over the page first.
+    fn card_fused_put(&self, at: usize, title: &[u8], runs: &[(usize, usize)]) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let runs: Vec<(usize, usize)> = runs.iter().copied().filter(|&(a, n)| !crate::host::goes_as_words(at + a, n)).collect();
+        let bytes: u64 = runs.iter().map(|r| (r.1 as u64).next_multiple_of(16)).sum();
+        if bytes == 0 {
+            return;
+        }
+        let Some((generation, chunk, offset, to)) = crate::host::send_fused_room(bytes) else {
+            return;
+        };
+        let mut notes = Vec::with_capacity(runs.len());
+        let mut o = 0;
+        for (a, n) in runs {
+            // SAFETY: inside `title`, and inside the room the arena gave,
+            // which is this call's alone (write-combined memory).
+            unsafe {
+                if crate::safecopy::stream() {
+                    crate::safecopy::stream_copy(to.add(o), title.as_ptr().add(a), n);
+                } else {
+                    std::ptr::copy_nonoverlapping(title.as_ptr().add(a), to.add(o), n);
+                }
+            }
+            notes.push((at + a, (at + a + n, generation, chunk, offset + o as u64)));
+            o += n.next_multiple_of(16);
+        }
+        // The bytes out of this thread's buffers before they are noted.
+        crate::safecopy::stream_fence();
+        let mut fused = card.fused.lock().unwrap_or_else(|e| e.into_inner());
+        fused.extend(notes);
+    }
+
+    /// Of `crate::host::send::take`, right after [`card_dirty`] took the
+    /// copy's ranges: the notes of the arena's generation `generation`
+    /// (from, to, memory, offset; in order), taken. (Every note is of bytes
+    /// in the ranges just taken: a note is made with its ranges.)
+    pub(crate) fn card_fused_of(&self, generation: u64) -> Vec<(usize, usize, u32, u64)> {
+        let Some(card) = &self.card else {
+            return Vec::new();
+        };
+        let taken = std::mem::take(&mut *card.fused.lock().unwrap_or_else(|e| e.into_inner()));
+        taken.into_iter().filter(|(_, v)| v.1 == generation).map(|(k, v)| (k, v.0, v.2, v.3)).collect()
+    }
+
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {
@@ -5519,6 +5727,8 @@ impl Shadow {
         crate::host::merge::copy_writing(self, from, to);
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
+            crate::host::sends_copied();
+            self.card_fused_drop(from, to);
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -5560,6 +5770,10 @@ impl Shadow {
         if from >= to {
             return;
         }
+        // (The send's copy engine and arena, as every writer of the CPU's
+        // side: `crate::host::send`.)
+        crate::host::sends_copied();
+        self.card_fused_drop(from, to);
         ON_CPU.set(true);
         match mode {
             Mode::Whole => {
@@ -5748,6 +5962,8 @@ impl Shadow {
             return 0;
         }
         crate::host::merge::copy_writing(self, at, at + gpu.len());
+        crate::host::sends_copied();
+        self.card_fused_drop(at, at + gpu.len());
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -5814,6 +6030,8 @@ impl Shadow {
             return 0;
         }
         crate::host::merge::copy_writing(self, at, at + gpu.len());
+        crate::host::sends_copied();
+        self.card_fused_drop(at, at + gpu.len());
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
@@ -5831,6 +6049,8 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < at + n && b > at).collect();
             sent.near(fetched_after, at, at + n, &mut skip);
+            // (And the words of masks, which are the title's.)
+            card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, at, at + n, &mut skip);
             skip
         };
         title.clear();
@@ -5866,6 +6086,8 @@ impl Shadow {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                masks: Mutex::default(),
+                fused: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
@@ -5919,6 +6141,8 @@ impl Shadow {
         };
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         crate::host::merge::copy_writing(self, from, to);
+        crate::host::sends_copied();
+        self.card_fused_drop(from, to);
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -5927,6 +6151,8 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
+            // (And the words of masks, which are the title's.)
+            card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, from, to, &mut skip);
             skip
         };
         let mut put = 0;
@@ -6023,6 +6249,8 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
+            masks: Mutex::default(),
+            fused: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
         });
@@ -6444,6 +6672,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
+                    masks: Mutex::default(),
+                    fused: Mutex::default(),
                 touched: Default::default(),
                     size,
                 };
@@ -6687,6 +6917,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
+        masks: Mutex::default(),
+        fused: Mutex::default(),
         touched: Default::default(),
         size: len,
     });
@@ -6784,6 +7016,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                masks: Mutex::default(),
+                fused: Mutex::default(),
                 touched: Default::default(),
                 size: len,
             };
