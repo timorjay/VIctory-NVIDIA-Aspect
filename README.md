@@ -271,6 +271,12 @@ Also in, on by default:
     forms only when tried (the same output, byte for byte); the memory lines
     count host copies under 64 KiB and the log names each display's HDR
     state.
+  - CPU (first round of the CPU list): a title list's next host list is left
+    open and its reset skipped (`VICTORY_PRISTINE_LISTS=0`: as before);
+    texture read-back buffers are kept and used again
+    (`VICTORY_TEXBACK_POOL=0`); refreshes of copies in place, of copies with
+    no shader writes pending, and the write-watch journal take fewer locks;
+    the heap buffer pass walks only the slots that have ranges.
   - memory kept for the run without need is let go (not measured in game
     yet; [CHANGES.md](CHANGES.md)): idle DirectStorage workers' buffers,
     spare list scratch past 128 MiB after 60 s (`VICTORY_SCRATCH_SPARE_S`),

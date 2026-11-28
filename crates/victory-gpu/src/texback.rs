@@ -127,11 +127,65 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// The buffer's bytes, as made ([`buffer`]): it goes back to the pool
+    /// when the read-back is dropped.
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        give_back(self.size, &self.buffer);
+    }
+}
+
+/// Read-back buffers that have been landed, by size, for the next ones
+/// (`VICTORY_TEXBACK_POOL=0`: each made new and let go, as before). Each
+/// list that wrote such a texture made a read-back buffer as it closed, on
+/// the title's recording thread, a call into the kernel: about 6 ms a frame
+/// of the title's threads in a profile of the world (CPU list, profile of
+/// 2026-11-28). A read-back is dropped with its list's reset, after the
+/// list has run and its texels were taken out ([`land`]).
+struct Kept(u64, ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Kept {}
+static POOL: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+/// Buffers kept at most.
+const POOL_MOST: usize = 32;
+
+fn pooled() -> bool {
+    crate::toggled!("VICTORY_TEXBACK_POOL")
+}
+
+/// A read-back buffer of at least `total` bytes, and its size: a kept one
+/// of the size `total` rounds to, or a new one.
+fn buffer(total: u64) -> Option<(ID3D12Resource, u64)> {
+    if !pooled() {
+        return Some((crate::host::host()?.read_back_buffer(total)?, total));
+    }
+    let size = total.max(64 << 10).next_power_of_two();
+    let kept = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter().position(|k| k.0 == size).map(|i| pool.swap_remove(i).1)
+    };
+    match kept {
+        Some(buffer) => Some((buffer, size)),
+        None => Some((crate::host::host()?.read_back_buffer(size)?, size)),
+    }
+}
+
+fn give_back(size: u64, buffer: &ID3D12Resource) {
+    if !pooled() {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < POOL_MOST {
+        pool.push(Kept(size, buffer.clone()));
+    }
 }
 
 impl Back {
@@ -177,7 +231,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (buffer, size) = buffer(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +248,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, size, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Whether texture read-backs are written into title memory by a thread of
