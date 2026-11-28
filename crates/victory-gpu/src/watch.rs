@@ -1213,8 +1213,196 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     } else {
         0
     };
+    if by_reservation() {
+        ask_reservations(ranges, mark);
+        return;
+    }
     ask_ahead_marked(ranges, mark);
     ask_rest(ranges, mark);
+}
+
+mod reservation;
+
+const _: () = assert!(reservation::GAP == AHEAD_GAP && reservation::MOST == AHEAD_MAX);
+
+/// Whether a submission's one asking ([`ask_once`]) is cut into kernel calls
+/// by the reservation its ranges lie in (`VICTORY_WATCH_RESERVATION=1`; off
+/// by default; with `VICTORY_AB` naming it, on and off while the title runs:
+/// each submission's asking is made afresh either way).
+///
+/// Without it, [`ask_ahead`] joins ranges closer than 8 MiB into runs and asks
+/// each run; a run that crosses from one reservation into the next, or into
+/// view memory, is refused and asked again by halves down to single ranges;
+/// then [`ask_rest`] asks every range left alone once more, one call each.
+/// With it, the ranges are cut where their reservation ends (one question to
+/// Windows, `QueryVirtualMemoryInformation`, where a range has a neighbour it
+/// could join), so a group's asking is not refused for crossing; big
+/// neighbours join across a longer gap ([`reservation::can_join`]); a group in
+/// a mapped view is not asked about at all (it can only be refused: only
+/// private memory is write-watched); and every range, alone or not, is asked
+/// in the one pass. A group refused all the same (memory freed or remapped
+/// meanwhile, our guards on it) has its ranges asked one by one, as
+/// [`ask_rest`] would have.
+///
+/// After stellarr-studio/kelvaroq patch 0045 (`VICTORY_WATCH_RESERVATION`,
+/// on there; fxceless/victory-fork f85101b base), RTX 5080 at 4K: the median
+/// of heavy frames 129.2 -> 109.5 ms, frames of 5,000-6,000 draws 127.8 ->
+/// 108.0 ms; `NtGetWriteWatch` had been 128 ms a second over all threads.
+/// Its path before was this tree's (runs by distance, refused runs asked by
+/// halves, lone ranges asked once each, views the guards hold left out).
+/// This tree also has the list of placeholder reservations, which answers a
+/// placeholder's refusal without a call ([`in_placeholder`]): part of their
+/// gain on views may be had here already. What is new here is the
+/// reservation boundary, the longer join, the private check and the one pass.
+///
+/// What it answers is the same in kind as before: every kernel answer is
+/// noted under the asking's number, and only the ranges the submission named
+/// (with the gaps of under 8 MiB between them that one call walked, as the
+/// runs had) stand as asked ([`reservation::keep`]); a refresh of a range in a
+/// longer gap asks for itself, as Kelvaroq's does. To check in the title: the
+/// kernel askings and refusals a frame (the asking line) and the lines of
+/// [`reservation_line`] against it off, with `VICTORY_REFRESH_CHECK=1`.
+fn by_reservation() -> bool {
+    crate::asked!("VICTORY_WATCH_RESERVATION")
+}
+
+/// The end (a [`PAGE`] number) of the reservation that holds page `first`,
+/// and whether it is private memory; `None` if Windows does not say.
+fn reservation(first: usize) -> Option<(usize, bool)> {
+    use windows_sys::Win32::System::Memory::{MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut info = WIN32_MEMORY_REGION_INFORMATION::default();
+    // SAFETY: the question takes an address and fills our structure.
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            (first * PAGE) as *const _,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    if !ok {
+        return None;
+    }
+    // (`RegionSize` here is the whole allocation's; reservations are whole
+    // 64 KiB pages.)
+    let end = (info.AllocationBase as usize).checked_add(info.RegionSize)? / PAGE;
+    // SAFETY: a union of plain integers, filled by the question; bit 0 is
+    // `Private`.
+    Some((end, unsafe { info.Anonymous.Flags } & 1 != 0))
+}
+
+/// Since the last line ([`reservation_line`]): submissions asked by
+/// reservation, kernel groups asked, ranges in them, questions to Windows
+/// about reservations, groups left out as views, groups refused (and asked
+/// range by range), ranges asked one by one after a refusal, groups left to
+/// an asking since the mark ([`ask_shared`]).
+#[cfg(feature = "diagnostics")]
+static RESERVED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(feature = "diagnostics")]
+fn reserved(what: usize, n: u64) {
+    RESERVED[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn reserved(_: usize, _: u64) {}
+
+/// The frame line of [`by_reservation`] (diagnostics), while it asked.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn reservation_line(frames: f64) {
+    let [subs, groups, pieces, queries, views, refused, alone, shared] =
+        std::array::from_fn(|i| RESERVED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if subs == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "write-watch askings by reservation per frame (VICTORY_WATCH_RESERVATION): {subs:.1} submissions, {groups:.1} groups \
+         asked holding {pieces:.0} ranges, {queries:.1} questions about reservations, {views:.1} groups in views left out, \
+         {refused:.1} groups refused and then {alone:.1} ranges asked one by one, {shared:.1} groups left to an earlier asking \
+         (VICTORY_ASK_SHARED)"
+    );
+}
+
+/// [`ask_once`] with [`by_reservation`]: everything in one pass, and the
+/// asking stands. With `mark` ([`ask_shared`]), a group asked about since the
+/// submission's mark is not asked again.
+fn ask_reservations(ranges: &[(usize, usize)], mark: u64) {
+    reserved(0, 1);
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        // Not view memory known by its bits: the kernel would refuse it.
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    pieces.sort_unstable();
+    let (groups, queries) = reservation::groups(&pieces, reservation);
+    reserved(3, queries);
+    let _all = Asking::hold_all();
+    let (mut kept, mut written) = (Vec::new(), Vec::new());
+    for group in groups {
+        let held = &pieces[group.pieces.clone()];
+        if !group.private {
+            reserved(4, 1);
+            continue;
+        }
+        if asked_since(group.first, group.last, mark) {
+            reserved(7, 1);
+            shared_count(0, 1);
+            shared_count(2, (group.last - group.first) as u64);
+            reservation::keep(&mut kept, held);
+            continue;
+        }
+        reserved(1, 1);
+        reserved(2, held.len() as u64);
+        // (View memory read-only by our hand: the kernel would refuse.)
+        let refused = light() && PROTECTED.any(group.first, group.last);
+        match if refused { Err(Vec::new()) } else { ask_cold(group.first, group.last) } {
+            Ok(pages) => {
+                written.extend(pages);
+                reservation::keep(&mut kept, held);
+            }
+            Err(pages) => {
+                // (What was answered before the refusal was reset: noted all
+                // the same, under the asking's number.)
+                written.extend(pages);
+                if held.len() < 2 {
+                    continue;
+                }
+                reserved(5, 1);
+                for &(first, last) in held {
+                    if light() && PROTECTED.any(first, last) {
+                        continue;
+                    }
+                    reserved(6, 1);
+                    match ask_cold(first, last) {
+                        Ok(pages) => {
+                            written.extend(pages);
+                            kept.push((first, last));
+                        }
+                        Err(pages) => written.extend(pages),
+                    }
+                }
+            }
+        }
+    }
+    note_hot(&written);
+    let mut j = journal_mut();
+    // One number for the pass, taken with every range still held: no other
+    // asking came between the answers and their notes.
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    j.kept = !kept.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    j.ahead.set(kept);
+    drop(j);
+    // Noted: known as asked from now on.
+    stamps_publish();
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -4760,6 +4948,47 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_WATCH_RESERVATION`: Windows tells a reservation's end and
+    /// that it is private (a view is not); one pass over ranges of one
+    /// reservation, close and far apart, notes what each had written.
+    #[test]
+    fn an_asking_by_reservation_notes_what_each_range_had_written() {
+        let bytes = 256 * PAGE;
+        // SAFETY: a fresh write-watched reservation, freed at the end; the
+        // islands are committed before they are written.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let islands = [0, 2, 140, 255].map(|i| p + i * PAGE);
+        for at in islands {
+            // SAFETY: inside the reservation; then a committed page of ours.
+            unsafe {
+                assert_eq!(VirtualAlloc(at as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) as usize, at);
+                ((at + 8) as *mut u8).write_volatile(1);
+            }
+        }
+        assert_eq!(reservation(p / PAGE + 3), Some(((p + bytes) / PAGE, true)));
+        let before = asking_now();
+        ask_reservations(&islands.map(|at| (at, at + PAGE)), 0);
+        for at in islands {
+            // (Answered from the standing asking, or by the kernel if another
+            // test ended it: the page was noted either way.)
+            let (_, written) = writes(at, at + PAGE, false).expect("watched");
+            assert!(written.iter().any(|&(page, n)| page == at / PAGE && n > before), "{at:#x}: {written:?}");
+        }
+        // `VICTORY_REFRESH_SCRATCH`'s buffer: emptied first, then what
+        // `writes` gives.
+        let mut pages = vec![(0, 0); 3];
+        let now = writes_into(islands[2], islands[2] + PAGE, false, &mut pages).expect("watched");
+        assert!(pages.iter().all(|&(page, n)| page == islands[2] / PAGE && before < n && n <= now), "{pages:?}");
+        assert_eq!(with_writes(islands[2], islands[2] + PAGE, false, |_, pages| pages.len()), Some(1));
+        ask_once_end();
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        let (section, one, two) = two_views(PAGE);
+        assert!(reservation(one / PAGE).is_some_and(|(_, private)| !private));
+        drop_views(section, &[one, two], PAGE);
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

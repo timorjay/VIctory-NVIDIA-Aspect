@@ -8506,6 +8506,7 @@ fn split_line(frames: f64) {
     one_join_line(frames);
     crate::shadow::checks::line(frames);
     crate::watch::hot_log(frames);
+    crate::watch::reservation_line(frames);
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
     let sends = sender::stats();
