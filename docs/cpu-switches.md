@@ -135,7 +135,33 @@ The all-zero scans in `texture.rs` now check 64 bytes at a time, with no switch:
 
 Both are in the shader cache's key, so each setting has its own cache. Measure warm runs only, by card time.
 
+## 9. Third round (`CPU-WORK` after `8a66ccc`)
+
+| Switch | Default | A/B | What | Source | Check |
+|---|---|---|---|---|---|
+| `VICTORY_CARD_ROOM_AUTO` | off | no | Card room for title buffers (18% of the budget, 512-2,048 MiB) and windows (9%, up to 1 GiB) from the video-memory budget, where `VICTORY_CARD_BUFFERS_MB` / `_WINDOWS_MB` are unset. Under the launcher only the windows half applies | trustno1-coder 22035389 | compute-pass times, peak VRAM |
+| `VICTORY_HEAP_SYNC_AT_SUBMIT` | off | yes | The heap-record round asked for at the title's submit, marked per submission (`heap_marks.rs`) | d2e24b3b | "waiting for the heaps' records"; tables picked by index |
+| `VICTORY_HELPER_PRIORITY` (wider) | 0 | yes | Also raises `victory-aside`, `victory-flush-beside` and the relay's landings; the heap-sync thread rechecks each round | 80c70b71 | no starvation at level 3 |
+| `VICTORY_EXACT_NO_WAIT` | off | yes | A texture refresh that meets a remap first reads the texture through the kernel and waits only if a page is away; keeps `TEXTURE_NO_WAIT=0`'s skin fix | 3cb7b8f1 | faces and the opening cutscene |
+| `VICTORY_QUEUE_BATCH` | off | yes | The texture pass tells the queue 16 slots at a time under one lock | abf1020d | late or black slots |
+| `VICTORY_QUEUE_DUE_KNOWN` | off | yes | What the queue knows of a slot comes with the due slots in the same lock take (uses `QUEUE_MARKS`' marks) | abf1020d | |
+| `VICTORY_PLACED_SNAPSHOT` | off | yes | Constants read only from bytes a copy at its place wrote are copied at the draw's place on the card; `VICTORY_PLACED_ORDER` now works only with it | af242dab (k0ma) | captures; debug layer once; card time |
+| `VICTORY_PLACED_WAITS` | **on** | yes | With card steps taken, a copy at its place that waits for flights refuses the plan. It closes a hole where such a copy read title memory before the flights landed. Refusing falls back to the wait: it may cost time, never the picture. `=0` is the old behaviour | found in the port | late waits |
+| `VICTORY_EARLY_DEPTH` | off | no (shader) | Pixel programs keep the console's early depth test (also the glass-over-heads fix) | 41b4a056 | glass in front of and behind characters |
+| `VICTORY_WAVE_MEETINGS_LEAN` | off | no (shader) | No group barrier for LDS accesses no plain write can reach without a waiting barrier; gives way with `DISJOINT_BARRIERS` | 89cfae29 (part) | decals; card time |
+| `VICTORY_SOFT_VIEWS=copies` | off | no | Page views made by mapping copies kept in the books until touched, against freezes at scene cuts | fb838e82 (copies mode) | scene cuts with captures; `VICTORY_REFRESH_CHECK=1`; a long run for hangs |
+| `VICTORY_ALLOCATOR_TRIM` (+ `_S=30`) | off | yes | A list's or prelude's allocator older than that is renewed at its next reset | 64d4931b (skornuta/victory-memory-stack 57fb136) | private memory over a long session |
+| `VICTORY_BUDGET_PACK` | off | yes (new lists) | Lists' mapped indirect budgets packed into shared 64 KiB buffers | same | debug layer once |
+| `VICTORY_SLOT_EVICT` (+ `_PERCENT`, `_LOW_PERCENT`, `_MB`) | off | yes | Above 85% of the card's budget, idle texture copies only table-read slots show are let go and made again when needed | same | **picture risk:** a slot picked by index can read a null view until remade; captures |
+
 ## Not done, or partial
+
+- **Third round:**
+  - `VICTORY_QUEUE_*`: the lock-by-place counters of 4cee21f3 are not ported; sorting outside the lock was already
+    here.
+  - `VICTORY_WAVE_MEETINGS_LEAN`: the cheaper one-lane meeting needs pair meetings this tree does not have.
+  - `VICTORY_SOFT_VIEWS`: only `copies`; the `1` and `pool` modes are not ported. A host API the title calls itself
+    on tiled-heap memory would find a placeholder.
 
 - **Kemerd `VICTORY_REFRESH_SET`: not done.** It needs a new kind of step, and every walk over steps would have
   to handle it. A walk that missed it would leave copies stale.

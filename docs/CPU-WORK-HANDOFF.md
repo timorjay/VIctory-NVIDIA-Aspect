@@ -9,16 +9,18 @@ This page is for the agent that takes branch `CPU-WORK` from here. It says:
 
 Read [AGENTS.md](../AGENTS.md) first: it covers setup, the baseline profile and the testing rules.
 
-**State on 2026-11-28.** `CPU-WORK` is at `f96bd1f` and pushed. It is 57 commits on `main` at `4d19562`, and
-`main` has not moved since, so the branch merges as a fast-forward. It changes 68 files: about 15,000 lines of
-code and 7,300 of documentation.
+**State on 2026-11-28.** `CPU-WORK` is pushed. It has three rounds of work on `main` at `4d19562`, and `main` has not
+moved since, so the branch merges as a fast-forward:
+- **Round 1:** the helper pool, the send thread and a few switches.
+- **Round 2:** 13 packages, A to L, plus a review of L.
+- **Round 3:** 6 packages, M to R, from VIctory-NVIDIA's commits since the split.
 
 **None of it has run in the title.** It was made on a Linux machine without Windows or a card. It was checked as
 follows:
 - `cargo check` and `cargo clippy` for `x86_64-pc-windows-msvc`, on the whole workspace with all features and
   targets. There are no new warnings: victory-gpu has 14, 7 with diagnostics, 8 in lib tests, and clippy 24/32.
 - `cargo xtask policy`.
-- `cargo test` for `xtask` (8), `victory-formats` (52) and `victory-shader` (217).
+- `cargo test` for `xtask` (8), `victory-formats` (52) and `victory-shader` (222).
 - Linux runs of each package's pure logic in scratch copies.
 
 The rest of the `victory-gpu` tests only compile here; run them on Windows (step 3).
@@ -53,11 +55,13 @@ Full findings: [cpu-research.md](cpu-research.md), with 19 source reports in [cp
 
 ## 2. What the branch changes
 
-Every new behaviour is behind a switch that is **off by default**. There are two exceptions:
+Every new behaviour is behind a switch that is **off by default**. There are three exceptions:
 - `VICTORY_WIDE_OWN` is on. A caller of the helper pool runs only its own jobs; `=0` restores the old behaviour.
 - Textures due in a refresh are ordered largest first.
+- `VICTORY_PLACED_WAITS` is on. It is a correctness fix that only refuses more card-step plans; `=0` is the old
+  behaviour.
 
-[cpu-switches.md](cpu-switches.md) lists every switch, about 60, with:
+[cpu-switches.md](cpu-switches.md) lists every switch, about 75, with:
 - its default;
 - whether `VICTORY_AB` can flip it;
 - its source;
@@ -89,6 +93,13 @@ Every new behaviour is behind a switch that is **off by default**. There are two
 | `5d0f443` | docs: switch page, CHANGES.md, settings.md |
 | `06468f2` | L2: CARD_MERGE reviewed against the others (send thread, lazy compare, other views) |
 | `f96bd1f` | docs: the review's notes |
+| `8a66ccc` | docs: this handoff page |
+| `da96123` | N: EXACT_NO_WAIT; QUEUE_BATCH, QUEUE_DUE_KNOWN |
+| `2a38149` | M: CARD_ROOM_AUTO, HEAP_SYNC_AT_SUBMIT (`heap_marks.rs`), wider helper priority |
+| `ad89609` | R: ALLOCATOR_TRIM, BUDGET_PACK, SLOT_EVICT, memory line |
+| `09cf17b` | P: EARLY_DEPTH, WAVE_MEETINGS_LEAN (victory-shader) |
+| `89f9275` | O: PLACED_SNAPSHOT (`host/place.rs`), PLACED_ORDER only with it; PLACED_SOURCE / PLACED_WAITS refusals in card_steps.rs. The merge commit also adds the `VICTORY_PLACED_WAITS` switch |
+| `44575ad` | Q: SOFT_VIEWS=copies (victory-hle xmem books, guards, reads) |
 
 Each package merge has one commit per change under it. Every commit body names its source and the source's
 measured numbers. Each says "not run in the title".
@@ -106,6 +117,12 @@ measured numbers. Each says "not run in the title".
 - **CARD_MERGE with the lazy compare:** its pieces are held back as the compare's are.
 - **TEXTURE_PIECES:** it needs `WIDE_OWN`. Don't cycle the two together.
 - **CARD_DETILE with WB_STAGING:** K's plan sets the staging size, and F's switch picks the memory kind.
+- **WAVE_MEETINGS_LEAN with DISJOINT_BARRIERS:** a meeting is left out if either says so. Where they disagree,
+  `disjoint.rs` gives way.
+- **HEAP_SYNC_AT_SUBMIT with HEAP_SYNC_FIRST:** FIRST gives way when a mark is known.
+- **SOFT_VIEWS with CARD_MERGE and in-place:** both are refused on soft memory, which reads as a placeholder.
+- **SOFT_VIEWS and the guards:** a view is made real through the lock-free fault path's bits, never while holding
+  the views lock. This differs from the source, to avoid a lock-order deadlock found here.
 
 ## 3. Testing steps (Windows PC with the card)
 
@@ -162,6 +179,13 @@ cache, `-NoSmoothMotion`.
    - **`VICTORY_CARD_DETILE` and `VICTORY_CARD_MERGE`:** the log must show the shader compiled (FXC never saw
      either). Run `VICTORY_INPLACE_PROBE=2 VICTORY_INPLACE_PROBE_MB=256` once before CARD_MERGE.
    - **`VICTORY_TEXTURE_COOL`:** the intro and boot videos and the loading animation (wt5 regression).
+   - **Third round:**
+     - `VICTORY_SLOT_EVICT` and `VICTORY_PLACED_SNAPSHOT`: captures.
+     - `VICTORY_EARLY_DEPTH`: glass around characters.
+     - `VICTORY_SOFT_VIEWS=copies`: scene cuts, `VICTORY_REFRESH_CHECK=1`, a long run for hangs, the 10 s soft-view
+       log line, and the three tests that came with it.
+     - `VICTORY_BUDGET_PACK` and `VICTORY_PLACED_SNAPSHOT`: the debug layer.
+     - `VICTORY_PLACED_WAITS`: A/B it off against on, and check that late waits stay small.
 6. **Record for each result:** the Windows build, CPU, GPU, RAM and driver; median and p95 frame ms; the
    submitting thread's ms; card idle; peak VRAM; crashes; visual defects. Measure the cutscene and the route
    separately. Then combine only what gained, and A/B the combination again.
@@ -191,7 +215,13 @@ Each item below is not done or only partly done. Follow the same rules as before
 7. **`VICTORY_CARD_MERGE`.**
    - Send its hash passes through `card_table` when `VICTORY_CARD_INDIRECT` is on.
    - Test level 2, GPU atomics on system memory, and giving a copy back after a remap.
-8. **Decided against for now:**
+8. **Third round's partial items:**
+   - the lock-by-place counters of 4cee21f3;
+   - the one-lane wave meeting of 89cfae29, which needs pair meetings;
+   - the `1` and `pool` modes of soft views.
+9. **Doc fix:** the `VICTORY_HELPER_PRIORITY` comment in `cores.rs` says the preparing thread is time-critical. With
+   `VICTORY_ASYNC_SUBMIT=1` it is `victory-submit` at above-normal (`queue/behind.rs`).
+10. **Decided against for now:**
    - **A sparse mirror of title memory on the card (Xenia SharedMemory, shadPS4 PR 5047/5100):** a rewrite of
      the copy model.
    - **Dolphin's sampled hashing and PPSSPP's partial-height hash:** they can miss changes.
@@ -264,6 +294,17 @@ All ports keep the source's GPL-3.0 terms and name the source in the code and th
     fxceless/victory-fork (3461f52faa), stellarr-studio/kelvaroq;
   - mobdon/RustXenon: PR 167.
 - **The tracker:** a port tracker.
+
+**Round 3, trustno1-coder/VIctory-NVIDIA:**
+- 22035389 (card room), d2e24b3b (heap round at submit), 80c70b71 (helper priority);
+- 3cb7b8f1 (exact refreshes), abf1020d / 2de963dd / 4cee21f3 (texture queue);
+- af242dab (placed snapshot, k0ma);
+- 41b4a056 (early depth), 89cfae29 (wave meetings);
+- fb838e82 (soft views);
+- 64d4931b (memory stack, from skornuta/victory-memory-stack 57fb136).
+
+The comparison that chose them is "VIctory-NVIDIA vs VIctory-NVIDIA-Aspect: why upstream runs faster" (the user's
+notes, 28 November).
 
 **Other projects and papers:**
 - DXVK (doitsujin): `dxvk_queue.cpp`, submission thread.
