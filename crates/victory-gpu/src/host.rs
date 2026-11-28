@@ -3366,6 +3366,26 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// Whether a submission begins the heap-record sync after its one write-watch
+/// asking, not before it (`VICTORY_SYNC_AFTER_ASK=0`: before, as it was).
+///
+/// The sync's first step asks the write watch about the heaps while it holds
+/// their range (`watch::Asking`), and the submission's asking waits for every
+/// range to be let go (`hold_all`) and holds them all while it asks: begun
+/// just before it, the two waited for each other at every submission (about
+/// 53 waits a frame for ranges held, against 43 submissions). Begun after it,
+/// the sync's asking runs beside the refreshes, which the journal answers
+/// with no range held. It is still done before the lists go to the card.
+/// Diagnostics: `VICTORY_AB=<s>,VICTORY_SYNC_AFTER_ASK`.
+fn sync_after_ask() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SYNC_AFTER_ASK") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_AFTER_ASK").is_none_or(|v| v != "0"))
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
@@ -5647,8 +5667,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
-        // command lists that index those slots are submitted.
-        let heaps_synced = crate::descriptor::begin_sync_heaps();
+        // command lists that index those slots are submitted. Begun after the
+        // submission's one write-watch asking when that is made
+        // ([`sync_after_ask`]).
+        let late_sync = crate::watch::once() && sync_after_ask();
+        let mut heaps_synced = (!late_sync).then(crate::descriptor::begin_sync_heaps);
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -5715,6 +5738,9 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
+            if late_sync {
+                heaps_synced = Some(crate::descriptor::begin_sync_heaps());
+            }
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
