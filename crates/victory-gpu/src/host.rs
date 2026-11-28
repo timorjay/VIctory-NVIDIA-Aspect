@@ -3957,6 +3957,7 @@ pub(crate) mod indirects;
 mod panel;
 mod place;
 mod send;
+pub(crate) mod sender;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -4661,6 +4662,8 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    // Behind every submission handed over (`sender`).
+                    sender::drain();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5029,6 +5032,8 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                // Every flight in the line is on the queue (`sender`).
+                sender::drain();
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5323,6 +5328,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    sender::drain();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -5992,26 +5998,34 @@ impl Host {
             };
             let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
-                }
-                if !compare.is_empty() {
-                    self.queue.ExecuteCommandLists(compare);
-                }
-                self.queue.Signal(&self.fence, *submitted)
-            };
-            awake::sent(&self.device);
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
-            stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            // One `ExecuteCommandLists` a part, then the compare, then the
+            // fence's signal: here, or by the send thread (`sender`).
+            let mut calls = Vec::with_capacity(cuts.len() + 2);
+            let mut from = 0;
+            for to in cuts.into_iter().chain([lists.len()]) {
+                calls.push(lists[from..to].to_vec());
+                from = to;
             }
+            if !compare.is_empty() {
+                calls.push(compare.to_vec());
+            }
+            let job = sender::Lists {
+                calls,
+                value: *submitted,
+                #[cfg(feature = "diagnostics")]
+                sending,
+                #[cfg(feature = "diagnostics")]
+                stamp,
+            };
+            match host() {
+                Some(global) if std::ptr::eq(global, self) => sender::send(global, job),
+                _ => {
+                    sender::drain();
+                    job_inline(self, job);
+                }
+            }
+            awake::sent(&self.device);
+            stage.next("submit: noting what is in the air");
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -6053,6 +6067,8 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [lists];
         submitting(2, runs.len());
+        // Behind every submission handed over (`sender`).
+        sender::drain();
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -7773,6 +7789,12 @@ fn pad() {
 #[cfg(feature = "diagnostics")]
 static PADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A late submission's sending on this thread, for a host that is not the
+/// process's own (tests).
+fn job_inline(host: &Host, job: sender::Lists) {
+    sender::run_on(host, job);
+}
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7841,11 +7863,13 @@ fn split_line(frames: f64) {
     );
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
+    let sends = sender::stats();
     tracing::info!(
         "the submitting thread's work spread over helpers per frame: {:.1} calls, {:.2} ms waiting for helpers after its own part \
          (longest wait {} us since the last line, {:.1} waits over 100 us), {:.1} other threads' jobs run by it, {:.1} calls done \
          alone (VICTORY_WIDE_OWN is {}, VICTORY_WIDE_TWO_ENDS {}, VICTORY_WIDE_PROBE_US {}, VICTORY_WIDE_WAIT_SPIN {}, \
-         VICTORY_HELPER_PRIORITY {}); {:.2} ms a frame of delay asked for (VICTORY_PAD_US)",
+         VICTORY_HELPER_PRIORITY {}); {:.2} ms a frame of delay asked for (VICTORY_PAD_US); submissions sent by the send thread \
+         {:.1}, by the submitting thread {:.1}, {:.1} waits for the send thread, {:.2} ms (VICTORY_SEND_THREAD is {})",
         w[0] as f64 / frames,
         w[1] as f64 / 1e6 / frames,
         w[2],
@@ -7858,6 +7882,11 @@ fn split_line(frames: f64) {
         wide.3,
         crate::cores::helper_level_now(),
         PADDED.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames,
+        sends[0] as f64 / frames,
+        sends[1] as f64 / frames,
+        sends[2] as f64 / frames,
+        sends[3] as f64 / 1e6 / frames,
+        if sender::on() { "on" } else { "off" },
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -9533,6 +9562,7 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            sender::drain();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -9650,6 +9680,9 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // The present's copy is on the queue first (crbns/victory-tapin
+            // d86d0ebb: without this wait the device was lost).
+            sender::drain();
             let mut showing = crate::timeline::span("the host's Present");
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");

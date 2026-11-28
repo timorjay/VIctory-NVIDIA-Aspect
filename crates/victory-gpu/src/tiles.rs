@@ -553,6 +553,8 @@ impl Tiled {
             // region of `tiles` tiles from the subresource's first tile;
             // `runs.len()` ranges whose counts add up to `tiles`, in three
             // arrays of that length that live through the call.
+            // Behind every submission handed over (`crate::host::sender`).
+            crate::host::sender::drain();
             unsafe {
                 queue.UpdateTileMappings(
                     texture,
