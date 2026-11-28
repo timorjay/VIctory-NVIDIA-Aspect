@@ -209,19 +209,21 @@ pub extern "system" fn XMemVirtualAlloc(
     let counting = xmem_used_title() && kind & MEM_COMMIT != 0;
     let before = if counting && !base.is_null() { committed_private(base as usize, size) } else { 0 };
     let mut at = allocate();
-    if at.is_null() && kind & MEM_COMMIT != 0 {
-        // At the commit limit: once more after the layer lets go of what it
+    // The refusal's error, taken at once: what runs after may change the
+    // thread's last error.
+    let mut refused = at.is_null().then(std::io::Error::last_os_error);
+    if kind & MEM_COMMIT != 0 && refused.as_ref().is_some_and(at_limit) && victory_gpu::free_spare_memory() > 0 {
+        // At the commit limit: once more after the layer let go of what it
         // keeps only for reuse.
-        let error = std::io::Error::last_os_error();
-        if at_limit(&error) && victory_gpu::free_spare_memory() > 0 {
-            at = allocate();
-            if !at.is_null() {
-                tracing::warn!(size, "title memory committed once the layer let go of its spare memory");
-            }
+        at = allocate();
+        if at.is_null() {
+            refused = Some(std::io::Error::last_os_error());
+        } else {
+            refused = None;
+            tracing::warn!(size, "title memory committed once the layer let go of its spare memory");
         }
     }
-    if at.is_null() {
-        let error = std::io::Error::last_os_error();
+    if let Some(error) = refused {
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {

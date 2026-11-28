@@ -121,7 +121,9 @@ pub use host::on_failure;
 #[cfg(windows)]
 pub fn free_spare_memory() -> u64 {
     let bytes = host::let_go_spare_chunks() + host::let_go_spare_sends() + shadow::let_go_snapshot_pool();
-    tracing::warn!(mb = bytes >> 20, "at the system's commit limit: the memory kept for reuse is let go");
+    if bytes > 0 {
+        tracing::warn!(mb = bytes >> 20, "at the system's commit limit: the memory kept for reuse is let go");
+    }
     bytes
 }
 
