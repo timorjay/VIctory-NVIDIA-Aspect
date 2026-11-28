@@ -1286,7 +1286,11 @@ impl Staging {
             && !self.on_demand
             && self.guard_view
             && self.waiting.load(Relaxed) == 0
-            && crate::host::long_ago(self.detiled_at.load(Relaxed), ms, 4)
+            // A large one (more than half a block of the pool's: a buffer of
+            // its own, made on the submitting thread when taken again) waits
+            // six times as long, so that a texture that changes now and then
+            // does not make it over and over.
+            && crate::host::long_ago(self.detiled_at.load(Relaxed), if self.bytes > 8 << 20 { ms * 6 } else { ms }, 4)
             && self.room.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
