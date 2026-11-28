@@ -175,6 +175,8 @@ struct Block<B> {
 }
 
 struct Pool<B> {
+    /// Bytes of each of its blocks (0: [`staging_block`], read at first use).
+    block: u64,
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
@@ -185,8 +187,16 @@ struct Pool<B> {
 }
 
 impl<B: Clone> Pool<B> {
-    const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most }
+    const fn new(most: usize, block: u64) -> Pool<B> {
+        Pool { block, blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most }
+    }
+
+    /// Bytes of each block.
+    fn block(&mut self) -> u64 {
+        if self.block == 0 {
+            self.block = staging_block();
+        }
+        self.block
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -207,7 +217,8 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        let size = self.block();
+        if len == 0 || len > if ripe.ahead > 0 { size } else { size / 2 } {
             return None;
         }
         self.rested(now);
@@ -242,7 +253,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(size)).count();
             if empty < ripe.ahead
                 && let Some(memory) = make()
             {
@@ -263,7 +274,8 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        let size = self.block();
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
@@ -275,13 +287,14 @@ impl<B: Clone> Pool<B> {
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
         let mut any = false;
+        let size = self.block();
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(size);
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -290,7 +303,7 @@ impl<B: Clone> Pool<B> {
             self.spare = most;
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(size)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -311,8 +324,20 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, BLOCK));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, 0));
+
+/// Bytes of a block of staging buffers (`VICTORY_STAGING_BLOCK_MB`, 16; 64
+/// as before, and as the textures' blocks are). A staging buffer kept by its
+/// texture keeps its whole block: 11 blocks of 64 MB, 704 MB of the PC's
+/// memory, held 226 staging buffers of 60 MB in all in the world (list review
+/// M-2); the short-lived ones of loading had spread the kept ones over them.
+/// Smaller blocks hold less beside each kept one. Pieces of more than half a
+/// block are buffers of their own, as before.
+fn staging_block() -> u64 {
+    let mb = std::env::var("VICTORY_STAGING_BLOCK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16);
+    mb.clamp(4, 64) << 20
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -330,7 +355,12 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let staging = {
+        let mut staging = lock(&STAGING);
+        let size = staging.block();
+        staging.blocks() as u64 * (size >> 20)
+    };
+    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), staging]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -350,11 +380,14 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+    let mut pool = lock(&STAGING);
+    let size = pool.block();
+    let (piece, memory, again) = pool.take(bytes, 512, now(), || {
+        let (buffer, data) = host.upload_buffer(size)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
+    drop(pool);
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -564,7 +597,7 @@ mod tests {
 
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let mut pool: Pool<u32> = Pool::new(SPARE, BLOCK);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -594,13 +627,13 @@ mod tests {
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
-        let mut none: Pool<u32> = Pool::new(SPARE);
+        let mut none: Pool<u32> = Pool::new(SPARE, BLOCK);
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
-        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT, BLOCK);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
