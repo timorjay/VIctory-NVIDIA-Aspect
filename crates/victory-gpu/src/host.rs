@@ -7848,10 +7848,13 @@ fn wide_textures() -> bool {
 }
 
 /// Whether a copy into title memory makes due again only the textures it
-/// writes ([`Batch::title_written_at`]); `VICTORY_COPY_OVERLAP=0`: all.
+/// writes ([`Batch::title_written_at`]): `VICTORY_COPY_OVERLAP=1`. Off by
+/// default: on the RTX 5070 at Series S 1080p it made no measurable
+/// difference (+0.1 fps, 95% interval -1.1 to 1.2, three pairs), and a
+/// texture this misses would show stale.
 fn copy_overlap() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_OVERLAP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_OVERLAP").is_some_and(|v| v == "1"))
 }
 
 impl Batch {
@@ -7939,11 +7942,17 @@ impl Batch {
     /// with many title copies refreshed its textures again after each (port
     /// of FernandoHaeser/ztrx eea590f2). When a page is shown in too many
     /// views to list, every texture is, as before.
-    /// `VICTORY_COPY_OVERLAP=0`: every texture, as before.
+    /// Only with `VICTORY_COPY_OVERLAP=1` ([`copy_overlap`]); otherwise
+    /// every texture, as before.
     fn title_written_at(&mut self, at: usize, len: usize) {
         if !copy_overlap() {
             return self.title_written();
         }
+        self.title_written_over(at, len);
+    }
+
+    /// [`Batch::title_written_at`] whatever the switch says.
+    fn title_written_over(&mut self, at: usize, len: usize) {
         self.flush();
         self.ahead.clear();
         let end = at.saturating_add(len);
@@ -10496,17 +10505,17 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             assert!(batch.texture_due(t, (at, 0x1000)));
         }
         // Inside a, ending where b starts: b and c are as they were.
-        batch.title_written_at(0x1800, 0x800);
+        batch.title_written_over(0x1800, 0x800);
         assert!(batch.texture_due(&a, (0x1000, 0x1000)));
         assert!(!batch.texture_due(&b, (0x2000, 0x1000)));
         assert!(!batch.texture_due(&c, (0x3000, 0x1000)));
         // The last byte of c.
-        batch.title_written_at(0x3fff, 1);
+        batch.title_written_over(0x3fff, 1);
         assert!(!batch.texture_due(&a, (0x1000, 0x1000)));
         assert!(!batch.texture_due(&b, (0x2000, 0x1000)));
         assert!(batch.texture_due(&c, (0x3000, 0x1000)));
         // Across the line between a and b.
-        batch.title_written_at(0x1fff, 2);
+        batch.title_written_over(0x1fff, 2);
         assert!(batch.texture_due(&a, (0x1000, 0x1000)));
         assert!(batch.texture_due(&b, (0x2000, 0x1000)));
         assert!(!batch.texture_due(&c, (0x3000, 0x1000)));
