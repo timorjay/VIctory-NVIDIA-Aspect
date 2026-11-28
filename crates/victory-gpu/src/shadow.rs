@@ -297,8 +297,10 @@ fn card_limits() -> (u64, u64) {
         // Unset, with [`card_room_auto`]: 18% of the budget on cards of 12 GiB
         // and less.
         let auto_max = if asked_max.is_none() && card_room_auto() { auto_buffer_room_mb(vram_budget) } else { None };
+        // Neither, with `VICTORY_SIZE_FROM_PC`: by the PC's size (`host::pc`).
+        let pc_max = if asked_max.is_none() && !card_room_auto() { crate::host::pc::card_buffers_mb() } else { None };
         let (mut min_bytes, max_bytes) =
-            resolve_card_limits(vram_budget, env_mb("VICTORY_CARD_BUFFERS_MIN_MB"), asked_max.or(auto_max));
+            resolve_card_limits(vram_budget, env_mb("VICTORY_CARD_BUFFERS_MIN_MB"), asked_max.or(auto_max).or(pc_max));
         if card_room_auto() {
             tracing::info!(
                 "card room from the budget (VICTORY_CARD_ROOM_AUTO): title buffers {} MB ({}) of the card's budget of {}",
@@ -2000,13 +2002,17 @@ fn spin(there: impl Fn() -> bool) {
 /// (6 on 16), as upstream has it now (trustno1-coder/VIctory-NVIDIA 64d4931:
 /// with 8 on its PC the opening's cutscenes had 13 seconds of 256 at 40 ms a
 /// frame or more in place of 28, and a stretch that streams a scene in 38.9
-/// ms a frame in place of 41.6; gameplay not measured). Read once: the
+/// ms a frame in place of 41.6; gameplay not measured). Unset, with
+/// `VICTORY_SIZE_FROM_PC`: half the physical cores, 1 to 12 (`host::pc`,
+/// after stellarr-studio/kelvaroq's launcher). Read once: the
 /// threads are made once, so `VICTORY_AB` cannot change it.
 fn wide_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         let asked = std::env::var("VICTORY_WIDE_THREADS").ok();
-        let n = threads_of(asked.as_deref(), std::thread::available_parallelism().ok().map(|n| n.get()));
+        // Unset, with `VICTORY_SIZE_FROM_PC`: half the physical cores (`host::pc`).
+        let from_pc = if asked.is_none() { crate::host::pc::wide_threads() } else { None };
+        let n = from_pc.unwrap_or_else(|| threads_of(asked.as_deref(), std::thread::available_parallelism().ok().map(|n| n.get())));
         if asked.is_some() {
             tracing::info!(n, asked, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         }

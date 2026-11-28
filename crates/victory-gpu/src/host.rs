@@ -4377,6 +4377,8 @@ mod lazy;
 pub(crate) mod merge;
 #[cfg(feature = "diagnostics")]
 mod panel;
+// The PC's size (VICTORY_SIZE_FROM_PC).
+pub(crate) mod pc;
 mod place;
 mod ring;
 mod send;
