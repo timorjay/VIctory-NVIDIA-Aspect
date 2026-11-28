@@ -72,6 +72,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Whether the program declares D3D12's early depth-stencil test.
+    #[cfg(test)]
+    pub early_depth: bool,
     /// The host waves' meetings before LDS accesses left out ([`super::disjoint`]).
     #[cfg(test)]
     pub meetings_left_out: u32,
@@ -1471,6 +1474,13 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        // The console's early depth test, where it asks for one and the switch is on
+        // (`VICTORY_EARLY_DEPTH`, [`super::early_depth`]).
+        if let StageIo::Ps { db_shader_control, .. } = &x.native.io
+            && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth()) == super::EarlyDepth::Given
+        {
+            s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         // (Stores and atomics through flat global addresses go to title memory
         // through a view of ours too: a group barrier makes them visible to
@@ -2546,6 +2556,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             meetings_left_out: self.meetings_left_out,
             dxil: self.s.finish(),
