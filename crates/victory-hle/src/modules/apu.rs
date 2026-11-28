@@ -323,9 +323,8 @@ pub extern "system" fn XApuEnqueueCommand(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
-    let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
-    let (output, output_length) = (command.output, command.output_length);
+    let output = command.output;
     result.input = input;
     result.input_length = input_length;
     result.output = output;
@@ -335,8 +334,31 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    // A buffer kept by the thread, not one of 46 KB made and zeroed for every
+    // packet on the title's audio thread: only the frames decoded are read
+    // from it, and those the decoder writes (list review H-5).
+    thread_local! {
+        static PCM: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    PCM.with_borrow_mut(|pcm| process_with(decoder, options, command, result, packet, pcm));
+}
+
+fn process_with(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+    packet: &[u8],
+    pcm: &mut Vec<f32>,
+) {
+    let channels = decoder.channels();
+    let output = command.output;
+    let output_length = command.output_length;
+    if pcm.len() < MAX_FRAMES * channels {
+        pcm.resize(MAX_FRAMES * channels, 0.0);
+    }
+    let pcm = &mut pcm[..MAX_FRAMES * channels];
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
