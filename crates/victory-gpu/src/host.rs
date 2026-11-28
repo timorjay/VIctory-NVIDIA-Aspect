@@ -2202,6 +2202,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// When a fetch last needed much of `fetched` ([`fetch_room`]).
+    fetched_big: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -3617,6 +3619,39 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
+/// The size of a new buffer to fetch `total` bytes into, if the one there
+/// (of `have` bytes) will not do: none yet, too small, or more than four
+/// times what fetches have needed for [`FETCH_SHRINK_MS`]. Fetch buffers are
+/// the PC's memory, made in steps of 16 MiB, and grew to the largest fetch
+/// ever made (one of the loading's, hundreds of MB), then stayed that size
+/// for the run. `big` is when a fetch last needed more than a quarter of
+/// the buffer, `now` [`now_ms`].
+fn fetch_room(have: Option<u64>, total: u64, big: &mut u64, now: u64) -> Option<u64> {
+    const STEP: u64 = 16 << 20;
+    let size = total.max(1).next_multiple_of(STEP);
+    match have {
+        Some(have) if have >= total => {
+            if total > have / 4 {
+                *big = now;
+                None
+            } else if have > STEP && size < have && now.saturating_sub(*big) >= FETCH_SHRINK_MS {
+                *big = now;
+                Some(size)
+            } else {
+                None
+            }
+        }
+        _ => {
+            *big = now;
+            Some(size)
+        }
+    }
+}
+
+/// How long fetches stay small before their buffer is made smaller
+/// ([`fetch_room`]).
+const FETCH_SHRINK_MS: u64 = 10_000;
+
 struct RelayFetch {
     list: Prelude,
     /// With [`relay_copy`]: the card's copy queue, which `list` is for.
@@ -3627,6 +3662,8 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// When a fetch last needed much of `buffer` ([`fetch_room`]).
+    buffer_big: u64,
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
@@ -4468,6 +4505,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_big: 0,
                 taken: 0,
                 out: 0,
             })
@@ -4815,6 +4853,7 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                buffer_big: 0,
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
             })
@@ -4946,8 +4985,9 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
+        if let Some(size) = fetch_room(f.buffer.as_ref().map(|b| b.2), total, &mut f.buffer_big, now_ms()) {
+            // (The last fetch into the old one was waited for.)
+            f.buffer = None;
             f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
@@ -5263,8 +5303,9 @@ impl Host {
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
+            if let Some(size) = fetch_room(work.fetched.as_ref().map(|f| f.2), total, &mut work.fetched_big, now_ms()) {
+                // (The last fetch into the old one was waited for.)
+                work.fetched = None;
                 work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
             }
             let Some((fetched, data, _)) = &work.fetched else {
@@ -10145,6 +10186,38 @@ mod trail {
         assert!(text.contains("pipeline library: no call running"));
         assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
         assert!(!text.contains("thing 4 done"), "the oldest entries are dropped");
+    }
+}
+
+#[cfg(test)]
+mod fetch_room {
+    use super::{FETCH_SHRINK_MS, fetch_room};
+
+    const MIB: u64 = 1 << 20;
+
+    /// A fetch buffer is made for the first fetch and a larger one, kept
+    /// while fetches need a quarter of it, and made smaller only after they
+    /// have needed less for a while.
+    #[test]
+    fn a_fetch_buffer_grows_at_once_and_shrinks_late() {
+        let mut big = 0;
+        assert_eq!(fetch_room(None, 0, &mut big, 5), Some(16 * MIB));
+        assert_eq!(fetch_room(Some(16 * MIB), 3 * MIB, &mut big, 6), None);
+        assert_eq!(fetch_room(Some(16 * MIB), 20 * MIB, &mut big, 7), Some(32 * MIB));
+        let have = 300 * MIB;
+        assert_eq!(fetch_room(Some(have), 290 * MIB, &mut big, 100), None);
+        // Small fetches: not at once.
+        assert_eq!(fetch_room(Some(have), MIB, &mut big, 101), None);
+        assert_eq!(fetch_room(Some(have), MIB, &mut big, 100 + FETCH_SHRINK_MS - 1), None);
+        assert_eq!(fetch_room(Some(have), MIB, &mut big, 100 + FETCH_SHRINK_MS), Some(16 * MIB));
+        // A buffer of one step is never made smaller.
+        assert_eq!(fetch_room(Some(16 * MIB), 0, &mut big, 1 << 40), None);
+        // A big fetch in between puts it off.
+        let mut big = 0;
+        assert_eq!(fetch_room(Some(have), 100 * MIB, &mut big, 50), None);
+        assert_eq!(fetch_room(Some(have), MIB, &mut big, 50 + FETCH_SHRINK_MS), Some(16 * MIB));
+        assert_eq!(fetch_room(Some(have), 80 * MIB, &mut big, 60 + FETCH_SHRINK_MS), None);
+        assert_eq!(fetch_room(Some(have), MIB, &mut big, 59 + 2 * FETCH_SHRINK_MS), None);
     }
 }
 
