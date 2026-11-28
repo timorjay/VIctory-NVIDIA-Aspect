@@ -15,9 +15,11 @@ cargo build --locked --profile diag -p victory --features diagnostics
 .\scripts\play-nvidia.ps1 -Exe 'D:\Games\Example\game.exe' -NoSmoothMotion
 ```
 
-Compare against the same command without `-Quality` after establishing the baseline. Record the commit, GPU, driver, CPU, RAM, cache state, internal and output resolution, and render settings. Capture the opening close-up and a fixed city route on RTX 5070, 4080/4090 and 5080-class hardware where available. Compare median and p95 frame times, missing faces or geometry, and device losses. Keep generated frames separate from rendered FPS.
+Compare against the same command with `-Quality` after establishing the baseline. Record the commit, GPU, driver, CPU, RAM, cache state, internal and output resolution, and render settings. Capture the opening close-up and a fixed city route on RTX 5070, 4080/4090 and 5080-class hardware where available. Compare median and p95 frame times, missing faces or geometry, and device losses. Keep generated frames separate from rendered FPS.
 
-## Sharing code with the AMD megafork
+To measure without anyone at the keyboard, and to compare two builds or two settings, use `scriptsutotest.ps1` and `scriptsb.ps1` ([docs/testing.md](docs/testing.md)). Their reports give median and p95 frame times, CPU, private memory, warnings only one side has, and frames side by side.
+
+## Sharing code with the AMD line
 
 The NVIDIA line and the [AMD line](https://github.com/rorodev6/victory-megafork-amd) have a common ancestor (`7dd8c62f`), but their renderers have diverged. Port focused patches and run the appropriate tests on each base. Maintain separate launch defaults for shader wave execution, descriptor budgets and upscaling. Compare related fixes on both GPUs before treating them as cross-vendor defaults.
 

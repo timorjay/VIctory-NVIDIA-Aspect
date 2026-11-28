@@ -157,6 +157,6 @@ The `--diverge` family runs the recorded copies without the merge.
 - The card's clocks are the system's: other programs on the card change the
   times.
 
-Tests: `cargo test -p victory-gpu --features diagnostics` (`tests/replay.rs`
+Tests: `cargo test -p victory-gpu --features diagnostics` (`crates/victory-gpu/tests/replay.rs`
 runs a small program and compares every byte; `VICTORY_TEST_D3D_DEBUG=1` adds
-the debug layer) and `tests/replay_big.rs` (`--ignored`).
+the debug layer) and `crates/victory-gpu/tests/replay_big.rs` (`--ignored`).
