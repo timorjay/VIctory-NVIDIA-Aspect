@@ -2706,6 +2706,13 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        // D3D12 runs at most 65,535 groups in each dimension; the console
+        // more (list item X15, xcl pull request 1428 folds such dispatches).
+        // Said once, with the program, so the fold is only made if a run
+        // needs it; the host runs what it runs of it as before.
+        if x > 65535 || y > 65535 || z > 65535 {
+            once!(pipeline = p.name, x, y, z, "a dispatch of more than 65,535 groups in a dimension: the host runs no more than that");
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
