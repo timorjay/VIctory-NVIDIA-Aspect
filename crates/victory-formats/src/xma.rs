@@ -240,7 +240,16 @@ impl Bits<'_> {
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// For each value of the next [`PEEK`] bits, the first and last entry
+    /// of `codes` a read starting with them can end at: one entry for a
+    /// code of up to [`PEEK`] bits, which is then read without a search
+    /// (list review H-3; the search over the coefficients' 1,300-odd
+    /// codes took about ten steps a read).
+    first: Vec<(u16, u16)>,
 }
+
+/// Bits of the table [`Vlc::first`] is indexed by.
+const PEEK: u32 = 10;
 
 impl Vlc {
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
@@ -250,12 +259,27 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let at = |v: u32| codes.partition_point(|c: &(u32, u8, i32)| c.0 <= v) - 1;
+        let first = (0..1u32 << PEEK)
+            .map(|p| {
+                let low = p << (32 - PEEK);
+                let high = low | (u32::MAX >> PEEK);
+                (at(low) as u16, at(high) as u16)
+            })
+            .collect();
+        Vlc { codes, first }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
+        let (low, high) = self.first[(v >> (32 - PEEK)) as usize];
+        let i = if low == high {
+            usize::from(low)
+        } else {
+            // (the entry at `low` starts at or below `v`: at least one is taken)
+            let (low, high) = (usize::from(low), usize::from(high));
+            low + self.codes[low..=high].partition_point(|c| c.0 <= v) - 1
+        };
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
         symbol
@@ -1192,6 +1216,94 @@ mod tests {
     /// A damaged packet whose first frame says it is 0 bits long: finding
     /// the frame after a later one must give up, not walk in place forever
     /// (found by random-input testing).
+    /// The table read ends at the entry a search of all the codes does, for
+    /// every code of every table, the values either side of each, and noise.
+    #[test]
+    fn table_reads_match_the_search() {
+        let c = codes();
+        let mut noise = Noise(7);
+        for vlc in [
+            &c.scale,
+            &c.scale_rl,
+            &c.coef[0],
+            &c.coef[1],
+            &c.vec4,
+            &c.vec2,
+            &c.vec1,
+        ] {
+            assert!(vlc.codes.len() < usize::from(u16::MAX));
+            let mut values: Vec<u32> = vlc
+                .codes
+                .iter()
+                .flat_map(|e| [e.0, e.0.wrapping_sub(1), e.0 | 1])
+                .collect();
+            values.extend((0..20_000).map(|_| noise.next() as u32));
+            values.extend([0, u32::MAX]);
+            for v in values {
+                let data = v.to_be_bytes();
+                let mut b = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: 32,
+                };
+                let symbol = vlc.read(&mut b);
+                let i = vlc.codes.partition_point(|e| e.0 <= v) - 1;
+                assert_eq!(
+                    (symbol, b.pos),
+                    (vlc.codes[i].2, usize::from(vlc.codes[i].1)),
+                    "{v:#010x}"
+                );
+            }
+        }
+    }
+
+    /// Reads of the coefficient codes by the table and by a search of all
+    /// the codes (`cargo test --release -p victory-formats vlc_throughput
+    /// -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "benchmark"]
+    fn vlc_throughput() {
+        let c = codes();
+        let mut noise = Noise(3);
+        let data: Vec<u8> = (0..1 << 20).map(|_| noise.next() as u8).collect();
+        for (name, vlc) in [
+            ("coef 0", &c.coef[0]),
+            ("coef 1", &c.coef[1]),
+            ("vec4", &c.vec4),
+        ] {
+            let time = |table: bool| {
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let mut b = Bits {
+                        data: &data,
+                        pos: 0,
+                        end: data.len() * 8 - 64,
+                    };
+                    let (started, mut n, mut sum) = (std::time::Instant::now(), 0u64, 0i64);
+                    while b.pos < b.end {
+                        sum += i64::from(if table {
+                            vlc.read(&mut b)
+                        } else {
+                            let v = b.peek32();
+                            let i = vlc.codes.partition_point(|e| e.0 <= v) - 1;
+                            b.pos += usize::from(vlc.codes[i].1);
+                            vlc.codes[i].2
+                        });
+                        n += 1;
+                    }
+                    std::hint::black_box(sum);
+                    best = best.min(started.elapsed().as_secs_f64() * 1e9 / n as f64);
+                }
+                best
+            };
+            let (before, after) = (time(false), time(true));
+            println!(
+                "{name}: search {before:.1} ns, table {after:.1} ns a read, {:.1}x",
+                before / after
+            );
+        }
+    }
+
     #[test]
     fn a_zero_length_frame_before_the_start_ends_the_search() {
         let mut data = vec![0u8; PACKET_BYTES];
