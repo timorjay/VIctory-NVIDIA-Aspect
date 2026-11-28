@@ -124,6 +124,86 @@ fn recheck_soon() -> bool {
 /// look reads 48 KiB, and a frame bakes up to sixteen times).
 const BAKE_AHEAD: [u64; 2] = [12, 2];
 
+/// Whether the pass over textures picked by index tells the queue what came
+/// of its slots a batch at a time ([`Tells`]; `VICTORY_QUEUE_BATCH=1`; off by
+/// default; also by `VICTORY_AB`: what is held is told when the pass ends
+/// either way).
+///
+/// trustno1-coder/VIctory-NVIDIA abf1020d (`VICTORY_QUEUE_BATCH`, on by
+/// default there; GPL-3.0): a take of the queue's lock for a batch, where
+/// each slot took it once or twice (90,000-250,000 slots in 5 s of a
+/// cutscene, while the title's recording threads took it for every record
+/// they made); the pass had spent 143-400 ms per 5 s of cutscene waiting
+/// for that lock (their lock-by-place counters, 4cee21f3). With the queue's
+/// marks (`VICTORY_QUEUE_MARKS`) and `VICTORY_STAGED_ASK_ALL=0` there, the
+/// gameplay frame 39.5 -> 33.9 ms, p95 54 -> 34.7 ms ("Chain z1"; no
+/// figure for this alone).
+fn queue_batch() -> bool {
+    crate::asked!("VICTORY_QUEUE_BATCH")
+}
+
+/// Whether the pass takes what the queue knows of a slot looked at again
+/// (`TextureQueue::checked`, a recheck's memory and fingerprint) with the
+/// slots due, in the same take of the lock, instead of asking it slot by
+/// slot under the lock each time (`VICTORY_QUEUE_DUE_KNOWN=1`; off by
+/// default; also by `VICTORY_AB`, read once a pass). What was taken is used
+/// only while the queue's marks say it holds the write handed out still;
+/// else asked then, as before. From the same commit (abf1020d, part of its
+/// `VICTORY_QUEUE_BATCH`).
+fn queue_due_known() -> bool {
+    crate::asked!("VICTORY_QUEUE_DUE_KNOWN")
+}
+
+/// What the pass over textures picked by index found of its slots, told to
+/// the queue [`Tells::BATCH`] slots at a time and when the pass ends
+/// (`HostHeap::texture_slots_told`), with [`queue_batch`]; else each at once,
+/// as before. A slot's entry is told of after a few more slots' work, as it
+/// would be had the pass's thread been held up for that long: the queue drops
+/// what is told of a write that is not the one it holds now
+/// (`TextureQueue::same`), as it does when another thread wrote the slot
+/// between the pass's look and its tell.
+struct Tells<'a> {
+    host: &'a crate::descriptor::host::HostHeap,
+    told: Vec<(u32, u64, crate::descriptor::host::Told)>,
+}
+
+impl Tells<'_> {
+    /// Few slots' work (some microseconds each), so that a pass that takes
+    /// the slots due meanwhile on another thread finds few of these told
+    /// late.
+    const BATCH: usize = 16;
+
+    fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
+        use crate::descriptor::host::Told;
+        if !queue_batch() {
+            let host = self.host;
+            match what {
+                Told::Done(again) => host.texture_slot_done(index, write, again),
+                Told::Recheck(due, at, print, looks, uploaded) => {
+                    host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
+                }
+                Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
+                Told::Held(due) => host.texture_slot_held(index, write, due),
+            }
+            return;
+        }
+        self.told.push((index, write, what));
+        if self.told.len() >= Self::BATCH {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        self.host.texture_slots_told(&mut self.told);
+    }
+}
+
+impl Drop for Tells<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// What [`crate::descriptor::host::HostHeap::texture_news`] said when the
 /// pass before a bake last served all there was, plus one (0: it did not):
 /// until something is new, the next bakes of the frame need no pass.
@@ -2306,15 +2386,35 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        // (And with `queue_due_known`, what the queue knew of each, `known`;
+        // else none, and each is asked at its turn.)
+        let due_known = queue_due_known();
+        let take = |frame: u64, max: usize| {
+            if due_known {
+                host.texture_slots_due_known(frame, max)
+            } else {
+                let (due, census) = host.texture_slots_due(frame, max);
+                (due, Vec::new(), census)
+            }
+        };
+        let (mut due, mut known, census) = take(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
-            let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+            let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+            let (ahead, ahead_known, _) = take(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            let mut ahead_known = ahead_known.into_iter();
+            for slot in ahead {
+                let knew = ahead_known.next().flatten();
+                if !taken.contains(&slot.0) {
+                    due.push(slot);
+                    if due_known {
+                        known.push(knew);
+                    }
+                }
+            }
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -2396,7 +2496,11 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        use crate::descriptor::host::Told;
+        let mut known = known.into_iter();
         for (index, write) in due {
+            let knew = known.next();
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
@@ -2426,15 +2530,20 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+            // What the queue knew of it when the slots due were taken
+            // (`queue_due_known`), while its marks say it holds the write
+            // handed out still; else asked now.
+            let checked = match knew {
+                Some(knew) if host.texture_slot_write(index) == Some(write) => knew,
+                _ => host.texture_slot_checked(index),
+            };
+            if let Some((at, len, print, looks, uploaded)) = checked {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
-                        }
-                        None => host.texture_slot_done(index, write, None),
-                    }
+                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                        None => Told::Done(None),
+                    });
                     continue;
                 }
                 if recheck_soon() {
@@ -2473,7 +2582,7 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
-                    host.texture_slot_later(index, write, frame, most);
+                    tells.tell(index, write, Told::Later(frame, most));
                     continue;
                 }
                 host.texture_slot_here(index);
@@ -2481,7 +2590,7 @@ impl State {
                 if mapped < len {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        host.texture_slot_later(index, write, frame, most);
+                        tells.tell(index, write, Told::Later(frame, most));
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {
@@ -2498,7 +2607,7 @@ impl State {
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
-                host.texture_slot_done(index, write, None);
+                tells.tell(index, write, Told::Done(None));
                 continue;
             }
             // From here on a host texture is made: not without room. The
@@ -2523,7 +2632,7 @@ impl State {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
+                        tells.tell(index, write, Told::Held(frame + most));
                         if refused > 1024 {
                             break;
                         }
@@ -2566,7 +2675,7 @@ impl State {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
                     at_once();
-                    host.texture_slot_done(index, write, None);
+                    tells.tell(index, write, Told::Done(None));
                     continue;
                 }
             };
@@ -2575,7 +2684,7 @@ impl State {
             if !title_fills {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
-                host.texture_slot_done(index, write, None);
+                tells.tell(index, write, Told::Done(None));
                 continue;
             }
             // A texture that has a staging buffer now is one draws read
@@ -2603,13 +2712,14 @@ impl State {
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                match memory {
+                let what = match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        Told::Recheck(frame + again_in, (at, len), print, 0, frame)
                     }
-                    None => host.texture_slot_done(index, write, again),
-                }
+                    None => Told::Done(again),
+                };
+                tells.tell(index, write, what);
                 continue;
             }
             // The first upload of a texture no list has used: on a queue of
@@ -2691,7 +2801,7 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, again);
+                tells.tell(index, write, Told::Done(again));
                 continue;
             }
             // Uploaded: the list holds the staging buffer until it has run;
@@ -2713,15 +2823,18 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            match memory {
+            let what = match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    Told::Recheck(frame + again_in, (at, len), print, 0, frame)
                 }
-                None => host.texture_slot_done(index, write, again),
-            }
+                None => Told::Done(again),
+            };
+            tells.tell(index, write, what);
         }
+        // Told before anything after the loop looks at the queue.
+        tells.flush();
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

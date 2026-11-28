@@ -686,6 +686,69 @@ fn fill_unlocked() -> bool {
 /// got less than was mapped (their slots are looked at again).
 pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether a texture refresh that would wait for the runtime to finish
+/// remapping title memory ([`no_wait`] off, as the NVIDIA launcher has it)
+/// first reads the texture whole through the kernel, and waits only if a
+/// page of it is not there (`VICTORY_EXACT_NO_WAIT=1`; off by default; also
+/// by `VICTORY_AB`).
+///
+/// A read through the kernel that succeeds got every byte as title memory
+/// holds it at that moment, which is what waiting gave; it fails, rather than
+/// reading something else, where a page is away, and then the refresh waits
+/// as before. So unlike [`no_wait`] no texture is left as it was or filled
+/// with zeros (the rainbow, pixelated skin `VICTORY_TEXTURE_NO_WAIT=0` is
+/// kept for). Committed, the read then goes the way a read in place under
+/// the lock goes ([`Staging::judge`]); a texture not all there is waited
+/// for and read as before. The write-watched textures read in place
+/// ([`in_place_read`]) are read through the copy instead while the runtime
+/// remaps, as they are with that switch off; the look threads' turn hashes
+/// ([`behind`]) read through the kernel the same way. A read through the
+/// kernel costs about 0.6 ms a megabyte against 0.3 in place.
+///
+/// trustno1-coder/VIctory-NVIDIA 3cb7b8f1 (`VICTORY_EXACT_NO_WAIT`, there for
+/// the refreshes before a bake, which waited even with
+/// `VICTORY_TEXTURE_NO_WAIT=1`; GPL-3.0): the texture refreshes of a
+/// cutscene second were 866 ms a frame, 808 of them waiting for title memory
+/// to hold still (their diagnostics run of 2026-11-26). To check in the
+/// title: captures of the opening cutscene and of the faces with it cycled,
+/// `VICTORY_REFRESH_CHECK=1`.
+fn exact_no_wait() -> bool {
+    crate::asked!("VICTORY_EXACT_NO_WAIT")
+}
+
+/// Since the last frame line, with [`exact_no_wait`] and the runtime
+/// remapping title memory: refreshes read through the kernel without
+/// waiting, reads that found a page away (and waited), write-watched
+/// textures read through the copy instead of in place, turn hashes of the
+/// look threads read through the kernel.
+static EXACT_UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn exact_counted(slot: usize) {
+    EXACT_UNLOCKED[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For the frame line (`crate::host::split_line`): [`EXACT_UNLOCKED`] per
+/// frame, when any.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn exact_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n: [u64; 4] = std::array::from_fn(|i| EXACT_UNLOCKED[i].swap(0, Relaxed));
+    if n.iter().all(|&n| n == 0) {
+        return;
+    }
+    let f = |i: usize| n[i] as f64 / frames.max(1e-9);
+    tracing::info!(
+        "texture refreshes while title memory was remapped, per frame (VICTORY_EXACT_NO_WAIT is {}): {:.1} read through the \
+         kernel without waiting, {:.1} found a page away and waited, {:.1} write-watched read through the copy, {:.1} turn \
+         hashes read through the kernel",
+        if exact_no_wait() { "on" } else { "off" },
+        f(0),
+        f(1),
+        f(2),
+        f(3),
+    );
+}
+
 /// Since the last frame-rate line, of texture refreshes on every thread, in
 /// microseconds: waiting for the texture's own lock (another thread is
 /// refreshing the same texture), asking the write watch and the guards,
@@ -1553,8 +1616,29 @@ impl Staging {
     /// and the result left for the next check.
     fn look_behind(&self, expect: Digest) {
         let size = self.read;
-        let seen = {
-            let mapped = if no_wait() { crate::watch::title_memory_reading_now() } else { Some(crate::watch::title_memory_reading()) };
+        let seen = 'seen: {
+            let mapped = if no_wait() {
+                crate::watch::title_memory_reading_now()
+            } else if exact_no_wait() {
+                match crate::watch::title_memory_reading_now() {
+                    Some(mapped) => Some(mapped),
+                    None => {
+                        // Read whole through the kernel ([`exact_no_wait`]);
+                        // waited for only if a page of it is away.
+                        let read = with_read(size, |read| {
+                            crate::host::read_into(self.memory, read).then(|| behind::hash_against(read, expect))
+                        });
+                        if let Some(seen) = read {
+                            exact_counted(3);
+                            break 'seen seen;
+                        }
+                        exact_counted(1);
+                        Some(crate::watch::title_memory_reading())
+                    }
+                }
+            } else {
+                Some(crate::watch::title_memory_reading())
+            };
             match mapped {
                 Some(_mapped) if committed(self.memory, size) => {
                     // SAFETY: committed memory of the texture's layout size,
@@ -1683,6 +1767,16 @@ impl Staging {
                 return self.refresh_unlocked(last, size);
             };
             mapped
+        } else if exact_no_wait() {
+            // Not waited for while it can be read whole through the kernel
+            // (`exact_no_wait`).
+            match crate::watch::title_memory_reading_now() {
+                Some(mapped) => mapped,
+                None => match self.refresh_exact_unlocked(last, size, why, blind, skip) {
+                    Some(read) => return read,
+                    None => waited(2, crate::watch::title_memory_reading),
+                },
+            }
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
@@ -1820,6 +1914,14 @@ impl Staging {
             None
         } else if no_wait() {
             crate::watch::title_memory_reading_now()
+        } else if exact_no_wait() {
+            // Not waited for ([`exact_no_wait`]): while the runtime remaps,
+            // read through the copy below, as with `in_place_read` off.
+            let reading = crate::watch::title_memory_reading_now();
+            if reading.is_none() {
+                exact_counted(2);
+            }
+            reading
         } else {
             Some(waited(2, crate::watch::title_memory_reading))
         };
@@ -1854,6 +1956,21 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
         size
+    }
+
+    /// A refresh that would wait while the runtime remaps title memory
+    /// ([`exact_no_wait`]): the texture read whole through the kernel, which
+    /// needs no lock and fails if a page of it is not there; read, it is what
+    /// title memory holds now, as a read in place under the lock would be,
+    /// and judged as that would be ([`Staging::judge`]: `why`, `blind`,
+    /// `skip` as there). `Some(bytes read)`, or `None` if a page was away:
+    /// then the refresh waits for the lock as before.
+    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize, why: usize, blind: bool, skip: bool) -> Option<usize> {
+        let read = with_read(size, |read| {
+            crate::host::read_into(self.memory, read).then(|| self.judge(last, read, why, blind, skip))
+        });
+        exact_counted(usize::from(read.is_none()));
+        read
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
