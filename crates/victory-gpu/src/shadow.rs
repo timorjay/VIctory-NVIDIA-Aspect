@@ -120,6 +120,10 @@ pub(crate) struct Shadow {
     /// What a look last found with nothing new, and when
     /// (`VICTORY_REFRESH_STAMPS`, [`checks::Stamp`]).
     stamp: checks::Stamp,
+    /// Of a copy in the card's memory whose title memory is opened in place:
+    /// its refreshes are done by the card (`crate::host::merge`,
+    /// `VICTORY_CARD_MERGE`).
+    merge: Option<Box<crate::host::merge::Side>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -359,6 +363,12 @@ fn card_joins(shadow: &Arc<Shadow>) {
             by.2 = by.0.len();
         }
     }
+}
+
+thread_local! {
+    /// While [`Shadow::refresh_on_cpu`] runs on this thread: refreshes copy on
+    /// the CPU, also of copies merged on the card.
+    static ON_CPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a landed page's echo check reads title memory once
@@ -2499,6 +2509,160 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     }
 }
 
+/// A call of [`wide_each`] begun and not waited for ([`wide_each_begun`]):
+/// its items are on the helpers' queue and the caller goes on with other
+/// work. [`Begun::finish`] (or dropping it) does the items no helper has
+/// taken and waits for the rest; until then nothing the items write may be
+/// read, nor anything they read written.
+///
+/// `wide_each` forks and joins: some 64 flushes of refreshes a frame each
+/// woke the helpers and waited for the last item, the longest deciding
+/// (Victory-Blueyes fm14: 7.6 ms a frame of such waiting). RPCS3's DMA
+/// offload thread takes copies off the thread that records and is waited for
+/// once, before the submit (`rsx::dma_manager::sync`, VKGSRender.cpp
+/// `close_and_submit_command_buffer`); research 2026-11-28,
+/// `docs/cpu-research/16-emulator-mirrors.md` design 1.
+///
+/// An item may spread work of its own ([`wide_each`] inside it: `take_all`'s
+/// pieces, a texture's bands with `VICTORY_TEXTURE_PIECES`), on a helper or on
+/// the thread that finishes: that inner call is joined as always, and with
+/// [`own_only`] its caller takes only that call's jobs, never another item
+/// of this one (the texture bands need that, and are off without it).
+pub(crate) struct Begun {
+    spread: Option<Spread>,
+    ends: Arc<AtomicU64>,
+    work: Arc<dyn Fn(usize) + Send + Sync>,
+}
+
+/// [`wide_each`], begun: every item to the helpers (the caller is not
+/// there to take any until [`Begun::finish`]), nothing waited for. With
+/// [`two_ends`] the caller takes its items from the back when it finishes.
+/// No probe ([`probe_us`]): the point is that the caller goes on.
+pub(crate) fn wide_each_begun(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Begun {
+    let ends = Arc::new(AtomicU64::new((n as u64) << 32));
+    let work: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(work);
+    if n == 0 {
+        return Begun { spread: None, ends, work };
+    }
+    #[cfg(feature = "diagnostics")]
+    counted(0, 1);
+    let jobs = (0..wide_threads().min(n))
+        .map(|_| {
+            let (ends, work) = (ends.clone(), work.clone());
+            Box::new(move || {
+                while let Some(i) = next_item(&ends, false) {
+                    work(i);
+                }
+            }) as Job
+        })
+        .collect();
+    Begun { spread: Some(Spread::start(jobs, 0)), ends, work }
+}
+
+/// [`wide_each`]'s next item from the front, or from the back, of those not
+/// taken yet: [front, end) as end << 32 | front.
+fn next_item(ends: &AtomicU64, back: bool) -> Option<usize> {
+    let mut now = ends.load(Ordering::Relaxed);
+    loop {
+        let (front, end) = (now & 0xffff_ffff, now >> 32);
+        if front >= end {
+            return None;
+        }
+        let (next, i) = if back { ((end - 1) << 32 | front, end - 1) } else { (end << 32 | (front + 1), front) };
+        match ends.compare_exchange_weak(now, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(i as usize),
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+impl Begun {
+    /// Whether every item is done already (nothing would be waited for).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn done(&self) -> bool {
+        self.spread.as_ref().is_none_or(|s| s.left.n.load(Ordering::Acquire) == 0)
+    }
+
+    /// The items no helper has taken, here, and then the wait for the rest.
+    pub(crate) fn finish(mut self) {
+        self.join();
+    }
+
+    fn join(&mut self) {
+        let Some(spread) = self.spread.take() else {
+            return;
+        };
+        let _waiting = crate::timeline::span("work handed to threads, waited for");
+        let back = two_ends();
+        while let Some(i) = next_item(&self.ends, back) {
+            (self.work)(i);
+        }
+        spread.finish();
+    }
+}
+
+impl Drop for Begun {
+    /// Never left running: whoever drops it waits as [`Begun::finish`] does.
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+#[cfg(test)]
+mod begun_tests {
+    use super::{wide_each, wide_each_begun};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A begun call's items are each done once, whatever spread work the
+    /// caller does meanwhile; finishing or dropping it waits for all; two
+    /// stand at once, from several callers, with calls nested in items.
+    #[test]
+    fn begun_items_are_done_once_and_waited_for() {
+        let callers: Vec<_> = (0..3)
+            .map(|c| {
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        let n = [0, 1, 2, 3, 17, 300][(round + c) % 6];
+                        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..2 * n).map(|_| AtomicUsize::new(0)).collect());
+                        let (a, b) = (seen.clone(), seen.clone());
+                        let first = wide_each_begun(n, move |i| {
+                            if i % 5 == 0 {
+                                let a = a.clone();
+                                wide_each(3, move |k| {
+                                    if k == 0 {
+                                        a[i].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                });
+                            } else {
+                                a[i].fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                        let other = Arc::new(AtomicUsize::new(0));
+                        let o = other.clone();
+                        wide_each(40, move |_| {
+                            o.fetch_add(1, Ordering::Relaxed);
+                        });
+                        assert_eq!(other.load(Ordering::Relaxed), 40);
+                        let second = wide_each_begun(n, move |i| {
+                            b[n + i].fetch_add(1, Ordering::Relaxed);
+                        });
+                        if round % 2 == 0 {
+                            second.finish();
+                            first.finish();
+                        } else {
+                            drop(first);
+                            drop(second);
+                        }
+                        assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == 1), "caller {c}, {n} items");
+                    }
+                })
+            })
+            .collect();
+        callers.into_iter().for_each(|c| c.join().unwrap());
+    }
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -4093,6 +4257,7 @@ impl Shadow {
             mapped: false,
             place: None,
             stamp: Default::default(),
+            merge: None,
         }
     }
 
@@ -4659,7 +4824,9 @@ impl Shadow {
             // puts what the card wrote into title memory and into the
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
-            // bytes for the title's.
+            // bytes for the title's. (First, of a copy merged on the card,
+            // the passes in the air given a word of it: `crate::host::merge`.)
+            crate::host::merge::copy_writing(self, a - start, e - start);
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             let held = if self.card.is_some() {
@@ -5031,7 +5198,7 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) || self.merging_now().is_some() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -5224,6 +5391,18 @@ impl Shadow {
                 at = next;
             }
         }
+        if let Some(side) = self.merging_now() {
+            // The echo check and the copies on the card (`crate::host::merge`).
+            for (from, to, noted) in runs {
+                if noted {
+                    side.push(from - start, to - start, crate::host::merge::Mode::Echo);
+                    self.changed(from - start, to - start);
+                } else {
+                    self.copy(from, to);
+                }
+            }
+            return to - from;
+        }
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -5299,7 +5478,19 @@ impl Shadow {
         if self.card.is_some() {
             crate::host::sends_copied();
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let changes = self.changes_only.load(Ordering::Relaxed) || send_changed();
+        if let Some(side) = self.merging_now() {
+            // The card does what the lines below would (`crate::host::merge`).
+            if !changes && known && self.landing.load(Ordering::Acquire) && land_echo() {
+                return self.take_landed(from, to);
+            }
+            let start = self.start as usize;
+            let whole = !changes || (!known && self.card.as_ref().is_some_and(|c| c.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()));
+            side.push(from - start, to - start, if whole { crate::host::merge::Mode::Whole } else { crate::host::merge::Mode::Changed });
+            self.changed(from - start, to - start);
+            return to - from;
+        }
+        let Some(card) = self.card.as_ref().filter(|_| changes) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -5352,6 +5543,14 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if let Some(side) = self.merging_now() {
+            // Done by the card (`crate::host::merge`).
+            if from < to {
+                side.push(from - start, to - start, crate::host::merge::Mode::Whole);
+                self.changed(from - start, to - start);
+            }
+            return to.saturating_sub(from);
+        }
         if self.card.is_some() {
             crate::host::sends_copied();
             self.card_fused_drop(from - start, to - start);
@@ -5525,6 +5724,7 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        crate::host::merge::copy_writing(self, from, to);
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
             crate::host::sends_copied();
@@ -5542,6 +5742,81 @@ impl Shadow {
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data
+    }
+
+    /// Of a copy in the card's memory whose title memory is opened for the
+    /// card's merge: what it has for it (`crate::host::merge`).
+    pub(crate) fn merge_side(&self) -> Option<&crate::host::merge::Side> {
+        self.merge.as_deref()
+    }
+
+    /// [`Shadow::merge_side`], while refreshes hand their runs to the card.
+    fn merging_now(&self) -> Option<&crate::host::merge::Side> {
+        if ON_CPU.get() {
+            return None;
+        }
+        self.merge.as_deref().filter(|side| side.active())
+    }
+
+    /// Offsets `[from, to)` handed to the card's merge with `mode` go the
+    /// CPU's way after all, as the refresh that handed them would have done
+    /// them (the merge was given up, or the title's bytes there are about to
+    /// change before the pass could read them): title memory into the CPU's
+    /// side, and up with the next send. The caller has waited for the passes
+    /// in the air given a word of it.
+    pub(crate) fn refresh_on_cpu(&self, from: usize, to: usize, mode: crate::host::merge::Mode) {
+        use crate::host::merge::Mode;
+        let (start, from, to) = (self.start as usize, from.min(self.len as usize), to.min(self.len as usize));
+        if from >= to {
+            return;
+        }
+        // (The send's copy engine and arena, as every writer of the CPU's
+        // side: `crate::host::send`.)
+        crate::host::sends_copied();
+        self.card_fused_drop(from, to);
+        ON_CPU.set(true);
+        match mode {
+            Mode::Whole => {
+                self.copy(start + from, start + to);
+            }
+            Mode::Changed => {
+                self.take(start + from, start + to, true);
+            }
+            Mode::Echo => {
+                // `take_landed`'s look at a page noted landed: copied, 4 KiB
+                // at a time, where title memory differs from the CPU's side.
+                let mut title = vec![0u8; KERNEL_PAGE];
+                let mut at = start + from;
+                while at < start + to {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(start + to);
+                    let title = &mut title[..next - at];
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, next - at, false);
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // no pass of the card's writes there now (the caller's).
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                    if *title != *held {
+                        held.copy_from_slice(title);
+                        self.changed(at - start, next - start);
+                        self.card_changed(at - start, next - start);
+                    }
+                    at = next;
+                }
+            }
+        }
+        ON_CPU.set(false);
+    }
+
+    /// With [`relay`]: offsets `ranges` (in order, joined) of the card's side
+    /// and the CPU's side change on the card with send `sent_as` (the card's
+    /// merge, `crate::host::merge`), as a send's would ([`card_dirty`]).
+    pub(crate) fn card_sent_note(&self, sent_as: u64, ranges: &[(usize, usize)]) {
+        let Some(card) = self.card.as_ref().filter(|_| relay()) else {
+            return;
+        };
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.forget(RELAY_FETCHED.load(Ordering::Acquire));
+        sent.note_joined(sent_as, ranges.to_vec());
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -5686,6 +5961,7 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        crate::host::merge::copy_writing(self, at, at + gpu.len());
         crate::host::sends_copied();
         self.card_fused_drop(at, at + gpu.len());
         // SAFETY: inside the mapping (checked above); only the submitting
@@ -5753,6 +6029,7 @@ impl Shadow {
         if at + gpu.len() > self.len as usize {
             return 0;
         }
+        crate::host::merge::copy_writing(self, at, at + gpu.len());
         crate::host::sends_copied();
         self.card_fused_drop(at, at + gpu.len());
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5862,12 +6139,13 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+        crate::host::merge::copy_writing(self, from, to);
         crate::host::sends_copied();
+        self.card_fused_drop(from, to);
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
-        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        self.card_fused_drop(from, to);
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -6420,9 +6698,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        if shadow.card.is_some() {
+            shadow.merge = crate::host::merge::side_for(key.0, len);
+        }
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             card_joins(&shadow);
+        }
+        if shadow.merge.is_some() {
+            crate::host::merge::joins(&shadow);
         }
         entry.shadow = Some(shadow);
     }

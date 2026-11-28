@@ -1309,6 +1309,208 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// Whether the ranges a submission's one asking covered are asked about
+/// again by a thread of its own as soon as the submission's refreshes are
+/// done, while the submission's card copies and send are still under way
+/// (`VICTORY_ASK_AHEAD_NEXT=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs). The next submission mostly refreshes the
+/// same copies: its own asking then finds only what was written since.
+///
+/// A kernel asking costs some 1.4 microseconds per page it finds written and
+/// resets (see [`early`]), and the first submission that refreshes the big
+/// heap stood 8 to 10 ms in one call. mobdon/RustXenon PR 167 takes its
+/// guest write watch off the draw thread, per span as it is queued (about
+/// 2.3 ms a frame there; 53.0/54.3 -> 56.6/57.6 fps with three other
+/// branches); research 2026-11-28, `docs/cpu-research/07-dirty-tracking.md`
+/// design A.
+///
+/// What is done is less than that design: what it finds goes into the journal
+/// under an asking number of its own, as any thread's asking does ([`writes`],
+/// the ask-early thread), and the next submission still makes its own asking.
+/// Nothing is seen later than before: a page found here counts as written
+/// after every copy taken before, and one written after it is found by the
+/// next asking. It moves the pages' part of the next asking off the
+/// submitting thread, not its calls. Letting this asking stand for the next
+/// submission instead (no asking of its own) would need to know that nothing
+/// of ours wrote title memory since without telling the journal: copies after
+/// a `Run` step (with no asking standing, [`wrote`] notes nothing), the
+/// relay's copy-back and read-backs, flights settled at the next
+/// submission's start. That is not done here. With [`ask_shared`] these
+/// askings are known as asked like any other's ([`stamps_publish`]), and that
+/// switch's marks and floors decide whether one of them may serve a
+/// submission queued before it (with `VICTORY_ASYNC_SUBMIT`, the next one
+/// often is). Its askings stop as soon as a
+/// submission's asking stands ([`KEPT`]), take only the ranges they ask about
+/// (not [`Asking::hold_all`]), and wait for any other with
+/// `VICTORY_ASK_SERIAL=1` as every asking does.
+fn ask_next_on() -> bool {
+    crate::asked!("VICTORY_ASK_AHEAD_NEXT")
+}
+
+/// Since the last frame line ([`ask_next`]): rounds asked, kernel askings,
+/// 4 KiB pages found written, nanoseconds.
+#[cfg(feature = "diagnostics")]
+static NEXT_ASKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`NEXT_ASKS`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn next_asks() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| NEXT_ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether [`ask_next`] is on, for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ask_next_said() -> bool {
+    ask_next_on()
+}
+
+/// The ranges of the last submission's asking for [`ask_next`]'s thread (the
+/// last given wins), and the word that there are some.
+static NEXT: (Mutex<Option<Vec<(usize, usize)>>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+/// With [`ask_next_on`], after a submission's one asking ended
+/// ([`ask_once_end`]): `ranges` (those of its asking) are asked about again
+/// on a thread of its own.
+pub(crate) fn ask_next(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || !once() || !ask_next_on() {
+        return;
+    }
+    let mut next = NEXT.0.lock().unwrap_or_else(|e| e.into_inner());
+    match next.as_mut() {
+        Some(there) => {
+            there.clear();
+            there.extend_from_slice(ranges);
+        }
+        None => *next = Some(ranges.to_vec()),
+    }
+    drop(next);
+    NEXT.1.notify_one();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-ask-next".into()).spawn(asking_next);
+    });
+}
+
+/// [`ask_next`]'s thread.
+fn asking_next() {
+    loop {
+        let ranges = {
+            let mut next = NEXT.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(ranges) = next.take() {
+                    break ranges;
+                }
+                next = NEXT.1.wait(next).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        // As [`ask_ahead`] gathers them: not view memory known by its bits.
+        let mut pieces: Vec<(usize, usize)> = ranges
+            .iter()
+            .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+            .collect();
+        pieces.sort_unstable();
+        let (mut asked, mut found) = (0u64, 0u64);
+        for (from, to) in next_runs(&pieces) {
+            if !ask_next_run(&pieces[from..to], &mut asked, &mut found) {
+                break;
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            NEXT_ASKS[0].fetch_add(1, Relaxed);
+            NEXT_ASKS[1].fetch_add(asked, Relaxed);
+            NEXT_ASKS[2].fetch_add(found, Relaxed);
+            NEXT_ASKS[3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (asked, found);
+    }
+}
+
+/// Of `pieces` (page ranges in order), the runs [`ask_ahead`] would ask in
+/// one kernel call each (closer than [`AHEAD_GAP`], at most [`AHEAD_MAX`]
+/// long), as places `[from, to)` in `pieces`.
+fn next_runs(pieces: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len() && pieces[k].0 <= last + AHEAD_GAP && last.max(pieces[k].1) - first <= AHEAD_MAX {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k));
+        i = k;
+    }
+    runs
+}
+
+/// One kernel asking for `pieces` (page ranges in order), held as
+/// [`writes`] holds its range, the pages found noted under an asking of their
+/// own; by halves if the kernel refuses (two reservations, memory not
+/// watched; what it answered before is noted all the same). `false` once a
+/// submission's asking stands: it asks for itself.
+fn ask_next_run(pieces: &[(usize, usize)], asked: &mut u64, found: &mut u64) -> bool {
+    let Some(first) = pieces.first().map(|p| p.0) else {
+        return true;
+    };
+    if KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    let held = Asking::hold(first, last);
+    // (A submission's asking that came meanwhile waited for the hold.)
+    if KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    // As every asking: hot pages left out ([`ask_cold`]), what was answered
+    // noted, then known as asked ([`stamps_publish`], `ask_shared`).
+    let answer = ask_cold(first, last);
+    let pages = match &answer {
+        Ok(pages) | Err(pages) => pages,
+    };
+    *asked += 1;
+    *found += pages.iter().map(|p| u64::from(p.1.count_ones())).sum::<u64>();
+    if !pages.is_empty() {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &(page, parts) in pages {
+            j.note(page, parts, now);
+        }
+    }
+    stamps_publish();
+    drop(held);
+    match answer {
+        Err(_) if pieces.len() > 1 => {
+            let (a, b) = pieces.split_at(pieces.len() / 2);
+            ask_next_run(a, asked, found) && ask_next_run(b, asked, found)
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod next_tests {
+    use super::{AHEAD_GAP, AHEAD_MAX, next_runs};
+
+    /// The next submission's ranges are asked in the runs `ask_ahead` makes:
+    /// pieces closer than the gap together, none longer than the most.
+    #[test]
+    fn the_next_asking_runs_as_ask_ahead() {
+        let pieces = [(0, 2), (3, 5), (5 + AHEAD_GAP, 6 + AHEAD_GAP), (7 + 3 * AHEAD_GAP, 8 + 3 * AHEAD_GAP), (9 + 3 * AHEAD_GAP, 10 + 3 * AHEAD_GAP)];
+        assert_eq!(next_runs(&pieces), [(0, 3), (3, 5)]);
+        assert!(next_runs(&[]).is_empty());
+        let long = [(0, AHEAD_MAX / 2), (AHEAD_MAX / 2, AHEAD_MAX), (AHEAD_MAX, AHEAD_MAX + 1)];
+        assert_eq!(next_runs(&long), [(0, 2), (2, 3)]);
+    }
+}
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.

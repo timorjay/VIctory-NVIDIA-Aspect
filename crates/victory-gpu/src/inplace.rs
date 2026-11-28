@@ -167,6 +167,147 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+/// Bytes of title memory open now for the card's merge of copies in its
+/// memory (`crate::host::merge`), counted against [`most`] with the rest.
+static MERGE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Title memory a copy in the card's memory is merged from on the card
+/// (`crate::host::merge`, `VICTORY_CARD_MERGE`): a buffer placed over it,
+/// which only that pass reads (no shader of the title's sees it), its heap,
+/// and the view of ours it was opened on (0: the title's own private
+/// memory). Let go only when no pass in the air reads it.
+pub(crate) struct Source {
+    buffer: Option<ID3D12Resource>,
+    heap: Option<ID3D12Heap>,
+    /// The host GPU address of the buffer's first byte, and the bytes from
+    /// there to the copy's first.
+    pub(crate) gpu: u64,
+    pub(crate) bias: u64,
+    view: usize,
+    bytes: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the view is an address.
+unsafe impl Send for Source {}
+// SAFETY: as above; nothing in it changes after it is made.
+unsafe impl Sync for Source {}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        // The heap before the view it stands on: while it stands the view
+        // cannot be unmapped.
+        self.buffer = None;
+        self.heap = None;
+        MERGE_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.view != 0 {
+            // SAFETY: a view of ours, which only this names.
+            let unmapped = unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as *mut c_void }) } != 0;
+            if !unmapped {
+                // The runtime may hold the heap a little longer: tried
+                // again at the next opening or letting go.
+                UNMAP_LATER.lock().unwrap_or_else(|e| e.into_inner()).push(self.view);
+            }
+        }
+        unmap_later();
+    }
+}
+
+/// Views of ours whose unmapping was refused while a heap still stood on
+/// them.
+static UNMAP_LATER: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn unmap_later() {
+    let mut later = UNMAP_LATER.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: views of ours that nothing names any more.
+    later.retain(|&view| unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void }) } == 0);
+}
+
+/// Opens title memory `[start, start + len)` (whole 64 KiB pages around it)
+/// for the card's merge of its copy: `view`, memory the title shows as one
+/// run of one section, through a view of ours of the same pages (as El1xr's
+/// renderer port, kylepelham/El1xr `port.rs`: the title's own views stay
+/// free to be guarded, unmapped or remapped, and guards never sit on ours);
+/// else (`private`) private memory committed whole, opened in place (the
+/// title cannot protect, decommit or free those pages while it is open; the
+/// write watch still works there, the guards would not). `Err` says why not.
+///
+/// `start` must be a multiple of 4 (the merge reads words). The caller holds
+/// `crate::watch::title_memory_reading`, so the views do not change meanwhile.
+pub(crate) fn open_source(device: &ID3D12Device, start: u64, len: u64, private: bool) -> Result<Source, &'static str> {
+    unmap_later();
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    if !start.is_multiple_of(4) {
+        return Err("not on a word");
+    }
+    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + MERGE_BYTES.load(Ordering::Relaxed) + bytes > most() {
+        return Err("over VICTORY_INPLACE_MB");
+    }
+    let (opened, view) = match cover(at as usize, bytes as usize) {
+        Cover::Run(section, offset) if offset.is_multiple_of(K64 as u64) => {
+            // SAFETY: the section of a view the title has (the caller keeps
+            // the views as they are); the range is inside it.
+            let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
+            if view == 0 {
+                return Err("no view of ours of the pages");
+            }
+            let unmap = || {
+                // SAFETY: our own view, nothing opened on it.
+                unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void }) };
+            };
+            if !committed(view, bytes as usize) {
+                unmap();
+                return Err("pages of the run are not committed");
+            }
+            match open(device, From::Part(view, bytes as usize)) {
+                Ok(heap) => (heap, view),
+                Err(_) => {
+                    unmap();
+                    return Err("refused by the host");
+                }
+            }
+        }
+        Cover::None if private => {
+            if !private_whole(at as usize, bytes as usize) {
+                return Err("not private memory committed whole");
+            }
+            (open(device, From::Part(at as usize, bytes as usize)).map_err(|_| "refused by the host")?, 0)
+        }
+        Cover::None => return Err("private memory (VICTORY_CARD_MERGE=2 opens it)"),
+        _ => return Err("view memory that is not one run of a section"),
+    };
+    MERGE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    // (From here a refusal lets the heap and the view go in `drop`.)
+    let mut source = Source { buffer: None, heap: Some(opened), gpu: 0, bias: start - at, view, bytes };
+    let buffer = place(device, source.heap.as_ref().ok_or("no heap")?, 0, bytes).map_err(|_| "no buffer placed in the heap")?;
+    // SAFETY: a live buffer.
+    source.gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} in place, read by the card's merge"));
+    source.buffer = Some(buffer);
+    Ok(source)
+}
+
+/// Bytes of title memory open for the card's merge.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn merge_bytes() -> u64 {
+    MERGE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Whether every page of `[at, at + len)` is committed (El1xr `port.rs`).
+fn committed(at: usize, len: usize) -> bool {
+    let mut here = at;
+    while here < at + len {
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { mem::VirtualQuery(here as *const c_void, &mut info, size_of_val(&info)) } == 0 || info.State != mem::MEM_COMMIT {
+            return false;
+        }
+        here = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    }
+    true
+}
+
 /// What [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
@@ -181,6 +322,9 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
+    // The card's merge of copies there reads other pages from here on: it
+    // is given up at the next submission (`crate::host::merge`).
+    crate::host::merge::freeing(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }

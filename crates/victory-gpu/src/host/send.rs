@@ -279,8 +279,10 @@ pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
     /// With [`dma`]: the value of the copy engine's fence behind the copies
-    /// of the runs, which the drawing queue waits for.
+    /// of the runs, which the drawing queue waits for, and per copy whether
+    /// the engine copied its runs (else the CPU did, into the memory).
     copied: Option<u64>,
+    by_engine: Vec<bool>,
     /// Per copy, the ranges of its masked pages ([`crate::masked`]), for
     /// their pieces to be hashed again.
     masked: Vec<Vec<(usize, usize)>>,
@@ -466,11 +468,23 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[0].fetch_add(plan.bytes, Ordering::Relaxed);
     STATS[1].fetch_add(plan.runs, Ordering::Relaxed);
     STATS[2].fetch_add(plan.words, Ordering::Relaxed);
-    let left = plan.copies.iter().any(|c| !c.runs.is_empty());
-    let copied = if left && dma() { engine::copy(host, &mut memory, dirty, &plan.copies) } else { None };
-    if copied.is_none() {
+    // A copy the card merges into (`VICTORY_CARD_MERGE`, `crate::host::merge`)
+    // gives way: a pass of an earlier submission may still be writing its
+    // CPU side on the drawing queue, and the copy queue does not wait for
+    // that queue; the CPU's copy here reads the bytes as they are now, as
+    // before. The engine copies the others.
+    let by_engine: Vec<bool> = match dma() {
+        true => dirty.iter().zip(&plan.copies).map(|((shadow, _), copy)| !copy.runs.is_empty() && shadow.merge_side().is_none()).collect(),
+        false => Vec::new(),
+    };
+    let copied = if by_engine.iter().any(|&e| e) { engine::copy(host, &mut memory, dirty, &plan.copies, &by_engine) } else { None };
+    let by_engine = if copied.is_some() { by_engine } else { Vec::new() };
+    {
         let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(plan.runs as usize);
-        for ((shadow, _), copy) in dirty.iter().zip(&plan.copies) {
+        for (i, ((shadow, _), copy)) in dirty.iter().zip(&plan.copies).enumerate() {
+            if by_engine.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             let from = shadow.card_data() as usize;
             moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
@@ -483,7 +497,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     let masked = masked.iter().map(|pages| pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize)).collect()).collect();
-    Some(Own { memory, copies: plan.copies, copied, masked })
+    Some(Own { memory, copies: plan.copies, copied, by_engine, masked })
 }
 
 /// Whether a refresh of a copy in the card's memory writes the runs it
@@ -763,7 +777,7 @@ mod engine {
         }
     }
 
-    /// Puts copies of `copies`' runs, out of the CPU sides of `dirty`, into
+    /// Puts copies of `copies`' runs (of those `by_engine` says), out of the CPU sides of `dirty`, into
     /// `memory`'s twin in the card's memory on the copy queue, and signals
     /// its fence behind them: the value. `None` (nothing put on the queue)
     /// if the engine, the twin or a list could not be had.
@@ -772,6 +786,7 @@ mod engine {
         memory: &mut Memory,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         copies: &[Copy],
+        by_engine: &[bool],
     ) -> Option<u64> {
         let cpu = || {
             DMA[5].fetch_add(1, Ordering::Relaxed);
@@ -781,8 +796,8 @@ mod engine {
             return cpu();
         }
         let mut sides = Vec::with_capacity(copies.len());
-        for ((shadow, _), copy) in dirty.iter().zip(copies) {
-            if copy.runs.is_empty() {
+        for (((shadow, _), copy), &mine) in dirty.iter().zip(copies).zip(by_engine) {
+            if !mine || copy.runs.is_empty() {
                 continue;
             }
             let Some((staging, ..)) = shadow.card_sides() else {
@@ -931,12 +946,13 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        // With [`dma`] the runs are in the card's memory by now ([`Own::wait`]).
-        let runs = match (self.copied, &self.memory.card) {
-            (Some(_), Some(card)) => card,
-            _ => &self.memory.buffer,
-        };
         for (i, ((shadow, _), copy)) in dirty.iter().zip(&self.copies).enumerate() {
+            // With [`dma`] the engine's runs are in the card's memory by now
+            // ([`Own::wait`]).
+            let runs = match (self.copied, &self.memory.card, self.by_engine.get(i)) {
+                (Some(_), Some(card), Some(true)) => card,
+                _ => &self.memory.buffer,
+            };
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, runs, from, n as u64) };
