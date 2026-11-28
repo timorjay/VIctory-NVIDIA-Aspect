@@ -639,7 +639,24 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, Part::default())
+    }
+
+    /// [`Layout::detile`] of a part of the subresource ([`Part`]): a band of
+    /// its rows, or the elements of the blocks written since the last
+    /// detiling, or both. What is not copied is left as `linear` holds it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn detile_part(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+        part: Part<'_>,
+    ) -> Result<(), Error> {
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, part)
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -652,7 +669,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, Part::default())
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
@@ -665,9 +682,18 @@ impl Layout {
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
+        part: Part<'_>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
+        // A band of rows: of a subresource one slice deep, `dst` (`src` when
+        // tiling) beginning with its first row.
+        let (y0, y1) = match part.rows {
+            Some((from, to)) if from < to && to <= m.height && depth == 1 => (from, to),
+            Some(_) => return Err(Error::Invalid),
+            None => (0, m.height),
+        };
+        let written = if DETILE { part.written } else { None };
         let first = if self.desc.dimension == Dimension::Tex3d {
             if slice != 0 {
                 return Err(Error::Invalid);
@@ -684,7 +710,7 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
-        let slice_bytes = (m.height as usize - 1)
+        let slice_bytes = ((y1 - y0) as usize - 1)
             .checked_mul(row_pitch)
             .and_then(|offset| offset.checked_add(bytes))
             .ok_or(Error::TooSmall)?;
@@ -711,13 +737,17 @@ impl Layout {
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
         let mut runs = Vec::new();
+        // With `written`, runs end where a block does (none crosses into
+        // the next block in the patterns here, but nothing depends on that).
+        let (bw, tx) = (self.block[0], m.tail.map_or(0, |t| t.x));
+        let split = written.is_some();
         if !linear {
             let mut first_linear = 0;
             let mut first_tiled = self.column(m, 0) as usize;
             for x in 1..m.width {
                 let offset = self.column(m, x) as usize;
                 let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
+                if offset != first_tiled + (at - first_linear) || (split && (x + tx).is_multiple_of(bw)) {
                     runs.push((first_tiled, first_linear, at - first_linear));
                     first_tiled = offset;
                     first_linear = at;
@@ -732,11 +762,15 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        if let Some(written) = written {
+            self.walk_written(src, dst, m, first, (y0, y1), row_pitch, depth_pitch, &runs, written);
+            return Ok(());
+        }
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+            for y in y0..y1 {
+                let linear_row = z as usize * depth_pitch + (y - y0) as usize * row_pitch;
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
@@ -760,6 +794,99 @@ impl Layout {
         }
         Ok(())
     }
+
+    /// [`Layout::walk`]'s detiling with [`Part::written`]: an element is
+    /// copied if `written` says so of its block (linear: of its row). Every
+    /// element of a tiled mode lies inside one block, the `alignment`-sized
+    /// one at the address of its row of blocks and its column of blocks
+    /// (what [`Layout::row`] and [`Layout::column`] add up without the
+    /// pattern bits, which stay below the block size; the tail's mips lie
+    /// in its one block). So a block `written` calls unwritten holds the
+    /// bytes it held at the last detiling, and its elements' places in
+    /// `linear` hold them detiled already.
+    ///
+    /// shortcut: no XOR modes (`_X`, `_T`), which are not addressable here
+    /// at all ([`Layout::addressable`]); a pipe or bank XOR moves addresses
+    /// inside a block only, which would need a test of its own.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_written(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        (y0, y1): (u32, u32),
+        row_pitch: usize,
+        depth_pitch: usize,
+        runs: &[(usize, usize, usize)],
+        written: &dyn Fn(u64, u64) -> bool,
+    ) {
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        if self.desc.swizzle == Swizzle::LINEAR {
+            for z in 0..m.depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in y0..y1 {
+                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                    if written(tiled_row, tiled_row + bytes as u64) {
+                        let linear_row = z as usize * depth_pitch + (y - y0) as usize * row_pitch;
+                        copy_run::<true>(src, dst, tiled_row as usize, linear_row, bytes);
+                    }
+                }
+            }
+            return;
+        }
+        let [bw, bh, _] = self.block;
+        let log2 = self.alignment.trailing_zeros();
+        let (tx, ty) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        // The runs of one column of blocks together: the column's bytes
+        // from its row of blocks' start, and the runs.
+        let mut groups: Vec<(u64, std::ops::Range<usize>)> = Vec::new();
+        for (i, &(_, at, _)) in runs.iter().enumerate() {
+            let column = (u64::from((at / n) as u32 + tx) / u64::from(bw)) << log2;
+            match groups.last_mut() {
+                Some((c, r)) if *c == column => r.end = i + 1,
+                _ => groups.push((column, i..i + 1)),
+            }
+        }
+        // What `written` said of the blocks of the row of blocks asked last.
+        let mut said: (u64, Vec<bool>) = (u64::MAX, Vec::new());
+        for z in 0..m.depth {
+            let (s, inner) = self.split(first + z);
+            let base = u64::from(s) * self.slice_size + m.offset;
+            for y in y0..y1 {
+                let row_start = base + ((u64::from((y + ty) / bh) * u64::from(m.pitch / bw)) << log2);
+                if said.0 != row_start {
+                    said.0 = row_start;
+                    said.1.clear();
+                    said.1.extend(groups.iter().map(|(c, _)| written(row_start + c, row_start + c + self.alignment)));
+                }
+                let tiled_row = (base + self.row(m, y, inner)) as usize;
+                let linear_row = z as usize * depth_pitch + (y - y0) as usize * row_pitch;
+                for ((_, r), &copy) in groups.iter().zip(&said.1) {
+                    if copy {
+                        copy_runs::<0, true>(src, dst, &runs[r.clone()], tiled_row, linear_row);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What part of a subresource [`Layout::detile_part`] copies; the default
+/// is all of it.
+#[derive(Clone, Copy, Default)]
+pub struct Part<'a> {
+    /// Element rows `[from, to)` only, of a subresource one depth slice
+    /// deep; the linear rows given begin with row `from`. For sharing a
+    /// large subresource's detiling among threads, each with rows of its own.
+    pub rows: Option<(u32, u32)>,
+    /// Only the elements of the blocks (linear: the rows) of which this
+    /// says true, asked with their bytes `[start, end)` counted from the
+    /// texture's start. For a texture some pages of which were written
+    /// since it was last detiled into the same linear rows.
+    pub written: Option<&'a dyn Fn(u64, u64) -> bool>,
 }
 
 fn copy_run<const DETILE: bool>(
@@ -1509,5 +1636,150 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    /// A small generator for the tests below (xorshift64).
+    fn noise(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// Every mode [`Part`] takes (no XOR modes: those are not addressable),
+    /// every element size, mip tails, arrays, thick and linear 3D.
+    fn part_cases() -> Vec<Desc> {
+        let mut cases = vec![];
+        for swizzle in [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ] {
+            for n in [1, 2, 4, 8, 16] {
+                cases.push(Desc { depth: 2, ..desc(173, 91, 8, n, swizzle) });
+                cases.push(desc(256, 256, 9, n, swizzle));
+            }
+            cases.push(Desc { block: 4, ..desc(300, 140, 7, 16, swizzle) });
+        }
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            cases.push(Desc { dimension: Dimension::Tex3d, depth: 20, ..desc(70, 40, 6, 4, swizzle) });
+        }
+        cases
+    }
+
+    /// Detiling only the blocks written ([`Part::written`]) over the rows
+    /// detiled from the old bytes gives, byte for byte, what a whole
+    /// detiling of the new bytes gives: for every case of [`part_cases`],
+    /// every mip and slice, pages of 4 and 64 KiB, a texture that starts
+    /// off the page grid, and pages written with one byte or all of them
+    /// changed. Nothing written: the rows stay as they were.
+    #[test]
+    fn detiling_the_written_blocks_matches_a_whole_detiling() {
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        for d in part_cases() {
+            let l = Layout::new(&d).unwrap();
+            let size = l.size as usize;
+            let old: Vec<u8> = (0..size).map(|_| noise(&mut seed) as u8).collect();
+            for (page, shift) in [(4096usize, 0usize), (65536, 0), (65536, 0x3000), (4096, 0x700)] {
+                let pages = (size + shift).div_ceil(page);
+                let mut new = old.clone();
+                let mut hit = vec![false; pages];
+                for (p, hit) in hit.iter_mut().enumerate() {
+                    if noise(&mut seed) % 3 != 0 {
+                        continue;
+                    }
+                    *hit = true;
+                    let (from, to) = ((p * page).saturating_sub(shift), ((p + 1) * page).saturating_sub(shift).min(size));
+                    if noise(&mut seed) & 1 == 0 {
+                        // One byte changed.
+                        if from < to {
+                            let at = from + noise(&mut seed) as usize % (to - from);
+                            new[at] ^= 0x5a;
+                        }
+                    } else {
+                        new[from..to].iter_mut().for_each(|b| *b = noise(&mut seed) as u8);
+                    }
+                }
+                let written = |s: u64, e: u64| {
+                    let (s, e) = (s as usize + shift, e as usize + shift);
+                    (s / page..e.div_ceil(page).min(pages)).any(|p| hit[p])
+                };
+                let none = |_: u64, _: u64| false;
+                let n = d.element_bytes as usize;
+                let slices = if d.dimension == Dimension::Tex3d { 1 } else { d.depth };
+                for slice in 0..slices {
+                    for (mip, m) in l.mips.iter().enumerate() {
+                        let mip = mip as u32;
+                        let row = m.width as usize * n + 5;
+                        let plane = row * m.height as usize + 3;
+                        let len = plane * m.depth as usize;
+                        let whole = |tiled: &[u8]| {
+                            let mut out = vec![0xcc; len];
+                            l.detile(tiled, mip, slice, &mut out, row, plane).unwrap();
+                            out
+                        };
+                        let (before, after) = (whole(&old), whole(&new));
+                        let mut part = before.clone();
+                        let written: &dyn Fn(u64, u64) -> bool = &written;
+                        l.detile_part(&new, mip, slice, &mut part, row, plane, Part { rows: None, written: Some(written) })
+                            .unwrap();
+                        assert!(part == after, "{d:?} page {page} shift {shift} mip {mip} slice {slice}");
+                        let mut kept = before.clone();
+                        l.detile_part(&new, mip, slice, &mut kept, row, plane, Part { rows: None, written: Some(&none) })
+                            .unwrap();
+                        assert!(kept == before, "{d:?} nothing written, mip {mip}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bands of rows ([`Part::rows`]), each detiled into rows of its own,
+    /// put together are the whole detiling; with `written` too. A band of a
+    /// subresource deeper than one slice, or past its rows, is refused.
+    #[test]
+    fn bands_of_rows_put_together_are_the_whole_detiling() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        for d in part_cases() {
+            let l = Layout::new(&d).unwrap();
+            let tiled: Vec<u8> = (0..l.size).map(|_| noise(&mut seed) as u8).collect();
+            let n = d.element_bytes as usize;
+            let slices = if d.dimension == Dimension::Tex3d { 1 } else { d.depth };
+            let every = |_: u64, _: u64| true;
+            for slice in 0..slices {
+                for (mip, m) in l.mips.iter().enumerate() {
+                    let mip = mip as u32;
+                    let row = m.width as usize * n + 7;
+                    let len = row * m.height as usize;
+                    if m.depth != 1 {
+                        let mut out = vec![0; len * m.depth as usize];
+                        let refused = l.detile_part(&tiled, mip, slice, &mut out, row, len, Part { rows: Some((0, 1)), written: None });
+                        assert_eq!(refused, Err(Error::Invalid));
+                        continue;
+                    }
+                    let mut whole = vec![0xcc; len];
+                    l.detile(&tiled, mip, slice, &mut whole, row, len).unwrap();
+                    for written in [None, Some(&every as &dyn Fn(u64, u64) -> bool)] {
+                        let mut joined = vec![0xcc; len];
+                        let mut from = 0;
+                        while from < m.height {
+                            let to = (from + 1 + noise(&mut seed) as u32 % 9).min(m.height);
+                            let band = &mut joined[from as usize * row..to as usize * row];
+                            l.detile_part(&tiled, mip, slice, band, row, band.len(), Part { rows: Some((from, to)), written })
+                                .unwrap();
+                            from = to;
+                        }
+                        assert!(joined == whole, "{d:?} mip {mip} slice {slice}");
+                    }
+                    let mut out = vec![0; len];
+                    let past = Part { rows: Some((0, m.height + 1)), written: None };
+                    assert_eq!(l.detile_part(&tiled, mip, slice, &mut out, row, len, past), Err(Error::Invalid));
+                }
+            }
+        }
     }
 }
