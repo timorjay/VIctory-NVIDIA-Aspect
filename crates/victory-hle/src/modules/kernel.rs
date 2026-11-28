@@ -434,6 +434,72 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// The thread's name (`SetThreadDescription`), or its id, for the log.
+fn thread_label(thread: *mut c_void) -> String {
+    use windows_sys::Win32::System::Threading::{GetThreadDescription, GetThreadId};
+    let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: the title passes a thread handle; the name is a NUL-terminated
+    // string Windows allocated, freed below.
+    let name = unsafe {
+        if GetThreadDescription(thread, &mut text) >= 0 && !text.is_null() {
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            windows_sys::Win32::Foundation::LocalFree(text.cast());
+            name
+        } else {
+            String::new()
+        }
+    };
+    // SAFETY: as above.
+    let id = unsafe { GetThreadId(thread) };
+    if name.is_empty() { format!("thread {id}") } else { format!("{name} ({id})") }
+}
+
+/// What becomes of the title's hard processor masks (list item O2):
+/// `VICTORY_TITLE_AFFINITY=none` leaves its threads free to run on any
+/// processor (the call succeeds and reports the mask the thread had);
+/// unset, the mask is set as the title asks. The title pins threads with
+/// `SetThreadGroupAffinity` after `GetLogicalProcessorInformation`; a hard
+/// mask wins over the CPU sets the runtime gives its own threads
+/// (`victory-gpu` `cores.rs`), so pinned title workers and the submitting
+/// thread can share a processor. Either way the first 64 calls are logged
+/// with the thread, mask and priority.
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::System::Threading::{GetThreadGroupAffinity, GetThreadPriority};
+    static FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let free = *FREE.get_or_init(|| std::env::var_os("VICTORY_TITLE_AFFINITY").is_some_and(|v| v == "none"));
+    let n = CALLS.fetch_add(1, Ordering::Relaxed);
+    if n < 64 && !affinity.is_null() {
+        // SAFETY: the title passes a valid GROUP_AFFINITY and thread handle.
+        let (mask, group, priority) = unsafe { ((*affinity).Mask, (*affinity).Group, GetThreadPriority(thread)) };
+        tracing::info!(
+            thread = %thread_label(thread),
+            mask = format_args!("{mask:#x}"),
+            group,
+            priority,
+            kept = !free,
+            "the title pins a thread to processors (VICTORY_TITLE_AFFINITY=none: not)"
+        );
+    } else if n == 64 {
+        tracing::info!("the title pins more threads to processors; not logged further");
+    }
+    if free {
+        if previous.is_null() {
+            return 1;
+        }
+        // SAFETY: the title's out-pointer, and its thread handle.
+        return unsafe { GetThreadGroupAffinity(thread, previous) };
+    }
+    // SAFETY: the title's arguments, passed on.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, affinity, previous) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +508,8 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            // SetThreadGroupAffinity
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +537,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
