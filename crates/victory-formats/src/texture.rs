@@ -1689,7 +1689,7 @@ mod tests {
                 let mut new = old.clone();
                 let mut hit = vec![false; pages];
                 for (p, hit) in hit.iter_mut().enumerate() {
-                    if noise(&mut seed) % 3 != 0 {
+                    if !noise(&mut seed).is_multiple_of(3) {
                         continue;
                     }
                     *hit = true;
