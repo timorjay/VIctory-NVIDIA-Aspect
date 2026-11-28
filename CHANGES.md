@@ -334,6 +334,87 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## The list's easy items, second pass (2026-11-28)
+
+The list is section 3 of the session report of 2026-11-28 (codes: X xcl, N NVIDIA and D3D12, O operating system,
+P profiling, Q picture, R RAM, S stutter, with the older A-G). Easiest and lowest-risk first, one commit each;
+picked commits keep their authors and name their sources.
+
+| Item | Commit | From | What it does | Switch (default) |
+|---|---|---|---|---|
+| X4 | `00fee86` | ours (idea: xcl 7881dbc) | BCPack: the first BC7 dictionary entry keeps its first index; it read its indices one place early (`[1, 0, ..]` for the stored `[2, 1, ..]`), and blocks predicted from it inherited that | |
+| N1 | `1833edf` | ours | "host capabilities": the D3D12 features and Windows settings the switches depend on | |
+| O2 | `e38178d` | ours | The title's `SetThreadGroupAffinity` masks logged; `none` leaves them unset | `VICTORY_TITLE_AFFINITY` (as the title asks) |
+| P1 | `fc7fe07` | ours | The busiest threads every sixth memory line: cores, name or start, priority, processors | `VICTORY_THREAD_METER` (on, diagnostics) |
+| X14 | `236d523` | ours (idea: xcl pso_async) | A pipeline worker a draw waits for runs at normal priority until it is done | `VICTORY_PIPELINE_BOOST` (on) |
+| R5 | `ea4ec27` | ours | The process heap's free pages given back every so many seconds | `VICTORY_HEAP_TRIM_S` (0: never) |
+| X13 | `c9ae205` | ours (finding: xcl issues 2403, 2590) | A warning when the pipeline library nears NVIDIA's shader-code heap (about 448-512 MB) | |
+| Q5 | `af62622` | ours | Each kind of sampler filtering the title asks for, logged once | (diagnostics) |
+| C1 | `1c4a0dc` | Grein (SrGoes/victory d0c5fe0, by hand) | Landed lists reset and retired objects dropped on a reaper thread | `VICTORY_REAPER` (on) |
+| C14 | `66033b6` | readmet3xt-lab 19720fe | A submission's bookkeeping kept for the next one; its spans found in one walk | |
+| Q2 | `8ad236c` | ours | The interface plane filtered by its alpha when scaled down (no dark fringes) | `VICTORY_PLANE_WEIGHTED` (on) |
+| X15 | `e869dcc` | ours | A warning when a direct dispatch asks for more than 65,535 groups (the fold is made only if a run needs it) | |
+| P2 | `560ef62` | ours | The reaper and the helpers' spin switch inside one run (`VICTORY_AB`) | (diagnostics) |
+| | `190cf88` | ours | `ab.ps1`: git's and cargo's progress on stderr no longer stops it when its output is redirected | |
+
+### Measured
+
+RTX 5070, Series S 1080p, `scripts\ab.ps1`, 60 s runs once no pipeline is left to make.
+
+This batch against `724b8ba` (4 pairs): **+1.5 fps (95% interval 0.9 to 2.1)**, 18.4 to 19.8 median; preparing
+-1.0 ms (-1.4 to -0.5); lowest 5% +1.1 (-1.2 to 3.4); private memory the same; no new warnings; frames at the same
+moments as alike as two runs of one build.
+
+In one run with `VICTORY_AB=10,VICTORY_REAPER,VICTORY_WIDE_SPIN,VICTORY_ASYNC_SUBMIT` (240 s, all eight combinations,
+three cycles; median ms a frame in the world, cycle by cycle):
+
+| | cycle 1 | cycle 2 | cycle 3 |
+|---|---|---|---|
+| all off | 53.1 | 55.6 | 64.5 |
+| reaper | 52.3 | 52.5 | 61.4 |
+| helpers' spin | 54.5 | 55.5 | 64.3 |
+| async submission | 51.3 | 52.5 | 54.4 |
+| async submission and reaper | 51.2 | 52.0 | 54.2 |
+
+The same switch across launches tells otherwise: `VICTORY_ASYNC_SUBMIT=1` against off (same build, 4 pairs) 0.0 fps
+(-0.6 to 0.7), preparing -3.3 ms (-3.9 to -2.6) but about 1 GB more private memory (708 to 1,282 MB), and only with it
+"no free dynamic descriptor slots" and draws dropped for it (list item K2: rejected as a default). Switched on in the
+middle of a run it finds the descriptor heap and the lines in flight as the run without it left them: phases of one
+run suit switches that do not change how much is held in flight.
+
+`VICTORY_TITLE_AFFINITY=none` against the title's masks (same build, 4 pairs): -0.1 fps (-0.5 to 0.2), CPU the same.
+All ten launches were in the low CPU state; the high state has not been seen since `eff5f2e`.
+
+### Found
+
+- The title pins its threads (Ryzen 7 7700, 16 logical processors): eight job threads at "highest" on processors
+  0-7, five on 8-12, its main thread at time-critical on 8-12, another time-critical thread alone on 13, the rest on
+  0-13; 14 and 15 are left to the system, as on the console. The thread that most likely submits (time-critical,
+  0-13) is the busiest at about 0.8 cores; the five on 8-12 about 0.6 each.
+- On the RTX 5070 under Windows 10 19044 with SDK 620: GPU upload heaps **no** (`VICTORY_SEND_BAR`,
+  `VICTORY_WINDOWS_BAR_MB` and the card keep-awake's mapped buffer fall back here), enhanced barriers yes, existing
+  heaps yes, hardware GPU scheduling not set.
+- After rebuilds that leave the shader translator alone every pipeline comes from the library (made 0 of 3,883):
+  no stable launcher is needed (S1). The library is 488 MB.
+- The title's samplers ask for anisotropy 1, 2, 4, 8 and 16, and plain trilinear: it picks per sampler, so no
+  override (Q5).
+
+### Looked at, not done
+
+- S3 (warm before every launch): `victory warm --used` knows what it made by the translator's source fingerprint,
+  not what the library holds, so after any edit of the translator it made all 4,700 pipelines again (10 minutes
+  and more before the title started) while the library already had them. `play-nvidia.ps1 -Warm` stays a step by hand.
+- N6 (spin on fences): the submitting thread waits 0 ms a frame for the card here; the relay thread waits.
+- C3 (shadow::exact in shards): views that need a copy of their own bytes are asked for 1.4 times a frame here
+  (9,300 in the profile behind it).
+- C14's other half (a7b8667, lists left open for the next reset): needs list fields this tree lacks.
+- E4 (pooled upload buffers): about 4 a frame wait to be resident here, 0.4 ms in all.
+- E2 (idle list trims): for 16 GB PCs and `VICTORY_THIN`.
+- N7/X12 (residency priority): VRAM is at 6.6 of 11.2 GB here; for an 8 GB card.
+- RT2 (box expansion in the ray test): rays miss on NVIDIA (`VICTORY_BVH_MISS=1`); for AMD with the builder on.
+- The helpers' spin (`VICTORY_WIDE_SPIN`): no effect in the run above.
+- K2 (`VICTORY_ASYNC_SUBMIT=1` without `VICTORY_THIN`): see Measured; it stays off.
+
 ## Progress you can see (2026-11-28)
 
 - Runtime: the console window's title says what it is doing: "making the host

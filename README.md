@@ -229,7 +229,18 @@ Also in, on by default:
     address is counted right, and array views of held copies show the right
     levels;
   - DirectStorage runs one worker per physical core (8 instead of 16 here,
-    about 9 ms less CPU a frame; `VICTORY_DSTORAGE_WORKERS=<n>` sets the count).
+    about 9 ms less CPU a frame; `VICTORY_DSTORAGE_WORKERS=<n>` sets the count);
+  - host lists that have run are reset, and retired objects dropped, on a
+    thread of ours (`VICTORY_REAPER=0`: by whichever thread is done with them;
+    Grein), and a submission's bookkeeping is kept for the next one
+    (readmet3xt-lab): with the rest of that batch about 1.5 fps more here;
+  - a pipeline worker that a draw waits for runs at normal priority until it
+    is done (`VICTORY_PIPELINE_BOOST=0`: they stay at "lowest");
+  - the interface plane is filtered by its alpha when it is scaled down, so
+    letters and icons get no dark fringes (`VICTORY_PLANE_WEIGHTED=0`: a plain
+    bilinear sample, as before);
+  - BCPack's first BC7 dictionary entry is read right (it lost its first
+    index, and textures predicted from it with it).
 
 Also in, off by default:
 
@@ -271,6 +282,17 @@ Also in, off by default:
 - `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_SPANS_QUICK=1`, `VICTORY_SYNC_FINE=1`
   (readmet3xt-lab): the heaps' records read where they are, the spans' lock
   spared, finer jobs. Measured only on an AMD fork: compare them with `-More`.
+- `VICTORY_TITLE_AFFINITY=none`: the title's own processor masks for its threads
+  (`SetThreadGroupAffinity`) are not set. The log names every mask it asks for.
+  No difference here (4 pairs).
+- `VICTORY_HEAP_TRIM_S=<seconds>`: the process heap's free pages are given back
+  that often; the log says how long each took and what it gave back.
+- Diagnostics builds also log the host's capabilities once ("host
+  capabilities": GPU upload heaps, enhanced barriers, hardware GPU scheduling
+  and more), the busiest threads every sixth memory line
+  (`VICTORY_THREAD_METER=0`: not), each kind of sampler the title asks for, and a
+  warning when the pipeline library nears NVIDIA's shader-code heap.
+  `VICTORY_AB` can now switch `VICTORY_REAPER` and `VICTORY_WIDE_SPIN` too.
 - `VICTORY_CAPTURE_TRIGGER=<file>` (diagnostics builds): the next frame is
   captured when that file appears, as with F9; `VICTORY_CAPTURE_POWERS_UNTIL=<n>`
   leaves out the powers of two above frame n. `scripts\autotest.ps1` uses both.
