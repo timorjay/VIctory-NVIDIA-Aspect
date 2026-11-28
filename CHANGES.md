@@ -8,6 +8,47 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## A CPU pass: write faults without the guards' lock (2026-11-28)
+
+The second round of the CPU list (`target/reports/cpu-list-2026-11-28.md`,
+with the addendum on other forks). Measured on an RTX 5070, Ryzen 7 7700,
+Windows 10 19044, Series S 1080p, warm cache, from a copy of the same save.
+Switches were compared by turns within one run (`VICTORY_AB=23,...`, 16
+measured phases of 23 s), against the scene's load. None changes the picture.
+
+| Commit | What it does | Measured | Switch (default) |
+|---|---|---|---|
+| `97a97be` | A write fault that waits for a block another thread is opening asks whether its one page is writable (`QueryWorkingSetEx`), not the whole region around it (`VirtualQuery` walks hundreds of MB of alike pages). From KyleS98/VIctory-Neo 0fb1e38e (Kyle Soderlund) | all-thread CPU -5.8 +- 3.6 ms a frame, frame -0.57 +- 0.27 ms | `VICTORY_PAGE_ASK` (on; 0: the region) |
+| `d4de863` | A write fault opens its block without the guards' lock: it changes the protection and the bits itself, and the next holder of the lock brings the guards' notes up to date. Ported from trustno1-coder/VIctory-NVIDIA 3f55056 (readmet3xt-lab) with the issue-817 `took` fix (Machad3x 3175c5dc, PR 834 by GRG-DA) and PR 516's default (henriazz10); a failed or foreign protection change counts as not taken (review of the port) | with the one above: waits for the guards' lock 470 (13.1 ms) a frame → 182 (5.7 ms), time in faults 7.7 → 4.5 ms, frame 50.0 → 49.6 ms. Alone it gains nothing: its wait asks about the region | `VICTORY_FAULT_UNLOCKED` (on; 0: under the lock) |
+| `1a73ebc` | `harness` feature: a release build gets the scripted keys, the world mark and `VICTORY_SKIP_PIPELINES`, so `scripts/autotest.ps1 -Build release` can measure it | release 19.6/19.7/21.1 fps against diagnostics 19.0/19.6/19.3, alternated: about 3-4% | `-Build` (diag) |
+| `a85b802` | Card keep-awake can be switched by `VICTORY_AB` | no effect here: frame -0.9 +- 1.4 ms | `VICTORY_CARD_AWAKE` (off) |
+
+Tests: the watch tests 60 times in a row with the defaults and 10 with both
+switches off; the whole victory-gpu suite with and without diagnostics, but
+for `depth_bounds_pipeline_loads_and_filters_draws`, which fails here without
+these changes too. Every test now runs the unlocked way, as a run does.
+
+### Measured, not changed
+
+- The diagnostics build against release: a profile put the diagnostics-only
+  code at 1.3% of samples (a lower bound), and other forks quoted 15-26%. Here
+  it is about 3-4%, so measurements stay on the diagnostics build.
+- `VICTORY_STORE_BESIDE`, `VICTORY_COPY_BESIDE` (both off): frame -0.11 and
+  +0.12 +- 0.27 ms. The stores cut texture refreshes by 1.7 ms of thread time,
+  but they decode and emulate the title's own store instructions: not worth the
+  risk without a frame-rate gain. Left off.
+- x86-64-v3 with one codegen unit: +0.2 fps, inside the noise (-3.8 to 4.2%).
+  Not kept.
+
+### Not done yet
+
+- The send thread with present waiting for it (crbns/victory-tapin d86d0ebb)
+  is a fix to El1xr's send thread, which this tree does not have: it needs
+  that thread ported first.
+- `VICTORY_HEAP_WORKER` is another fork's; there is nothing of it here.
+- Gating the card's clock signal in release builds (victory-bygone) saves a
+  signal, a lock and a wake per submission; small, and the frame line uses it.
+
 ## A RAM pass: what was kept for the run without need (2026-11-28)
 
 A read of the tree for private memory held past its use, after the earlier

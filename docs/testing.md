@@ -31,6 +31,14 @@ and every 150th). The intro video is skipped (`VICTORY_SKIP_BINK=1`, about 15 s;
 that `play-nvidia.ps1 -Warm` (`victory warm --used` with the launcher's settings) can
 make them ahead of the first run of a new build.
 
+`-Build release` runs `targeteleaseictory.exe` instead of the diagnostics build,
+to see what the diagnostics build itself costs. Build it with
+`cargo build --release -p victory --features harness`: `harness` brings the scripted
+keys, the world mark and `VICTORY_SKIP_PIPELINES` without the rest of diagnostics.
+Its summary has no CPU, memory or capture lines. Measured here (RTX 5070, Ryzen 7
+7700), release was about 3-4% faster than diagnostics (19.3 → 20.1 fps over three
+alternated pairs), so measurements stay on the diagnostics build.
+
 To compare two builds, `scripts\ab.ps1` runs both through `autotest.ps1`:
 
 ```powershell

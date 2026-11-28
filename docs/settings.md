@@ -168,6 +168,13 @@ Also in, on by default:
     (`VICTORY_REFRESH_SKIP=0`);
   - the guards' lock is spun on for 200 µs before sleeping
     (`VICTORY_GUARD_SPIN=0`);
+  - a write fault opens its block without the guards' lock, whose notes the
+    next holder brings up to date (`VICTORY_FAULT_UNLOCKED=0`: under it, as
+    before; readmet3xt-lab, with fixes by Machad3x, GRG-DA and henriazz10), and
+    a fault that waits for a block another thread is opening asks about its
+    one page, not the whole region (`VICTORY_PAGE_ASK=0`: the region; KyleS98's
+    VIctory-Neo). Together: waits for the guards' lock 13.1 → 5.7 ms a frame of
+    all threads, time in faults 7.7 → 4.5 ms, the frame about 0.4 ms shorter;
   - the frame meter's lines are written on a thread of ours
     (`VICTORY_METER_THREAD=0`), and the memory map is walked every 60th memory
     line instead of every 6th;
