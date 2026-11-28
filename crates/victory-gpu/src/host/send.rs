@@ -146,8 +146,10 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         }
     }
     // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // submissions send differs from frame to frame. At least
+    // `VICTORY_SEND_MIN_MB` (8; a submission sends about 1 MB in the world,
+    // and some 90 are in flight with the relay: list review CC-5).
+    let size = size.max(send_min()).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -159,6 +161,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         data: data as usize,
         size,
         spare_since: 0,
+    })
+}
+
+/// The smallest send memory made, in bytes ([`memory`]).
+fn send_min() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_SEND_MIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8).clamp(1, 64) << 20
     })
 }
 
