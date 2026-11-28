@@ -334,6 +334,40 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## Series S at 1080p: the start-up crash fixed, and the new default (2026-11-28)
+
+- Commits: `0202004` (the fix), `6db1bb8` (the launcher default), `b8d129e` (docs)
+- Files: `crates/victory-loader/src/hooks.rs`, `windows.rs`, `scripts/play-nvidia.ps1`
+- Problem: Series S at render scale 1.0 stopped at a breakpoint (`int 3`,
+  0x80000003) about 7 s after the host device was made, on a 12 GB card too. Two
+  of the title's own memory budgets were too small for render scales above
+  Series S's own (up to 0.667):
+  - its allocation wrapper (image `+0x4fac3c0`) failed a 1 MiB block at 64 KiB
+    alignment and called the out-of-memory handler (`+0x2219620`), which breaks.
+    The title's pools come from a budget table in `.rdata` (`+0x6186250` Series S,
+    `+0x61862a0` Series X: a total and its pools, u64 bytes); its third pool is
+    1,277 MB on Series S and 2,199 MB on Series X;
+  - with that pool larger, the title asserted at `+0x2473e88`: 432 MB in use
+    against a budget chosen in code at `+0x1d488ac` (297 MB on Series S, 710 MB on
+    Series X).
+- Fix: `VICTORY_SERIES_S_POOLS=targets` gives Series S that pool and that budget at
+  Series X's sizes (the total grown by as much); `=x` gives it Series X's whole row
+  (about 0.7 GB more private memory, not needed). Checked against the 1.0.2.1
+  hash, Series X's row and the exact bytes, like the other title patches.
+- Default: `play-nvidia.ps1` starts Series S at `-Resolution 1080` and sets the
+  patch whenever the Series S scale is above 0.667. 1080 is drawn 1,079 lines
+  high (render scale 0.999): drawn exactly 1,080 high (1.0 or 0.9999), foreground
+  railings were solid black. The title then leaves infinities in a colour target,
+  and the NaN scrub (`VICTORY_NAN_SCRUB=1`, which also clears infinities) makes them
+  0. With the scrub off they were right, and at 0.999 and 0.9 they are right with
+  it on (frames compared at the same seconds after the world mark).
+- Measured (RTX 5070, 31 GB): the world after 52-93 s, 18.3-18.9 fps (540p was
+  about 18: the CPU is the limit), no exceptions in five runs, about 20.6-21.0 GB
+  private memory against about 18.0 GB at 540p.
+- Not tested: 720p (0.667, where the patch is not set), 16 GB PCs at 1080p (the
+  extra 3 GB may be too much there: use `-Resolution 720` or `540`), a gameplay
+  route at 1080p.
+
 ## Easy, low-risk items from the list (2026-11-28)
 
 Every item rated easy and low-risk (E/L) on the research list, one commit each.
