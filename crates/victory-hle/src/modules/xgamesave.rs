@@ -213,7 +213,8 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            // Best effort: what is held is removed at a later save.
+            let _ = remove_once(&entry.path());
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -230,8 +231,13 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // Older versions go, as far as they can: one with a file held open
+        // stays (it is never taken while a newer one reads). It failed the
+        // whole save before: the title said "couldn't autosave" at every
+        // save after one whose old version could not be removed. The hold
+        // lasted minutes in one run, so it is not waited for.
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            let _ = remove_once(&dir.join(format!("v{old}")));
         }
         return Ok(Some(Version {
             dir: version,
@@ -280,7 +286,7 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        with_retries(|| std::fs::remove_dir_all(&staged))?;
     }
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
@@ -302,9 +308,55 @@ fn commit(
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    with_retries(|| std::fs::rename(&staged, dir.join(format!("v{number}"))))?;
     step();
     Ok(())
+}
+
+/// Removes `dir` and all in it, unless an earlier try this session failed
+/// (a file in it held open: tried again at the next session). Never waits.
+fn remove_once(dir: &Path) -> std::io::Result<()> {
+    static FAILED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    if FAILED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| d == dir) {
+        return Ok(());
+    }
+    let removed = std::fs::remove_dir_all(dir);
+    if let Err(e) = &removed
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::info!(dir = %dir.display(), %e, "game save: an old version could not be removed; it stays");
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).push(dir.to_path_buf());
+    }
+    removed
+}
+
+/// Runs `op` again while another process holds a file it needs, for about
+/// a second at most. Renaming the staged version's folder fails with a
+/// sharing violation (os error 32) or access denied (5) while anything has
+/// a file in it open: a virus scanner or the search indexer opening the
+/// files just written is enough. The title then showed "couldn't autosave"
+/// (seen in every 120-second run of a series whose saves lay under
+/// %LOCALAPPDATA%; none under %TEMP%). Such a hold lasts milliseconds.
+fn with_retries<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const SHARING_VIOLATION: i32 = 32;
+    const ACCESS_DENIED: i32 = 5;
+    let mut wait = std::time::Duration::from_millis(10);
+    let mut tries = 0;
+    loop {
+        match op() {
+            Err(e) if tries < 8 && matches!(e.raw_os_error(), Some(SHARING_VIOLATION | ACCESS_DENIED)) => {
+                tries += 1;
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_millis(250));
+            }
+            done => {
+                if tries > 0 {
+                    tracing::info!(tries, ok = done.is_ok(), "game save: a file was held by another process; tried again");
+                }
+                return done;
+            }
+        }
+    }
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -514,7 +566,7 @@ impl Update {
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
+            let _ = remove_once(&old.dir);
             step();
         }
         S_OK
@@ -972,6 +1024,31 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod retry_tests {
+    /// A folder with a file held open elsewhere cannot be renamed until the
+    /// file is let go; the retries outwait a short hold.
+    #[test]
+    fn a_rename_outwaits_a_file_held_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("v2.new");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("0"), b"data").unwrap();
+        // Held with no sharing at all, as a scanner may open it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(staged.join("0")).unwrap();
+        let target = root.path().join("v2");
+        assert!(std::fs::rename(&staged, &target).is_err(), "a held file stops the rename");
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        super::with_retries(|| std::fs::rename(&staged, &target)).unwrap();
+        letting_go.join().unwrap();
+        assert!(target.join("0").exists());
+    }
+}
 
 #[cfg(test)]
 mod tests {
