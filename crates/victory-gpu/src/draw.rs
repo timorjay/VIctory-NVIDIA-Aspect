@@ -281,18 +281,6 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
-/// Whether a draw skips bringing the bound targets to their states when its
-/// list changed nothing since the last draw ([`State::targets_ready`];
-/// `VICTORY_TARGETS_READY=0`: every draw, as before).
-fn targets_ready() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_TARGETS_READY") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_READY").is_none_or(|v| v != "0"))
-}
-
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -308,13 +296,6 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
-    /// (host list, its [`HostList::epoch`], depth state) at which the bound
-    /// targets and depth were last brought to their states by a draw:
-    /// while all three stand, nothing in the list moved a state or a twin
-    /// since, and the next draw has nothing to do there (list review RC-2;
-    /// after kylepelham/El1xr 5be7accc, Kyle Pelham, from Linox-IDK/
-    /// LNX-victory). Forgotten when the targets are set and at a reset.
-    targets_ready: Option<(usize, u64, u32)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1132,7 +1113,6 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
-        self.targets_ready = None;
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -1521,31 +1501,6 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
-        // A view that writes neither plane keeps the texture readable:
-        // the depth read state, together with the shader read states if
-        // this draw's shaders read the same texture (the write state put it
-        // out of the state those views need, and a move to it and back for
-        // every such draw).
-        let depth_state = if self.depth == 0 {
-            0
-        } else if self.depth_state == DEPTH_READ {
-            let (tested, read) = TESTED_DEPTH.get();
-            if read && tested == self.depth {
-                DEPTH_READ | SHADER_RESOURCE
-            } else {
-                DEPTH_READ
-            }
-        } else {
-            DEPTH_WRITE
-        };
-        // Done at an earlier draw of this list, and nothing moved since: a
-        // state or a twin changed bumps the list's epoch (`ensure_state` and
-        // `twin_use` of the same targets again are then no-ops). Targets are
-        // never let go while a list holds them.
-        let key = (std::ptr::from_ref(list) as usize, list.epoch(), depth_state);
-        if targets_ready() && self.targets_ready == Some(key) {
-            return true;
-        }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -1553,9 +1508,23 @@ impl State {
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(self.depth as This, false, true);
-            crate::list::ensure_state(list, self.depth as This, depth_state);
+            // A view that writes neither plane keeps the texture readable:
+            // the depth read state, together with the shader read states
+            // if this draw's shaders read the same texture (the write state
+            // put it out of the state those views need, and a move to it
+            // and back for every such draw).
+            let state = if self.depth_state == DEPTH_READ {
+                let (tested, read) = TESTED_DEPTH.get();
+                if read && tested == self.depth {
+                    DEPTH_READ | SHADER_RESOURCE
+                } else {
+                    DEPTH_READ
+                }
+            } else {
+                DEPTH_WRITE
+            };
+            crate::list::ensure_state(list, self.depth as This, state);
         }
-        self.targets_ready = Some((key.0, list.epoch(), depth_state));
         true
     }
 
