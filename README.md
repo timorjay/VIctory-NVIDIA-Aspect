@@ -271,6 +271,12 @@ Also in, on by default:
     forms only when tried (the same output, byte for byte); the memory lines
     count host copies under 64 KiB and the log names each display's HDR
     state.
+  - memory kept for the run without need is let go (not measured in game
+    yet; [CHANGES.md](CHANGES.md)): idle DirectStorage workers' buffers,
+    spare list scratch past 128 MiB after 60 s (`VICTORY_SCRATCH_SPARE_S`),
+    translated shader containers, oversized fetch buffers and list tables;
+    pipelines share equal graphics states; a submitted list gets its next
+    host list at its reset (`VICTORY_LIST_AT_RESET=0`: at once, as before).
 
 Also in, off by default:
 

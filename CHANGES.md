@@ -8,6 +8,47 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## A RAM pass: what was kept for the run without need (2026-11-28)
+
+A read of the tree for private memory held past its use, after the earlier
+passes (staging blocks, idle lists, send memory, the snapshot pool). Each is
+one commit; none changes the picture. **None was measured in game:** this pass
+was made on a PC without Windows or a card. Each was checked with `cargo check`
+for `x86_64-pc-windows-msvc`, with and without diagnostics, and where a part
+could run on its own (the spare-chunk and fetch-buffer rules, BCPack's
+release), by its tests. The memory lines (`VICTORY_MEMORY_MAP=1` for the map)
+are where an A/B shows each.
+
+| Commit | What it does | Size (estimate) | Switch (default) |
+|---|---|---|---|
+| `818d0bd` | A DirectStorage worker idle for 2 s lets go of its source, zlib and BCPack buffers | up to 16 MiB a worker (a worker a physical core) | |
+| `eb4b650` | Spare scratch chunks past 128 MiB that no list took for 60 s are let go (with `keep_freed` up to 1 GiB stayed for the run) | up to about 900 MB after loading | `VICTORY_SCRATCH_SPARE_S` (60; 0: kept) |
+| `979b7be` | A host list's tables of textures and twins keep room for 1,024 entries over a reset, not the most any recording named | tens of MB | |
+| `5939771` | A title shader container is let go once its translation is made (kept with `VICTORY_PIPELINE_BOOK=1` or `VICTORY_PICKED_WRITES`); the builder check is made once per container | the translated containers' bytes (memory line "shader containers") | |
+| `1f94cc2`, `0b35af0` | A made host pipeline and a translation are boxed, not inline in each of the 84,000 pending pipelines and 25,000 shaders | about 10 and 6 MB | |
+| `5451326` | Pending pipelines with the same graphics state (by its full description) share one | about 50-80 MB | |
+| `88b0ca3` | A fetch buffer (relay, card compares) much larger than fetches needed for 10 s is made again smaller | what the largest fetch left | |
+| `a42f521` | A submitted title list gets its next host list at its reset, not at once: host lists of lists the title never resets stay in the pool, whose idle trim lets them go | about 0.76 MB or more a title list that waits unreset | `VICTORY_LIST_AT_RESET` (on; 0: as before) |
+| `4919c13` | `census.rs` held a raw NUL in a char literal, which failed `cargo xtask policy` | | |
+
+### Looked at, not done
+
+- Small host copies (about 240 MB in 64 KiB committed buffers for 12 MB of
+  title memory) and the lists' 256-byte indirect budgets (about 35 MB): packing
+  either into shared buffers puts several lists' shader writes and copies in
+  one resource across queues, which the state rules do not allow without
+  barriers; it needs a run on a card.
+- Snapshots of shader-written copies take room for the whole copy (committed
+  whole); with the launcher's card copies only small copies and windows have
+  them. Worth it on 8 GB cards, where big copies stay in the PC's memory.
+- Texture staging kept for five minutes with 12 GiB free (`keep_freed`): the
+  owner's trade; on 16 GB PCs it is 10 s already.
+- Texture read scratch (32 MiB a refreshing thread): used every frame in the
+  world, so an idle release would rarely fire; a shared pool would bring back
+  the page faults it was made to avoid.
+- `VICTORY_SEND_MIN_MB` lower, `WINDOW_KB`: measured before, private memory no
+  lower. `IDLE_KEEP` (256 lists): left as tuned.
+
 ## Launcher: -More values are written with the invariant culture
 
 - Commit: `ef3d31e`
