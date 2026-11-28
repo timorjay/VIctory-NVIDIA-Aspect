@@ -76,6 +76,25 @@
 //! flights (`blocked_by`: `WHY_RUN`), and how often one writes a copy in the
 //! card's memory is not known.
 //!
+//! Beside the other switches:
+//! - `VICTORY_CARD_RECORD_SEND`: when the sync list goes to the send thread
+//!   the pass does too ([`Job`], `sender::send_merge`), handed over right
+//!   behind it, so the queue holds sync list, pass, lists in that order
+//!   either way; without it the pass goes on the queue after a drain.
+//! - `VICTORY_LAZY_COMPARE_MB`: the pieces the pass may change are hashed
+//!   again only where `lazy` lets them (`lazy::hold_back`, asked in plan
+//!   order on the submitting thread, as for a send), and the copies are
+//!   swept with those sent up, so a piece shaders wrote that its compare has
+//!   not reached yet is still found.
+//! - `VICTORY_ONE_JOIN`, `VICTORY_FLUSH_BESIDE`, `VICTORY_HEAP_WARM`:
+//!   refreshes on helpers, the thread beside or the warm-up thread hand their
+//!   runs over (under the side's lock) as on the submitting thread; every
+//!   one is joined before the steps that write title memory and before the
+//!   plan takes the runs (`Host::card_before`), as for the CPU's copies.
+//! - `VICTORY_WC_NO_BACK`: ranges left on the card are not declared, so the
+//!   pass may be given them; it then puts title memory's pages over the
+//!   shaders' bytes there exactly as the CPU's send did.
+//!
 //! Which copies: those [`crate::inplace::open_source`] can open. `1`: view
 //! memory that is one run of one section (the 174 MB heap is: El1xr
 //! `port.rs`), opened through a view of ours, so the title's views keep
@@ -490,38 +509,63 @@ fn wait_for(id: Option<u64>, a: usize, b: usize, at: usize) {
     STATS[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+/// Title memory a write of `[at, end)` writes: that, and the 64 KiB pages
+/// the title shows at other addresses too (a pass may read the same
+/// physical bytes through a copy at another view); all of it when a page is
+/// shown in too many views to list.
+fn written(at: usize, end: usize) -> Vec<(usize, usize)> {
+    const PAGE: usize = 1 << 16;
+    let mut out = vec![(at, end)];
+    match crate::inplace::other_views(at, end) {
+        Some(others) => out.extend(others.into_iter().map(|o| (o, o.saturating_add(PAGE)))),
+        None => out.push((0, usize::MAX)),
+    }
+    out
+}
+
 /// We are about to write title memory `[at, at + len)` while a submission
 /// is prepared (`usize::MAX` bytes: anywhere): passes in the air that read
-/// it are waited for, so that what they give earlier submissions is not
-/// what this one writes (Kelvaroq's rule; see the module).
+/// it, at this address or another view of its pages, are waited for, so
+/// that what they give earlier submissions is not what this one writes
+/// (Kelvaroq's rule; see the module).
 pub(crate) fn title_writing(at: usize, len: usize) {
-    wait_for(None, at, at.saturating_add(len), 3);
+    if BOUNDS[1].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if len == usize::MAX {
+        return wait_for(None, 0, usize::MAX, 3);
+    }
+    for (a, b) in written(at, at.saturating_add(len)) {
+        wait_for(None, a, b, 3);
+    }
 }
 
 /// A copy at its place in a list (`place`) is about to write title memory
 /// `[at, at + len)` while its submission is prepared: as [`title_writing`],
-/// and what refreshes of this submission handed to the card there is done on
-/// the CPU now, from the bytes before the copy. Draws ahead of the copy's
-/// place read those (the card side takes the copy's bytes only at its place:
-/// what `VICTORY_COPIES_IN_PLACE` is for); the pass would read title memory
-/// after the copy.
+/// and what refreshes of this submission handed to the card there (or at
+/// another view of its pages) is done on the CPU now, from the bytes before
+/// the copy. Draws ahead of the copy's place read those (the card side takes
+/// the copy's bytes only at its place: what `VICTORY_COPIES_IN_PLACE` is
+/// for); the pass would read title memory after the copy.
 pub(crate) fn placed_writing(at: usize, len: usize) {
     title_writing(at, len);
     if STATS[11].load(Ordering::Relaxed) == 0 {
         return;
     }
-    let end = at.saturating_add(len);
+    let ranges = written(at, at.saturating_add(len));
     let copies: Vec<Arc<Shadow>> = COPIES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
     for shadow in copies {
         let (start, bytes) = shadow.span();
         let (start, stop) = (start as usize, (start + bytes) as usize);
         let Some(side) = shadow.merge_side().filter(|s| s.active()) else { continue };
-        if stop <= at || end <= start {
-            continue;
-        }
-        for (a, b, mode) in side.carve(at.max(start) - start, end.min(stop) - start) {
-            STATS[9].fetch_add((b - a) as u64, Ordering::Relaxed);
-            shadow.refresh_on_cpu(a, b, mode);
+        for &(at, end) in &ranges {
+            if stop <= at || end <= start {
+                continue;
+            }
+            for (a, b, mode) in side.carve(at.max(start) - start, end.min(stop) - start) {
+                STATS[9].fetch_add((b - a) as u64, Ordering::Relaxed);
+                shadow.refresh_on_cpu(a, b, mode);
+            }
         }
     }
 }
@@ -675,113 +719,202 @@ pub(super) fn take(host: &Host, sent_as: u64) -> Option<Pass> {
 }
 
 impl Pass {
-    /// Records the pass into `prelude` (free: its last run has finished),
-    /// with the hashes of the pieces it may have changed for the copies
-    /// whose shader writes are compared (`work`'s compare), sends it to the
-    /// queue behind what is there, and signals our fence behind it. Under
-    /// the order of the queue ([`QUEUE_ORDER`]) with the relay, after the
-    /// send it is numbered with.
-    ///
+    /// The copies it names (`Host::card_before` keeps them with the plan,
+    /// and `lazy`'s sweep looks at them as at those sent up).
+    pub(super) fn copies(&self) -> impl Iterator<Item = &Arc<Shadow>> {
+        self.entries.iter().map(|e| &e.shadow)
+    }
+
+    /// Of a plan, on the submitting thread under the submission lock (and
+    /// with the relay under the order of the queue, after the send it is
+    /// numbered with): everything the pass's list records, fixed now, as
+    /// the sync list is (`card_rec`): the copies' sides, and the pieces to
+    /// hash again, of which `lazy` holds back those still to be compared
+    /// (`lazy::hold_back`, asked in plan order, as the sync list asks it).
+    /// The pass is known to be in the air from here ([`title_writing`] and
+    /// [`copy_writing`] wait for its value, which [`Job::run`] signals).
+    pub(super) fn prepare(self, work: &CardWork, list: Prelude, lazy_min: Option<u64>) -> Option<Job> {
+        let kit = kit()?;
+        let mut jobs = Vec::with_capacity(self.entries.len());
+        for e in &self.entries {
+            let Some((staging, before, _)) = e.shadow.card_sides() else { continue };
+            let hash = before.map(|before| {
+                let runs = crate::shadow::joined_piece_runs(e.ranges.iter().map(|&(a, b)| e.shadow.card_run(a, b)).collect());
+                let runs = if lazy::taken(&e.shadow, lazy_min) { lazy::hold_back(&e.shadow, runs) } else { runs };
+                (before, e.shadow.card_hash_size() as u32, runs)
+            });
+            jobs.push(Part {
+                card: e.shadow.buffer.clone(),
+                staging: staging.clone(),
+                first: e.first,
+                chunks: e.chunks,
+                source: e.source,
+                bias: e.bias,
+                hash,
+            });
+        }
+        // What it reads, by whole words of title memory, in order and
+        // apart (the ranges are, and stay so once widened and joined).
+        let mut spans = Vec::with_capacity(self.entries.len());
+        let mut bounds = (usize::MAX, 0usize);
+        for e in &self.entries {
+            let (id, start) = (e.shadow.id(), e.shadow.span().0 as usize);
+            let mut words: Vec<(usize, usize)> = Vec::with_capacity(e.ranges.len());
+            for &(a, b) in &e.ranges {
+                let (a, b) = ((start + a) & !3, (start + b).next_multiple_of(4));
+                match words.last_mut() {
+                    Some(last) if last.1 >= a => last.1 = last.1.max(b),
+                    _ => words.push((a, b)),
+                }
+            }
+            if let (Some(first), Some(last)) = (words.first(), words.last()) {
+                bounds = (bounds.0.min(first.0), bounds.1.max(last.1));
+            }
+            spans.push((id, words));
+        }
+        let value = NEXT.fetch_add(1, Ordering::Relaxed);
+        let chunks = self.memory.buffer.clone();
+        let mut in_air = IN_AIR.lock().unwrap_or_else(|e| e.into_inner());
+        prune(&mut in_air, kit);
+        in_air.push(InAir {
+            value,
+            bounds,
+            spans,
+            _copies: self.entries.into_iter().map(|e| e.shadow).collect(),
+            memory: Some(self.memory),
+        });
+        // (Under the lock, so that a look that finds them outside runs
+        // after a prune that saw this pass.)
+        BOUNDS[0].store(in_air.iter().map(|p| p.bounds.0).min().unwrap_or(0), Ordering::Release);
+        BOUNDS[1].store(in_air.iter().map(|p| p.bounds.1).max().unwrap_or(0), Ordering::Release);
+        Some(Job {
+            list,
+            parts: jobs,
+            chunks,
+            keep: u32::from(keep()),
+            root: work.root.clone(),
+            pso: work.pso.clone(),
+            differs: work.differs.0.clone(),
+            value,
+        })
+    }
+}
+
+/// One copy's part of a [`Job`].
+struct Part {
+    card: ID3D12Resource,
+    staging: ID3D12Resource,
+    first: u32,
+    chunks: u32,
+    source: u64,
+    bias: u32,
+    /// Its hashes, their bytes, and the runs of pieces to hash again.
+    hash: Option<(ID3D12Resource, u32, Vec<crate::shadow::CardSpan>)>,
+}
+
+/// A pass ready to be recorded and put on the queue ([`Pass::prepare`]): by
+/// the send thread with `VICTORY_CARD_RECORD_SEND` (`sender::send_merge`,
+/// handed over behind the plan's sync list and ahead of its submission's
+/// lists, so the queue has sync list, pass, lists, in that order), else at
+/// once on the submitting thread. It takes no lock of ours: a thread waiting
+/// for its value while holding one cannot stop it.
+pub(super) struct Job {
+    /// The plan's own list (a second reference; given back by
+    /// `Host::card_done` after the plan's fence, signalled behind this).
+    list: Prelude,
+    parts: Vec<Part>,
+    /// The chunks' memory (held in the air until the value is reached).
+    chunks: ID3D12Resource,
+    keep: u32,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    differs: ID3D12Resource,
+    value: u64,
+}
+
+// SAFETY: D3D12 objects (free-threaded); the list is the plan's own,
+// recorded by one thread before it goes to the queue; the copies are held
+// by the pass's entry in the air.
+unsafe impl Send for Job {}
+
+impl Job {
+    /// Records the pass with the hashes of the pieces it may have changed
+    /// for the copies whose shader writes are compared, puts it on the queue
+    /// and signals our fence behind it. A list that cannot be recorded ends
+    /// the run, after the value is signalled for whoever waits for it.
+    pub(super) fn run(self, host: &Host) {
+        let Some(kit) = kit() else { return };
+        // SAFETY: the plan's own list, whose last run finished; live
+        // buffers, and every chunk lies in its copy's buffers and title
+        // memory's opened pages.
+        let recorded = unsafe { self.record(kit) };
+        match recorded {
+            // SAFETY: a closed list of ours.
+            Ok(list) => unsafe { host.queue.ExecuteCommandLists(&[Some(list)]) },
+            Err(e) => {
+                // SAFETY: our queue and fence.
+                let _ = unsafe { host.queue.Signal(&kit.fence, self.value) };
+                fail(format_args!("the card's merge of copies in its memory could not be recorded ({e})"));
+            }
+        }
+        // SAFETY: our queue and fence.
+        if let Err(e) = unsafe { host.queue.Signal(&kit.fence, self.value) } {
+            fail(format_args!("the card's merge of copies in its memory could not be followed by a signal ({e})"));
+        }
+    }
+
     /// # Safety
-    /// `work`'s objects are live; the caller holds the submission lock.
-    pub(super) unsafe fn record(self, host: &Host, prelude: &Prelude, work: &CardWork) -> windows::core::Result<()> {
-        let kit = kit().ok_or_else(windows::core::Error::empty)?;
-        let (allocator, list) = prelude;
-        let keep = u32::from(keep());
-        // SAFETY: the caller's; live buffers, and every chunk lies in its
-        // copy's buffers and title memory's opened pages.
+    /// As [`Job::run`]'s.
+    unsafe fn record(&self, kit: &Kit) -> windows::core::Result<ID3D12CommandList> {
+        let (allocator, list) = &self.list;
+        // SAFETY: the caller's.
         unsafe {
             allocator.Reset()?;
             list.Reset(allocator, None)?;
             list.SetComputeRootSignature(&kit.root);
             list.SetPipelineState(&kit.pso);
-            list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(1, self.chunks.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(5, kit.counts.0.GetGPUVirtualAddress());
-            for e in &self.entries {
-                let Some((staging, _, _)) = e.shadow.card_sides() else { continue };
-                list.SetComputeRootShaderResourceView(2, e.source);
-                list.SetComputeRootUnorderedAccessView(3, e.shadow.buffer.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(4, staging.GetGPUVirtualAddress());
+            for p in &self.parts {
+                list.SetComputeRootShaderResourceView(2, p.source);
+                list.SetComputeRootUnorderedAccessView(3, p.card.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, p.staging.GetGPUVirtualAddress());
                 const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                 let mut done = 0;
-                while done < e.chunks {
-                    let n = (e.chunks - done).min(MOST);
-                    let constants = [e.first + done, e.bias, keep, 0];
+                while done < p.chunks {
+                    let n = (p.chunks - done).min(MOST);
+                    let constants = [p.first + done, p.bias, self.keep, 0];
                     list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     list.Dispatch(n, 1, 1);
                     done += n;
                 }
             }
             // The pieces it may have changed are hashed again, as those
-            // sent up are (`card_before`).
-            let hashed: Vec<&Entry> = self.entries.iter().filter(|e| e.shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())).collect();
+            // sent up are (`card_rec::SyncList`).
+            let hashed: Vec<&Part> = self.parts.iter().filter(|p| p.hash.is_some()).collect();
             if !hashed.is_empty() {
                 let read: Vec<_> = hashed
                     .iter()
-                    .map(|e| transition(&e.shadow.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                    .map(|p| transition(&p.card, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
                     .collect();
                 list.ResourceBarrier(&read);
-                list.SetComputeRootSignature(&work.root);
-                list.SetPipelineState(&work.pso);
-                list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                for e in hashed {
-                    let (Some((_, Some(before), _)), size) = (e.shadow.card_sides(), e.shadow.card_hash_size()) else {
-                        continue;
-                    };
-                    list.SetComputeRootShaderResourceView(1, e.shadow.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootSignature(&self.root);
+                list.SetPipelineState(&self.pso);
+                list.SetComputeRootUnorderedAccessView(3, self.differs.GetGPUVirtualAddress());
+                for p in hashed {
+                    let Some((before, size, runs)) = &p.hash else { continue };
+                    list.SetComputeRootShaderResourceView(1, p.card.GetGPUVirtualAddress());
                     list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                    let runs = crate::shadow::joined_piece_runs(e.ranges.iter().map(|&(a, b)| e.shadow.card_run(a, b)).collect());
                     CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                     CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                     for run in runs {
-                        card_pass(list, &run, size as u32, 0, 0);
+                        card_pass(list, run, *size, 0, 0);
                     }
                 }
             }
             list.Close()?;
-            let list: ID3D12CommandList = list.cast()?;
-            // What it reads, by whole words of title memory, in order and
-            // apart (the ranges are, and stay so once widened and joined).
-            let mut spans = Vec::with_capacity(self.entries.len());
-            let mut bounds = (usize::MAX, 0usize);
-            for e in &self.entries {
-                let (id, start) = (e.shadow.id(), e.shadow.span().0 as usize);
-                let mut words: Vec<(usize, usize)> = Vec::with_capacity(e.ranges.len());
-                for &(a, b) in &e.ranges {
-                    let (a, b) = ((start + a) & !3, (start + b).next_multiple_of(4));
-                    match words.last_mut() {
-                        Some(last) if last.1 >= a => last.1 = last.1.max(b),
-                        _ => words.push((a, b)),
-                    }
-                }
-                if let (Some(first), Some(last)) = (words.first(), words.last()) {
-                    bounds = (bounds.0.min(first.0), bounds.1.max(last.1));
-                }
-                spans.push((id, words));
-            }
-            let value = NEXT.fetch_add(1, Ordering::Relaxed);
-            let mut in_air = IN_AIR.lock().unwrap_or_else(|e| e.into_inner());
-            prune(&mut in_air, kit);
-            in_air.push(InAir {
-                value,
-                bounds,
-                spans,
-                _copies: self.entries.into_iter().map(|e| e.shadow).collect(),
-                memory: Some(self.memory),
-            });
-            // (Under the lock, so that a look that finds them outside runs
-            // after a prune that saw this pass.)
-            BOUNDS[0].store(in_air.iter().map(|p| p.bounds.0).min().unwrap_or(0), Ordering::Release);
-            BOUNDS[1].store(in_air.iter().map(|p| p.bounds.1).max().unwrap_or(0), Ordering::Release);
-            drop(in_air);
-            // Known in the air before it is: a write that looks meanwhile
-            // waits for the signal below.
-            // Behind every submission handed over (`sender`).
-            sender::drain();
-            host.queue.ExecuteCommandLists(&[Some(list)]);
-            host.queue.Signal(&kit.fence, value)?;
+            list.cast()
         }
-        Ok(())
     }
 }
 
