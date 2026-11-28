@@ -405,6 +405,9 @@ const PAGE: usize = 64 << 10;
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// Made with `SEC_COMMIT` (a slab of `VICTORY_UMA_POOL`, or any section
+    /// under Wine): every page is committed, nothing is to be asked.
+    whole: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -438,6 +441,9 @@ impl Section {
         if base == 0 {
             return None;
         }
+        if self.whole {
+            return Some(base + index * PAGE);
+        }
         let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
         let mut page = index;
         while page < index + n {
@@ -466,6 +472,9 @@ impl Section {
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
+        if self.whole {
+            return true;
+        }
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
         let done = || {
@@ -660,57 +669,38 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    if n.checked_mul(PAGE).is_none_or(|size| size == 0) {
         return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
+    }
+    let Some(sections) = physical_sections(n, victory_gpu::uma_pool()) else {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
-    }
+    };
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        sections = sections.len(),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    // Page numbers go on from one section to the next: the title's pages
+    // are consecutive numbers whatever sections hold them (a run of them
+    // over two slabs is two views: `runs`, `XMemMapPhysicalPages`).
+    let mut number = first;
+    for section in &sections {
+        for index in 0..section.pages {
+            let slice = Slice {
+                section: section.clone(),
+                index,
+            };
+            table.pages.insert(number, slice);
+            number += FRAMES;
+        }
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -720,6 +710,90 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     1
+}
+
+/// The pages of a slab of `VICTORY_UMA_POOL`: 64 MiB, as in
+/// stellarr-studio/kelvaroq patch 0063.
+const SLAB: usize = 64 * MIB / PAGE;
+
+/// Sections for `n` pages: one, reserved (committed under Wine), as before;
+/// with `pool` ([`victory_gpu::uma_pool`]) slabs of [`SLAB`] pages, each
+/// made committed while the GPU side's budget has room
+/// (`VICTORY_UMA_POOL_COMMIT_MB`, [`victory_gpu::PoolCommit`]), else
+/// reserved. `None` if the host refused a section (those made go again).
+///
+/// Why slabs, and committed: only a section made with `SEC_COMMIT` can be
+/// opened as a heap of the card's (`OpenExistingHeapFromFileMapping`), and
+/// the heap is the whole section: one section of the title's 6.1 GiB would
+/// charge all of it to the memory the card shares at the first read.
+/// Kelvaroq's probe on a card: a 64 MiB section opened in 4.1 ms and added
+/// its full size to the working set. Committed, a section is charged to the
+/// system commit from its making to its last owner's letting go, touched or
+/// not; reserved (as before), its pages are committed when first mapped or
+/// written (`commit`), since the title asks for 6.1 GiB at once, which a
+/// busy host often cannot commit (error 1450).
+fn physical_sections(n: usize, pool: bool) -> Option<Vec<Arc<Section>>> {
+    let slab = if pool { SLAB } else { n };
+    let mut sections = Vec::with_capacity(n.div_ceil(slab));
+    let mut charged = 0;
+    for first in (0..n).step_by(slab) {
+        let pages = slab.min(n - first);
+        let bytes = pages * PAGE;
+        // Under Wine a committed section is a sparse file, free until
+        // touched, and committing a reserved one page by page costs a
+        // wineserver request each that scans every range committed so far:
+        // commit it whole there, with no charge.
+        let mut charge = (pool && !on_wine()).then(|| victory_gpu::PoolCommit::reserve(bytes as u64)).flatten();
+        let mut whole = on_wine() || charge.is_some();
+        let handle = section_of(bytes, whole).or_else(|| {
+            // Refused committed (the commit limit): reserved, as before.
+            drop(charge.take()?);
+            whole = false;
+            section_of(bytes, false)
+        })?;
+        if pool && !whole {
+            victory_gpu::uma_pool_reserved_slab();
+        }
+        // For the GPU side's in-place census and openings: only a committed
+        // section can be opened as a host heap.
+        victory_gpu::title_memory_section(handle as usize, bytes as u64, whole);
+        if let Some(charge) = charge {
+            charge.attach(handle as usize);
+            charged += bytes;
+        }
+        sections.push(Arc::new(Section {
+            handle,
+            pages,
+            whole,
+            window: std::sync::OnceLock::new(),
+            committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        }));
+    }
+    if pool {
+        tracing::info!(
+            requested_mb = (n * PAGE) >> 20,
+            committed_mb = charged >> 20,
+            slabs = sections.len(),
+            "VICTORY_UMA_POOL: physical pages in slabs"
+        );
+    }
+    Some(sections)
+}
+
+/// A pagefile-backed section of `bytes`, committed whole or reserved.
+fn section_of(bytes: usize, committed: bool) -> Option<HANDLE> {
+    // SAFETY: plain section creation; the handle is the caller's.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | if committed { SEC_COMMIT } else { SEC_RESERVE },
+            (bytes as u64 >> 32) as u32,
+            bytes as u32,
+            std::ptr::null(),
+        )
+    };
+    (!handle.is_null()).then_some(handle)
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -769,7 +843,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.whole && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -2594,6 +2668,46 @@ mod tests {
             assert!(report.contains("Windows paging file size"));
         }
         assert!(!fallback.contains("System commit:"));
+    }
+
+    /// `VICTORY_UMA_POOL`'s slabs: pages one after the other in two of them
+    /// map as one range (two views), show what was written into each, and
+    /// slabs within the budget need no commit of their own.
+    #[test]
+    fn a_pool_of_slabs_maps_over_its_seam() {
+        let sections = physical_sections(SLAB + 1, true).expect("slabs");
+        assert_eq!(sections.iter().map(|s| s.pages).collect::<Vec<_>>(), [SLAB, 1]);
+        // (Reserved only if the budget or the host said no.)
+        let budget = std::env::var("VICTORY_UMA_POOL_COMMIT_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192);
+        if budget >= 65 && !on_wine() {
+            assert!(sections.iter().all(|s| s.whole));
+        }
+        // The first slab's last page and the second's only one, numbered one
+        // after the other as an allocation numbers them.
+        let numbers = {
+            let mut table = page_table_mut();
+            let first = table.next_page;
+            table.next_page += 2 * FRAMES;
+            table.pages.insert(first, Slice { section: sections[0].clone(), index: SLAB - 1 });
+            table.pages.insert(first + FRAMES, Slice { section: sections[1].clone(), index: 0 });
+            [first, first + FRAMES]
+        };
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert!(write_physical(&numbers, PAGE - 4, &[1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(XMemMapPhysicalPages(a, 2, numbers.as_ptr()), a);
+        // SAFETY: both pages are mapped read-write.
+        unsafe {
+            let seam = a.cast::<u8>().add(PAGE - 4);
+            assert_eq!(std::slice::from_raw_parts(seam, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
+            seam.add(4).write(9);
+        }
+        assert_eq!(query(a.wrapping_byte_add(PAGE)).host.State, MEM_COMMIT);
+        let mut window = page_window(&numbers[1..], 0, 8).expect("one run");
+        assert_eq!(window.bytes()[0], 9);
+        drop(window);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, numbers.as_ptr()), 1);
     }
 
     #[test]
