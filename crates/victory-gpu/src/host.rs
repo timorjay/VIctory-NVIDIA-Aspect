@@ -2232,8 +2232,8 @@ struct CardWork {
     /// When a fetch last needed much of `fetched` ([`fetch_room`]).
     fetched_big: u64,
     /// The dwords of `differs` taken by plans whose results were not read
-    /// yet.
-    taken: u32,
+    /// yet: as a counter, or as a ring ([`ring`]).
+    results: ring::Ring,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
 }
@@ -2446,6 +2446,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// The dwords of the compare's results it took ([`ring::Ring::took`]).
+    results: (u32, u32),
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3984,6 +3986,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+mod ring;
 mod send;
 pub(crate) mod sender;
 pub(crate) use send::{goes_as_words, words_under};
@@ -4536,7 +4539,7 @@ impl Host {
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 fetched_big: 0,
-                taken: 0,
+                results: ring::Ring::new((RESULTS / 4) as u32),
                 out: 0,
             })
         }
@@ -4711,10 +4714,12 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            results: (0, 0),
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        let (mut at, limit) = work.results.room(work.out, ring::on());
+        let first = at;
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -4730,7 +4735,7 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let compared = twin && at + span.pieces <= limit;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
@@ -4748,7 +4753,7 @@ impl Host {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
+                && at + span.pieces <= limit
             {
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
@@ -4761,7 +4766,7 @@ impl Host {
                 at += span.pieces;
             }
         }
-        work.taken = at;
+        plan.results = work.results.took(first, at);
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -4813,14 +4818,15 @@ impl Host {
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
-    /// plans in the air. It starts from the beginning only when no plan is
-    /// out, so the caller lets the flights land first.
+    /// plans in the air (three quarters held, as a [`ring`]). It starts from
+    /// the beginning only when no plan is out, so the caller lets the
+    /// flights land first.
     fn card_results_low(&self) -> bool {
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| work.results.wants_landing(work.out, ring::on()))
     }
 
     /// The plan's submission has run and its results were read
@@ -4843,10 +4849,9 @@ impl Host {
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !relay() || work.out == 0 {
-            work.taken = 0;
-        }
+        // not read yet: the area starts again only when none is out (as a
+        // [`ring`], the plan's stretch is free now).
+        work.results.give(plan.results, !relay() || work.out == 0);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
@@ -5976,6 +5981,8 @@ impl Host {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
+            #[cfg(feature = "diagnostics")]
+            ring::settled(settling.elapsed());
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.

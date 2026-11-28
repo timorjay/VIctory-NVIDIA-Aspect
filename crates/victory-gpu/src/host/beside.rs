@@ -128,11 +128,13 @@ pub(super) static PRELUDES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(super) fn line(frames: f64) {
     let s = STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64);
     let p = PRELUDES.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64);
+    let r = ring::settles().map(|n| n as f64);
     let on_off = |on: bool| if on { "on" } else { "off" };
     tracing::info!(
-        "the submitting thread's preludes per frame: {:.1} last flushes beside the preludes, {:.2} ms recording \
-         preludes meanwhile, {:.2} ms waiting for the flush after them (VICTORY_FLUSH_BESIDE is {}); {:.1} preludes reset with \
-         their list, {:.1} found open at submission (VICTORY_RESET_ASIDE is {})",
+        "the submitting thread's preludes and compare results per frame: {:.1} last flushes beside the preludes, {:.2} ms \
+         recording preludes meanwhile, {:.2} ms waiting for the flush after them (VICTORY_FLUSH_BESIDE is {}); {:.1} preludes \
+         reset with their list, {:.1} found open at submission (VICTORY_RESET_ASIDE is {}); {:.2} settles of flights because \
+         the compare's result area was {} taken, {:.2} ms (VICTORY_RESULT_RING is {})",
         s[0] / frames,
         s[1] / 1e3 / frames,
         s[2] / 1e3 / frames,
@@ -140,5 +142,9 @@ pub(super) fn line(frames: f64) {
         p[0] / frames,
         p[1] / frames,
         on_off(reset_aside()),
+        r[0] / frames,
+        if ring::on() { "three quarters" } else { "half" },
+        r[1] / 1e3 / frames,
+        on_off(ring::on()),
     );
 }
