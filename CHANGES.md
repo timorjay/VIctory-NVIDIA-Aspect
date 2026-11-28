@@ -334,6 +334,68 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## A review of this tree, and what came of it (2026-11-28)
+
+Twelve read-only reviews of this tree (submission, write watch, host and card copies, descriptors, recording,
+textures, pipelines, memory, relay, the HLE, the shader translator, threads and locks) gave the ideas below; the easy,
+low-risk ones are done, one commit each, the rest are on the list (session report). Each was switched inside one run
+with `VICTORY_AB` where it does not change what is in flight (10 s phases, compared within the same cycle once no
+pipeline was left to make), then all of them together against `2f28be5` across launches (below).
+
+| Item | Commit | From | What it does | Switch (default) |
+|---|---|---|---|---|
+| D-1 | `98ef224` | review | The heap sync asks about and reads only the title slots that have host slots (32 of the 47 MB read a frame were past NVIDIA's 500,000-slot mirror) | `VICTORY_SYNC_MIRRORED_ONLY` (on) |
+| L-1 | `611689f` | review | A submission begins the heap sync after its write-watch asking (they waited for each other every submission) | `VICTORY_SYNC_AFTER_ASK` (on) |
+| H-1, C6 | `c6cb3f1` | review | Ranges in the title's placeholder reservations are not asked of the kernel: refused askings 375 -> 6 a frame, kernel askings 5.6 -> 4.4 ms | `VICTORY_PLACEHOLDER_LIST` (on) |
+| SH-3 | `31f9f23` | review | The thread counter (A8) gives partial host waves their threads from the top of the group: right for any number of them | |
+| | `d272db6` | ours | A shader whose cache entry cannot be used (file held, os error 32) is translated without it, not dropped for the run | |
+| PL-1 | `49e760e` | review | The slow list keeps what the driver last took and forgets what is quick now: 1,890 -> 177 entries | `VICTORY_SLOW_BY_DRIVER` (on) |
+| RC-1 | `837d693` | review | Placed textures found through a cache of the recording thread's own; a lock skipped for textures a list has seen | `VICTORY_PLACED_CACHE` (on) |
+| M-2, T-2 | `a16ccc4` | review | Staging buffers from blocks of 16 MB, not 64: 704 -> 240 MB of staging blocks | `VICTORY_STAGING_BLOCK_MB` (16) |
+| M-3 | `489c32b` | review | Spare send memory no submission took for 10 s is let go | `VICTORY_SEND_SPARE_S` (10) |
+| L-3 | `cf018a3` | review | The helpers a submission joins can run above normal or at highest | `VICTORY_HELPER_PRIORITY` (off) |
+| RL-1 | `1061aef` | review | The echo check of landed pages reads title memory once | `VICTORY_ECHO_ONE_PASS` (on) |
+| M-1 | `42dedd6` | review | Idle host lists that waited more than 30 s are let go, 256 kept | `VICTORY_LIST_IDLE_S` (30) |
+| SP-2 | `a4c4b08` | review | `CopyMemoryToMemoryX` deferred as a buffer copy (keeps the submission's asking); within the noise, so off | `VICTORY_MEMORY_COPY_STEP` (off) |
+| | `e63f668` | ours | Game saves: an old version that cannot be removed no longer fails the save ("COULDN'T AUTOSAVE") | |
+| A8 | `833b766` | regiumlepidi 854f57f (by hand) | Console lanes in groups of several host waves take their threads from a group counter | `VICTORY_THREAD_TICKET` (on) |
+| Q3 | `dc39878` | ours | `VICTORY_NAN_SCRUB=3`: an infinity becomes +-64512, not 0 (off; see below) | `VICTORY_NAN_SCRUB` |
+| | `c9b458c` | ours | The asking line says how long refused askings took | (diagnostics) |
+| | `83877f6` | ours | `watch-run.ps1` reads a log's size through an open handle (a listing's size lags) | |
+
+### Measured
+
+In one run each, phases with VICTORY_AB, median ms a frame, on minus off within a cycle:
+- mirrored-only heap sync -0.1 to -0.8; sync after the asking: no difference of its own; all three of D-1, L-1, H-1
+  -0.1 to -0.7;
+- placed-texture cache: -0.1 to -1.0, about -0.4 on average;
+- echo check in one pass -0.17; `VICTORY_SYNC_IN_PLACE` +0.21 and `VICTORY_SYNC_FINE` -0.09 (both stay off);
+- a queue of touched card copies for `card_dirty` (review CC-2): -0.05, so it was not kept.
+
+Memory: staging blocks 704 -> 240 MB; private memory when measuring starts about 19.95-20.1 GB against 20.5-21.2 GB in
+the runs before.
+
+All of it together against `2f28be5` (4 pairs of 120 s; the PC was in use during the last two and a half pairs):
+private memory when measuring starts **-700 MB (95% interval -940 to -459)**, 20.7 to 20.1 GB; fps +0.6 (-1.3 to
+2.6), the undisturbed first pair 20.0 against 19.8; preparing -3.0 ms (-8.9 to 3.0); no warning only the new build has;
+frames at the same moments alike but at the world's first seconds (the old build's black frame of the fade, as in
+every run) and once at the end (the autosave message below).
+
+### Found
+
+- **COULDN'T AUTOSAVE.** The title's timed autosave, about two minutes into the world, failed in every 120-second run
+  whose saves lay under %LOCALAPPDATA% (both builds, and once the night before); 60-second runs ended before it. An old
+  save version's folder is held open by something inside the title's process while it runs (removed at once after
+  the run); removing it was part of the next save and failed it. Fixed (`e63f668`); checked over three autosaves.
+
+- The library grew to 733 MB in the tests of this batch (a test of `VICTORY_NAN_SCRUB=3` and the pipelines A8 made
+  again were stored beside the default ones); runs load only what they draw with.
+- `VICTORY_NAN_SCRUB=3` at exactly 1,080 lines: the railings are no longer black, but white blocks showed on a window
+  at night in a run with 644 pipelines still to make: not settled; 1,079 lines stays the default.
+- The 14 compute pipelines the host refuses with E_INVALIDARG at every start predate this batch (14 before and after).
+- Translator tests that run shaders on the card (36) fail here for want of a Shader Model 6.6 device in the test
+  process (no Agility SDK beside the test executables), with and without these changes; the other 247 pass.
+
 ## The list's easy items, second pass (2026-11-28)
 
 The list is section 3 of the session report of 2026-11-28 (codes: X xcl, N NVIDIA and D3D12, O operating system,

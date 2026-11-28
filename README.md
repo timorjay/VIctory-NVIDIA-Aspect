@@ -240,7 +240,25 @@ Also in, on by default:
     letters and icons get no dark fringes (`VICTORY_PLANE_WEIGHTED=0`: a plain
     bilinear sample, as before);
   - BCPack's first BC7 dictionary entry is read right (it lost its first
-    index, and textures predicted from it with it).
+    index, and textures predicted from it with it);
+  - from a review of this tree (2026-11-28): the heap sync reads only the
+    slots that have host slots (`VICTORY_SYNC_MIRRORED_ONLY=0`) and begins
+    after the submission's write-watch asking (`VICTORY_SYNC_AFTER_ASK=0`);
+    view memory is not asked of the kernel (`VICTORY_PLACEHOLDER_LIST=0`);
+    placed textures are found through a cache of each recording thread
+    (`VICTORY_PLACED_CACHE=0`); the echo check of landed pages reads title
+    memory once (`VICTORY_ECHO_ONE_PASS=0`); the slow-pipeline list keeps
+    what the driver last took (`VICTORY_SLOW_BY_DRIVER=0`), so the first
+    launch after a translator change is no longer held to two pipelines at
+    a time;
+  - memory: staging buffers come from 16 MB blocks
+    (`VICTORY_STAGING_BLOCK_MB=64`: as before), idle host lists go after
+    30 s (`VICTORY_LIST_IDLE_S`), spare send memory after 10 s
+    (`VICTORY_SEND_SPARE_S`): about 0.7 GB less private memory;
+  - game saves no longer fail ("COULDN'T AUTOSAVE") when an old version's
+    folder is held; console threads of compute groups come from a group
+    counter on NVIDIA (`VICTORY_THREAD_TICKET=0`: as before); a shader whose
+    cache entry cannot be used is translated without it.
 
 Also in, off by default:
 
@@ -282,6 +300,12 @@ Also in, off by default:
 - `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_SPANS_QUICK=1`, `VICTORY_SYNC_FINE=1`
   (readmet3xt-lab): the heaps' records read where they are, the spans' lock
   spared, finer jobs. Measured only on an AMD fork: compare them with `-More`.
+- `VICTORY_HELPER_PRIORITY=1` (or `2`): the helpers a submission joins run above
+  normal (or at highest). Unmeasured.
+- `VICTORY_MEMORY_COPY_STEP=1`: `CopyMemoryToMemoryX` is deferred as a buffer
+  copy. Within the noise here.
+- `VICTORY_NAN_SCRUB=3`: as 1, but an infinity becomes the largest finite
+  value (+-64512) instead of 0. Untested with every pipeline made.
 - `VICTORY_TITLE_AFFINITY=none`: the title's own processor masks for its threads
   (`SetThreadGroupAffinity`) are not set. The log names every mask it asks for.
   No difference here (4 pairs).
