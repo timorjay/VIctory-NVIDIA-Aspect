@@ -4380,6 +4380,7 @@ mod card_rec;
 mod card_table;
 mod direct;
 pub(crate) mod indirects;
+mod lane;
 mod lazy;
 pub(crate) mod merge;
 #[cfg(feature = "diagnostics")]
@@ -5790,6 +5791,22 @@ impl Host {
             // fence and event are ours, under the submission lock.
             let ran = unsafe {
                 (|| -> windows::core::Result<()> {
+                    // On a second copy queue (`VICTORY_FETCH_QUEUE2`, `lane`):
+                    // behind the drawing queue's last value, which was waited
+                    // for, and nothing on the drawing queue.
+                    if lane::on() {
+                        let was_working = working(false);
+                        let fetched_there = lane::fetch(self, &self.fence, *submitted, total, |list| {
+                            for &(i, lo, hi, at) in &pieces {
+                                list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                            }
+                        });
+                        working(was_working);
+                        if let Some(ran) = fetched_there {
+                            stood(waiting);
+                            return ran;
+                        }
+                    }
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
@@ -8519,6 +8536,7 @@ fn split_line(frames: f64) {
     send::log(frames);
     one_join_line(frames);
     crate::shadow::checks::line(frames);
+    crate::shadow::rebar::line(frames);
     crate::watch::hot_log(frames);
     crate::watch::reservation_line(frames);
     let w = crate::shadow::waits();
@@ -8586,6 +8604,7 @@ fn split_line(frames: f64) {
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
     lazy::line(frames);
+    lane::line(frames);
     card_table::line(frames);
     card_rec::line(frames);
     crate::texture::card::line(frames);
