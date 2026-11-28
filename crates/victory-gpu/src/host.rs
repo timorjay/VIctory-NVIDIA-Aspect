@@ -4116,6 +4116,7 @@ mod send;
 pub(crate) mod sender;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::sends_copied;
+pub(crate) use send::{fused as send_fused, fused_ever as send_fused_ever, fused_room as send_fused_room};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;

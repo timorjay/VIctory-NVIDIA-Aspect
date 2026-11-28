@@ -151,12 +151,16 @@ pub(super) struct Memory {
     /// engine copies the runs into, at the same offsets (made when first
     /// needed).
     card: Option<ID3D12Resource>,
+    /// With [`fused`]: the arena's memory the refreshes wrote this
+    /// submission's runs into, kept with it until it has run.
+    riders: Vec<Memory>,
 }
 
 impl Memory {
     /// Bytes it holds, in the PC's memory and the card's.
     fn held(&self) -> u64 {
-        if self.card.is_some() { 2 * self.size } else { self.size }
+        let own = if self.card.is_some() { 2 * self.size } else { self.size };
+        own + self.riders.iter().map(Memory::held).sum::<u64>()
     }
 }
 
@@ -208,6 +212,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         size,
         spare_since: 0,
         card: None,
+        riders: Vec::new(),
     })
 }
 
@@ -221,6 +226,9 @@ fn send_min() -> u64 {
 
 /// The submission has run.
 pub(super) fn give_back(mut memory: Memory) {
+    for rider in std::mem::take(&mut memory.riders) {
+        give_back(rider);
+    }
     let now = crate::host::now_ms();
     memory.spare_since = now;
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -254,13 +262,16 @@ fn spare_idle_ms() -> u64 {
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), its pairs (where in the memory, how many), and its masked pages
-/// (where in the memory, how many; [`crate::masked`]).
+/// bytes), its pairs (where in the memory, how many), its masked pages
+/// (where in the memory, how many; [`crate::masked`]), and the runs that
+/// refreshes wrote into the arena (offset in the copy, arena memory, offset
+/// in it, bytes; [`fused`]), which are not in `runs` then.
 #[derive(Debug, PartialEq)]
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
     masked: (u64, u32),
+    fused: Vec<(usize, u32, u64, usize)>,
 }
 
 /// Where a submission's bytes are taken to.
@@ -320,7 +331,7 @@ fn plan_before<A>(dirty: &[(A, Vec<(usize, usize)>)]) -> Plan {
             at += ((b - a) as u64).next_multiple_of(16);
         }
         let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32), masked: (0, 0) });
+        copies.push(Copy { runs, pairs: (at, words as u32), masked: (0, 0), fused: Vec::new() });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     let mut work = Vec::new();
@@ -372,7 +383,7 @@ fn plan_one_pass<A>(dirty: &[(A, Vec<(usize, usize)>)]) -> Plan {
         }
         plan.runs += runs.len() as u64;
         plan.words += words;
-        plan.copies.push(Copy { runs, pairs: (at, words as u32), masked: (0, 0) });
+        plan.copies.push(Copy { runs, pairs: (at, words as u32), masked: (0, 0), fused: Vec::new() });
         at += (words * 8).next_multiple_of(16);
     }
     plan.size = at;
@@ -400,7 +411,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if plan.size == 0 {
         return None;
     }
+    // The runs the refreshes wrote into the arena already, out of `runs`.
+    let riders = if FUSED_EVER.load(Ordering::Relaxed) { fuse(dirty, &mut plan.copies) } else { Vec::new() };
     let mut memory = memory(host, plan.size)?;
+    memory.riders = riders;
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let work: Vec<(usize, &[(usize, usize)], usize)> = plan
         .work
@@ -452,7 +466,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[0].fetch_add(plan.bytes, Ordering::Relaxed);
     STATS[1].fetch_add(plan.runs, Ordering::Relaxed);
     STATS[2].fetch_add(plan.words, Ordering::Relaxed);
-    let copied = if plan.runs > 0 && dma() { engine::copy(host, &mut memory, dirty, &plan.copies) } else { None };
+    let left = plan.copies.iter().any(|c| !c.runs.is_empty());
+    let copied = if left && dma() { engine::copy(host, &mut memory, dirty, &plan.copies) } else { None };
     if copied.is_none() {
         let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(plan.runs as usize);
         for ((shadow, _), copy) in dirty.iter().zip(&plan.copies) {
@@ -469,6 +484,142 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     let masked = masked.iter().map(|pages| pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize)).collect()).collect();
     Some(Own { memory, copies: plan.copies, copied, masked })
+}
+
+/// Whether a refresh of a copy in the card's memory writes the runs it
+/// changed into an arena of the submission's as well, while the bytes are
+/// in the cache, so that [`take`] copies only what no refresh wrote there
+/// (`VICTORY_SEND_FUSED=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs). Research 10 §5.2: `take` re-reads the
+/// runs out of the CPU sides, cold by then, and copies them on the
+/// submitting thread (about 3 ms a frame for 73-93 MB, the note at
+/// [`on_card`]); the refreshes run on the helpers.
+///
+/// What keeps the bytes the same: a refresh (`Shadow::take`) notes each run
+/// it put in the arena (offsets in the copy, where in the arena, and the
+/// arena's generation). Every other place that writes a CPU side (the same
+/// places that wait in [`sends_copied`]) first lets go of the notes its
+/// bytes overlap, so a note's bytes are the CPU side's bytes while it is
+/// held. [`take`] uses a note only of the arena's current generation, and
+/// a run only if notes cover all of it (in at most [`FUSED_PIECES`]
+/// pieces); the rest is copied as before. The arena's memory then goes
+/// with the submission and comes back when it has run, and the generation
+/// moves on: notes of an arena handed over are never used again.
+///
+/// It rests on the refreshes of a submission being done (the helpers
+/// joined) before its `take`, as they are: `take` runs in `card_before` on
+/// the submitting thread. The landings, which write CPU sides on their own
+/// thread, write only bytes neither dirty nor sent after their fetch, and
+/// notes lie only in dirty bytes until `take` takes them; they let go of
+/// what they overlap all the same. Not run in the title: to be checked
+/// there with `VICTORY_REFRESH_CHECK=1` / `upcheck` and captures, against
+/// the switch off.
+pub(crate) fn fused() -> bool {
+    own() && crate::asked!("VICTORY_SEND_FUSED")
+}
+
+/// Whether the arena was ever written ([`fused`]): else no note can be held.
+static FUSED_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`FUSED_EVER`].
+pub(crate) fn fused_ever() -> bool {
+    FUSED_EVER.load(Ordering::Relaxed)
+}
+
+/// A run is taken from the arena in at most this many copies.
+const FUSED_PIECES: usize = 4;
+
+/// The arena of [`fused`]: its generation, its memory, the bytes used of
+/// the last.
+struct Arena {
+    generation: u64,
+    chunks: Vec<Memory>,
+    used: u64,
+}
+
+static ARENA: Mutex<Arena> = Mutex::new(Arena { generation: 1, chunks: Vec::new(), used: 0 });
+
+/// Room for `bytes` in the arena ([`fused`]): its generation, which memory,
+/// the offset in it, where it is mapped. `None` if no memory could be had.
+pub(crate) fn fused_room(bytes: u64) -> Option<(u64, u32, u64, *mut u8)> {
+    let host = crate::host::host()?;
+    let mut arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
+    let used = arena.used;
+    if !arena.chunks.last().is_some_and(|c| used + bytes <= c.size) {
+        let chunk = memory(host, bytes)?;
+        name(&chunk.buffer, || "bytes refreshes wrote for a submission to send up".into());
+        arena.chunks.push(chunk);
+        arena.used = 0;
+    }
+    FUSED_EVER.store(true, Ordering::Relaxed);
+    let chunk = arena.chunks.len() - 1;
+    let at = arena.used;
+    arena.used += bytes.next_multiple_of(16);
+    FUSED[0].fetch_add(bytes, Ordering::Relaxed);
+    Some((arena.generation, chunk as u32, at, (arena.chunks[chunk].data + at as usize) as *mut u8))
+}
+
+/// Since the last line of [`log`]: bytes refreshes wrote into the arena,
+/// bytes and runs sent out of it, runs the CPU copied for want of notes.
+static FUSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`take`]'s part of [`fused`]: takes the arena (its generation moves on),
+/// and each run of `copies` that the copy's notes of that generation cover
+/// goes from `runs` to `fused`. The arena's memory, for the submission.
+fn fuse(dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], copies: &mut [Copy]) -> Vec<Memory> {
+    let (generation, chunks) = {
+        let mut arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = arena.generation;
+        arena.generation += 1;
+        arena.used = 0;
+        (generation, std::mem::take(&mut arena.chunks))
+    };
+    for ((shadow, _), copy) in dirty.iter().zip(copies.iter_mut()) {
+        let notes = shadow.card_fused_of(generation);
+        if notes.is_empty() {
+            continue;
+        }
+        let Copy { runs, fused, .. } = copy;
+        runs.retain(|&(a, _, n)| match covered(&notes, a, a + n) {
+            Some(pieces) if pieces.iter().all(|p| (p.1 as usize) < chunks.len()) => {
+                FUSED[1].fetch_add(n as u64, Ordering::Relaxed);
+                FUSED[2].fetch_add(1, Ordering::Relaxed);
+                fused.extend(pieces);
+                false
+            }
+            _ => {
+                FUSED[3].fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        });
+    }
+    chunks
+}
+
+/// Where in the arena `[a, b)` of a copy is, by its `notes` (from, to,
+/// memory, offset; in order and apart): pieces (offset in the copy, memory,
+/// offset in it, bytes), those that follow one another in one memory as
+/// one. `None` if the notes leave a byte of it out, or it takes more than
+/// [`FUSED_PIECES`] pieces.
+fn covered(notes: &[(usize, usize, u32, u64)], a: usize, b: usize) -> Option<Vec<(usize, u32, u64, usize)>> {
+    let mut i = notes.partition_point(|n| n.1 <= a);
+    let mut at = a;
+    let mut pieces: Vec<(usize, u32, u64, usize)> = Vec::new();
+    while at < b {
+        let &(from, to, chunk, offset) = notes.get(i)?;
+        if from > at {
+            return None;
+        }
+        let end = to.min(b);
+        let there = offset + (at - from) as u64;
+        match pieces.last_mut() {
+            Some(last) if last.1 == chunk && last.2 + last.3 as u64 == there => last.3 += end - at,
+            _ => pieces.push((at, chunk, there, end - at)),
+        }
+        at = end;
+        i += 1;
+    }
+    (pieces.len() <= FUSED_PIECES).then_some(pieces)
 }
 
 /// Whether the runs go from the copies' CPU sides into the submission's
@@ -519,6 +670,18 @@ static DMA: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::Atom
 pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DMA.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let m: Vec<f64> = crate::masked::MADE.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let f: Vec<f64> = FUSED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if fused() || f[0] > 0.0 {
+        tracing::info!(
+            "sends written by the refreshes per frame (VICTORY_SEND_FUSED is {}): {:.1} MB into the arena, {:.1} MB in {:.0} runs \
+             sent out of it, {:.0} runs copied by the submitting thread for want of notes",
+            if fused() { "on" } else { "off" },
+            f[0] / (1 << 20) as f64,
+            f[1] / (1 << 20) as f64,
+            f[2],
+            f[3],
+        );
+    }
     if !dma() && !one_pass() && !crate::safecopy::stream() && !crate::masked::on() && d[2] == 0.0 && d[6] == 0.0 {
         return;
     }
@@ -778,7 +941,13 @@ impl Own {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, runs, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
+            for &(a, chunk, from, n) in &copy.fused {
+                // SAFETY: as above; the arena's memory is the memory's own
+                // ([`fuse`]).
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.riders[chunk as usize].buffer, from, n as u64) };
+            }
+            let copied = !copy.runs.is_empty() || !copy.fused.is_empty();
+            let mut state = (looked(shadow) || copied).then_some(dest);
             if copy.pairs.1 > 0 || copy.masked.1 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
@@ -787,7 +956,7 @@ impl Own {
             }
             if let Some(was) = state
                 && hashed(i)
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0 || copy.masked.1 > 0)
+                && (copied || copy.pairs.1 > 0 || copy.masked.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -873,7 +1042,54 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{RUNS_AT_A_TIME, plan_before, plan_one_pass};
+    use super::{FUSED_PIECES, RUNS_AT_A_TIME, covered, plan_before, plan_one_pass};
+
+    /// A run is taken from the arena only where notes hold every byte of
+    /// it, and each byte from where its note put it.
+    #[test]
+    fn a_run_is_covered_by_its_notes_or_not_at_all() {
+        let mut seed = 7u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for _ in 0..400 {
+            // Notes in order and apart; some follow one another, in the
+            // arena too.
+            let (mut notes, mut at, mut there) = (Vec::new(), random() % 50, 0u64);
+            for _ in 0..random() % 12 {
+                let len = 1 + random() % 300;
+                let chunk = (random() % 3 == 0) as u32;
+                notes.push((at, at + len, chunk, there));
+                there += if random() % 2 == 0 { len as u64 } else { len as u64 + 16 };
+                at += len + if random() % 2 == 0 { 0 } else { random() % 40 };
+            }
+            let where_is = |byte: usize| notes.iter().find(|n| n.0 <= byte && byte < n.1).map(|n| (n.2, n.3 + (byte - n.0) as u64));
+            for _ in 0..20 {
+                let a = random() % (at + 10);
+                let b = a + 1 + random() % 400;
+                let every = (a..b).all(|x| where_is(x).is_some());
+                match covered(&notes, a, b) {
+                    Some(pieces) => {
+                        assert!(every && pieces.len() <= FUSED_PIECES);
+                        let mut next = a;
+                        for (from, chunk, offset, len) in pieces {
+                            assert_eq!(from, next);
+                            for k in 0..len {
+                                assert_eq!(where_is(from + k), Some((chunk, offset + k as u64)));
+                            }
+                            next += len;
+                        }
+                        assert_eq!(next, b);
+                    }
+                    None => {
+                        let pieces = (a..b).filter(|&x| x == a || where_is(x).zip(where_is(x - 1)).is_none_or(|(p, q)| p.0 != q.0 || p.1 != q.1 + 1)).count();
+                        assert!(!every || pieces > FUSED_PIECES);
+                    }
+                }
+            }
+        }
+    }
 
     /// Copies' ranges, in order and apart, of every kind: runs of some
     /// words, runs of bytes, long runs; copies with none of some kind, and
