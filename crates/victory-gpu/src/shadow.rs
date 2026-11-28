@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod checks;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -115,6 +117,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// What a look last found with nothing new, and when
+    /// (`VICTORY_REFRESH_STAMPS`, [`checks::Stamp`]).
+    stamp: checks::Stamp,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -332,7 +337,19 @@ fn card_joins(shadow: &Arc<Shadow>) {
     let Some(card) = shadow.card.as_ref() else {
         return;
     };
+    // (Read before the first copy joins: then every copy is kept by start.)
+    let by_start = send_find_armed();
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::downgrade(shadow), card.touched.clone()));
+    if by_start {
+        let mut by = CARDED_BY_START.lock().unwrap_or_else(|e| e.into_inner());
+        let (start, len) = (shadow.start as usize, shadow.len as usize);
+        by.0.insert((start, shadow.id), (start + len, Arc::downgrade(shadow)));
+        by.1 = by.1.max(len);
+        if by.0.len() >= 2 * by.2.max(1024) {
+            by.0.retain(|_, (_, weak)| weak.strong_count() > 0);
+            by.2 = by.0.len();
+        }
+    }
 }
 
 /// Whether a landed page's echo check reads title memory once
@@ -767,12 +784,160 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     }
 }
 
+/// What [`Shadow::nothing_new_snap`] found.
+#[derive(Clone, Copy)]
+enum Snap {
+    /// Nothing new.
+    Skip,
+    /// Something to copy, or to ask.
+    Update,
+    /// Looked at one by one ([`Shadow::nothing_new`]).
+    Alone,
+    /// The journal tells, for `[from, to)`: nothing new if nothing there was
+    /// written after `least`. `exact`: every page was taken then, so "no"
+    /// is the look's own answer.
+    Check { from: usize, to: usize, least: u64, exact: bool },
+}
+
+/// Of up to 32 refreshes (copy, from, to), those that may copy something, a
+/// bit each in order, as [`Shadow::nothing_new`] of each would tell, with one
+/// read of the journal for all (`VICTORY_NOTHING_NEW_BATCH`, see
+/// [`checks::batched`]; `filter_nothing_new_chunk` of
+/// trustno1-coder/VIctory-NVIDIA pull request 1373, qlfu); and how many copy
+/// nothing. No lock of a copy is held while the journal is.
+pub(crate) fn nothing_new_chunk(batch: &[(Arc<Shadow>, usize, usize)]) -> (u32, u64) {
+    debug_assert!(batch.len() <= 32);
+    let mut snaps = [Snap::Skip; 32];
+    let (mut changed, mut alone, mut same) = (0u32, 0u32, 0u64);
+    let mut check = false;
+    for (i, (shadow, from, to)) in batch.iter().enumerate() {
+        snaps[i] = shadow.nothing_new_snap(*from, *to - *from);
+        match snaps[i] {
+            Snap::Skip => same += 1,
+            Snap::Update => changed |= 1 << i,
+            Snap::Alone => alone |= 1 << i,
+            Snap::Check { .. } => check = true,
+        }
+    }
+    if check {
+        // (Before the journal is read: what is counted later is not in it.)
+        let notes = checks::stamps_armed().then(checks::notes);
+        let journal = crate::watch::journal_read();
+        checks::count(checks::Count::Batches);
+        for (i, snap) in snaps.iter().enumerate().take(batch.len()) {
+            let &Snap::Check { from, to, least, exact } = snap else {
+                continue;
+            };
+            if journal.nothing_new_least(from, to, least) {
+                same += 1;
+                checks::count(checks::Count::BatchedLooks);
+                if let Some(notes) = notes {
+                    let start = batch[i].0.start as usize;
+                    batch[i].0.stamp.set(start, from - start, to - start, notes);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+            } else if exact {
+                changed |= 1 << i;
+            } else {
+                alone |= 1 << i;
+            }
+        }
+    }
+    checks::count_n(checks::Count::BatchedAlone, u64::from(alone.count_ones()));
+    while alone != 0 {
+        let i = alone.trailing_zeros() as usize;
+        alone &= alone - 1;
+        let (shadow, from, to) = &batch[i];
+        if shadow.nothing_new(*from, *to - *from) {
+            same += 1;
+        } else {
+            changed |= 1 << i;
+        }
+    }
+    (changed, same)
+}
+
+/// Whether [`send_copied`] finds the copies in the card's memory that a title
+/// buffer copy writes by where they start (`VICTORY_SEND_COPIED_FIND=1`; off
+/// by default; also by `VICTORY_AB`, once named there or set), not by making
+/// every one of them alive and testing its span. Port of
+/// Kemerd/VIctory-NVIDIA-RT `VICTORY_SEND_COPIED_FIND` ("4,029 copies in the
+/// frame of the complaint, of which one or two hold a given destination";
+/// its bench: 34 us a call, about 0.5 ms a frame at 15 copies and 3 ms at
+/// 100). The copies are kept by start from when the switch is read first,
+/// as the first copy in the card's memory is made ([`card_joins`]); if any
+/// was made before (`CARDED_SINCE`), they are all found the old way. The same
+/// copies are found either way.
+fn send_copied_find() -> bool {
+    if !send_find_armed() {
+        return false;
+    }
+    crate::asked!("VICTORY_SEND_COPIED_FIND")
+}
+
+/// Whether the copies in the card's memory are kept by start too (read once:
+/// `VICTORY_SEND_COPIED_FIND` set, or named by `VICTORY_AB`).
+fn send_find_armed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        let named = crate::ab::bit("VICTORY_SEND_COPIED_FIND").is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let named = false;
+        // (Copies made from here on are kept by start; any made earlier is
+        // only in `CARDED`.)
+        let on = named || std::env::var_os("VICTORY_SEND_COPIED_FIND").is_some_and(|v| v != "0");
+        if on {
+            CARDED_SINCE.store(CARDED.lock().unwrap_or_else(|e| e.into_inner()).len(), Ordering::Relaxed);
+        }
+        on
+    })
+}
+
+/// The copies in the card's memory by (start, [`Shadow::id`]), each with its
+/// end ([`send_copied_find`]; two live copies may start at one address), and
+/// the longest ever held: a copy that holds an address starts at most so far
+/// below it. Dead copies are dropped when the table has doubled.
+#[allow(clippy::type_complexity)]
+static CARDED_BY_START: Mutex<(BTreeMap<(usize, u64), (usize, std::sync::Weak<Shadow>)>, usize, usize)> = Mutex::new((BTreeMap::new(), 0, 0));
+
+/// How many copies were in [`CARDED`] when [`send_find_armed`] was first read
+/// (`usize::MAX` before): copies made before then are not in
+/// [`CARDED_BY_START`].
+static CARDED_SINCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Of copies by (start, id) with their ends, those that hold some of `[dst,
+/// end)`, `longest` the longest of them (Kemerd/VIctory-NVIDIA-RT
+/// `overlapping`).
+fn holding<V>(by_start: &BTreeMap<(usize, u64), (usize, V)>, longest: usize, dst: usize, end: usize) -> impl Iterator<Item = &V> {
+    by_start
+        .range((dst.saturating_sub(longest), 0)..(end, 0))
+        .filter(move |&(&(start, _), &(stop, _))| start < end && stop > dst)
+        .map(|(_, (_, v))| v)
+}
+
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let copies = if send_copied_find() && CARDED_SINCE.load(Ordering::Relaxed) == 0 {
+        let end = dst.saturating_add(len);
+        let by = CARDED_BY_START.lock().unwrap_or_else(|e| e.into_inner());
+        let found: Vec<Arc<Shadow>> = holding(&by.0, by.1, dst, end).filter_map(std::sync::Weak::upgrade).collect();
+        drop(by);
+        checks::count(checks::Count::SendFound);
+        checks::count_n(checks::Count::SendCopies, found.len() as u64);
+        found
+    } else {
+        carded_copies()
+    };
+    for shadow in copies {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -793,6 +958,9 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if joined_in_place() {
+        return joined_here(ranges);
+    }
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
@@ -804,6 +972,37 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Whether [`joined`] joins in the vector it is given, and sorts only what is
+/// not in order (`VICTORY_BATCH_DECLARED=1`, with the rest of
+/// trustno1-coder/VIctory-NVIDIA pull request 1345, qlfu: "copies in the
+/// card's memory" 11.7-12.6 -> 8.7-11.4 ms a frame, Ryzen 7 5700X, RTX 4070
+/// Ti; off by default; also by `VICTORY_AB`). The same ranges come out.
+fn joined_in_place() -> bool {
+    crate::asked!("VICTORY_BATCH_DECLARED")
+}
+
+/// [`joined`] in place.
+fn joined_here(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
+    if !ranges.is_sorted() {
+        ranges.sort();
+    }
+    let mut out = 0;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[out].1 {
+            ranges[out].1 = ranges[out].1.max(to);
+        } else {
+            out += 1;
+            ranges[out] = (from, to);
+        }
+    }
+    ranges.truncate(out + 1);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -869,7 +1068,7 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_here, joined_piece_runs};
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -948,6 +1147,27 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    /// The join in place (`VICTORY_BATCH_DECLARED`) gives what the join
+    /// always did, sorted input or not.
+    #[test]
+    fn ranges_joined_in_place_are_the_same() {
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for round in 0..5_000 {
+            let mut ranges: Vec<(usize, usize)> = (0..next() % 40).map(|_| (next() % 300, next() % 30)).map(|(a, n)| (a, a + n)).collect();
+            if round % 3 == 0 {
+                ranges.sort();
+            }
+            assert_eq!(joined_here(ranges.clone()), joined(ranges.clone()), "{ranges:?}");
+        }
+        assert_eq!(joined_here(vec![(0, 4), (4, 8), (12, 16), (14, 20)]), [(0, 8), (12, 20)]);
     }
 }
 
@@ -3567,6 +3787,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            stamp: Default::default(),
         }
     }
 
@@ -4327,8 +4548,26 @@ impl Shadow {
         if self.pending_any.load(Ordering::Acquire) && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
+        // The copy's stamp first (`VICTORY_REFRESH_STAMPS`): no lock.
+        let stamped = checks::stamps_armed() && (checks::stamps_skip() || checks::stamps_checking()) && self.stamped(from, to);
+        if stamped && !checks::stamps_checking() {
+            checks::count(checks::Count::StampedLooks);
+            return true;
+        }
+        // (Before the journal is read: what is counted later is not in it.)
+        let notes = checks::stamps_armed().then(checks::notes);
         let copied = self.copied_look();
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        if same && let Some(notes) = notes {
+            self.stamp.set(start, from - start, to - start, notes);
+        }
+        drop(copied);
+        if stamped {
+            checks::count(checks::Count::CheckedStamped);
+            if !same {
+                checks::count(checks::Count::CheckedDiffering);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4336,6 +4575,85 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// Whether a refresh of `[address, address + len)` copies nothing by the
+    /// copy's stamp alone, with no lock (`VICTORY_REFRESH_STAMPS`, see
+    /// [`checks::stamps_skip`]): `false` where the stamp does not say so, or
+    /// is not to be trusted now (then [`Shadow::nothing_new`] is asked).
+    pub(crate) fn fresh(&self, address: usize, len: usize) -> bool {
+        if !checks::stamps_skip() {
+            return false;
+        }
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) && !self.pending_any.load(Ordering::Acquire) && self.stamped(from, to)
+    }
+
+    /// Whether the stamp holds `[from, to)` (inside the copy) now: the
+    /// journal is whole for it, asked first, as [`Shadow::nothing_new`] asks
+    /// it ([`crate::watch::held_now`]), then no note came for its pages since
+    /// the stamp was made.
+    fn stamped(&self, from: usize, to: usize) -> bool {
+        let start = self.start as usize;
+        self.stamp.get().is_some_and(|(f, t, _)| f <= from - start && to - start <= t)
+            && crate::watch::held_now(from, to)
+            && self.stamp.holds(start, from - start, to - start)
+    }
+
+    /// [`Shadow::nothing_new`] of `[address, address + len)` as far as the
+    /// copy alone tells it, for a batch of looks under one read of the
+    /// journal ([`nothing_new_chunk`], `VICTORY_NOTHING_NEW_BATCH`). Port of
+    /// `nothing_new_snap` of trustno1-coder/VIctory-NVIDIA pull request 1373
+    /// (qlfu), with the copy's stamp asked first.
+    fn nothing_new_snap(&self, address: usize, len: usize) -> Snap {
+        if self.place.is_some() {
+            return Snap::Skip;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return Snap::Skip;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return Snap::Update;
+        }
+        if self.pending_any.load(Ordering::Acquire) && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return Snap::Update;
+        }
+        if checks::stamps_skip() && self.stamped(from, to) {
+            checks::count(checks::Count::StampedLooks);
+            return Snap::Skip;
+        }
+        // In the stamps' check every look goes the one way, which checks.
+        if checks::stamps_checking() {
+            return Snap::Alone;
+        }
+        let (base, first, last) = (start / PAGE, from / PAGE, to.div_ceil(PAGE));
+        let copied = self.copied_look();
+        let Some(taken) = first.checked_sub(base).and_then(|offset| copied.get(offset..last - base)) else {
+            return Snap::Update;
+        };
+        let ranged = self.ranged(from, to);
+        let (mut least, mut most) = (u64::MAX, 0u64);
+        for &at in taken {
+            let at = at.max(ranged);
+            if at == 0 {
+                return Snap::Update;
+            }
+            (least, most) = (least.min(at), most.max(at));
+        }
+        if least == u64::MAX {
+            return Snap::Skip;
+        }
+        // (The notes of the copy only grow: what it took then it holds now.)
+        Snap::Check { from, to, least, exact: least == most }
     }
 
     /// The latest asking after which a range that holds `[from, to)` was

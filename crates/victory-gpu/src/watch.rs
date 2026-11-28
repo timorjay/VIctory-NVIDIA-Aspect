@@ -58,6 +58,7 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        crate::shadow::checks::noted(page);
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -170,6 +171,7 @@ impl Ahead {
     }
 
     fn set(&mut self, ranges: Vec<(usize, usize)>) {
+        ahead_moved();
         self.ranges = ranges;
         self.sorted.clear();
         if refresh_skip() {
@@ -184,11 +186,13 @@ impl Ahead {
     }
 
     fn clear(&mut self) {
+        ahead_moved();
         self.ranges.clear();
         self.sorted.clear();
     }
 
     fn take(&mut self) -> Vec<(usize, usize)> {
+        ahead_moved();
         self.sorted.clear();
         std::mem::take(&mut self.ranges)
     }
@@ -753,6 +757,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
     let mut ahead = {
         let mut j = journal_mut();
+        ahead_moved();
         std::mem::replace(&mut j.ahead, Ahead::new())
     };
     // (With [`refresh_skip`]: what `ask_ahead` asked is looked up in `ahead`,
@@ -983,8 +988,126 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
+        return false;
+    }
+    // One page (most refreshes of small buffers): a look-up, not a walk
+    // (`VICTORY_NOTHING_NEW_BATCH`; trustno1-coder/VIctory-NVIDIA pull
+    // request 1278, qlfu). The same answer.
+    if last - first == 1 && crate::shadow::checks::batched() {
+        return j.written.get(&first).is_none_or(|&write| write <= taken[0].max(ranged));
+    }
+    j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+}
+
+/// Whether the submission's asking still stands ([`ask_once`]), without a
+/// lock: callers that only gather ranges for [`ask_ahead`], which then asks
+/// nothing, leave them ungathered (trustno1-coder/VIctory-NVIDIA pull
+/// request 1278).
+pub(crate) fn asking_stands() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Counted up, under the journal's write lock, at every change of
+/// [`Journal::ahead`]: [`held_now`]'s copy of the ranges holds while it is
+/// the same.
+static AHEAD_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn ahead_moved() {
+    AHEAD_MOVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// [`Journal::ahead`]'s ranges as of a count of [`AHEAD_MOVED`], sorted by
+/// their first page, each with the furthest end of it and all before it
+/// (as [`Ahead::holds`] keeps them); made once per change, by whichever
+/// thread asks first.
+#[allow(clippy::type_complexity)]
+static AHEAD_NOW: Mutex<(u64, Option<std::sync::Arc<[(usize, usize)]>>)> = Mutex::new((0, None));
+
+thread_local! {
+    /// This thread's [`AHEAD_NOW`].
+    static AHEAD_HERE: std::cell::RefCell<(u64, Option<std::sync::Arc<[(usize, usize)]>>)> = const { std::cell::RefCell::new((0, None)) };
+}
+
+/// Whether the journal holds every write of `[start, end)` the kernel had
+/// when the submission's asking was made, or its blocks are known by their
+/// bits: the first half of [`nothing_new`]'s question, the same answer, and
+/// in the common case without the journal's lock (`VICTORY_REFRESH_STAMPS`,
+/// `crate::shadow::checks`). The asked ranges are copied once per change.
+pub(crate) fn held_now(start: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if published(start, end) {
+        return true;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let moved = AHEAD_MOVED.load(SeqCst);
+    AHEAD_HERE.with_borrow_mut(|here| {
+        if here.0 != moved || here.1.is_none() {
+            let mut now = AHEAD_NOW.lock().unwrap_or_else(|e| e.into_inner());
+            if now.0 != moved || now.1.is_none() {
+                let j = journal();
+                // (Counted under the write lock: as it stands while this
+                // one is held.)
+                let at = AHEAD_MOVED.load(SeqCst);
+                let mut sorted = j.ahead.ranges.clone();
+                drop(j);
+                sorted.sort_unstable();
+                let mut furthest = 0;
+                for range in &mut sorted {
+                    furthest = furthest.max(range.1);
+                    range.1 = furthest;
+                }
+                *now = (at, Some(sorted.into()));
+            }
+            *here = (now.0, now.1.clone());
+        }
+        // (A change since the copy was made: as if asked before it.)
+        if here.0 != moved {
+            return false;
+        }
+        let Some(sorted) = here.1.as_deref() else {
+            return false;
+        };
+        let before = sorted.partition_point(|&(a, _)| a <= first);
+        before > 0 && last <= sorted[before - 1].1
+    })
+}
+
+/// The journal held for reading, for [`JournalRead::nothing_new_least`]: a
+/// batch of checks takes the lock once (`VICTORY_NOTHING_NEW_BATCH`; port of
+/// trustno1-coder/VIctory-NVIDIA pull request 1373, qlfu).
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn journal_read() -> JournalRead {
+    JournalRead(journal())
+}
+
+impl JournalRead {
+    /// [`nothing_new`] with one asking, `least`, for all pages of `[start,
+    /// end)`: the least after which the copy took any of them (0: false).
+    /// Yes only where [`nothing_new`] would say yes too; it may say no where
+    /// that says yes (pages taken at different askings), and the caller asks
+    /// that then.
+    pub(crate) fn nothing_new_least(&self, start: usize, end: usize, least: u64) -> bool {
+        if least == 0 {
+            return false;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        let j = &*self.0;
+        if !known && !j.ahead.holds(first, last) {
+            return false;
+        }
+        if last - first == 1 {
+            j.written.get(&first).is_none_or(|&write| write <= least)
+        } else {
+            j.written.range(first..last).all(|(_, &write)| write <= least)
+        }
+    }
 }
 
 impl Tracked {
