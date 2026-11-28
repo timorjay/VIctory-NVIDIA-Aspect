@@ -8,6 +8,46 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## A second RAM pass, from a research report on trustno1-coder's tree (2026-11-28)
+
+The report ("VIctory-NVIDIA: RAM usage optimization research") read
+trustno1-coder/VIctory-NVIDIA at `63b902f`, its pull requests and issues. Its
+code could not be read from here, so each item below was written anew for this
+tree from the report's description, naming the pull request it follows. **None
+was measured in game** (no Windows PC or card here): each was checked with
+`cargo check` for `x86_64-pc-windows-msvc`, with and without diagnostics, and
+the parts that run on their own (the spare pool, the page-file parser) by their
+tests. Each has a switch back.
+
+| Commit | What it does | From the report | Switch (default) |
+|---|---|---|---|
+| `e0b654f` | A host list's command allocator 30 s old is made again at its reset (an allocator's reset keeps its peak; findings.md: 9 GB of allocators on an AMD PC) | memory stack, `VICTORY_ALLOCATOR_TRIM` | `VICTORY_ALLOCATOR_TRIM_S` (30; 0 never) |
+| `f707413` | A full scratch pool lets its oldest chunks go for the one given back; a list's small first chunk may be a kept 4 MiB one | 973 (415 MB/s of new buffers to none there), 700 | `VICTORY_SCRATCH_EVICT` (on) |
+| `e583c93` | PCs with 32 GB or less keep 128 MiB of spare scratch, not 1 GiB | `limited_host_ram` | `VICTORY_LIMITED_RAM` (by the PC) |
+| `f97db46` | An opt-in hard minimum working set | 568 | `VICTORY_KEEP_RAM_GB` (off) |
+| `2e7c1bc` | Commit headroom counts what page files can still grow by (the registry's `PagingFiles`, `REG_MULTI_SZ` or `REG_SZ`), for the library's pressure rule | 339 | `VICTORY_PAGEFILE_GROWTH` (on) |
+| `c57234a` | With under 10 GiB of shared memory and CPU-mapped card memory, windows (3,072 MiB, at most a quarter of the card) and sends go to card memory the CPU maps, for every launcher | 6, 293 | `VICTORY_SMALL_SHARED` (by the PC) |
+| `d9d77fb` | At the commit limit, the title's commit is tried again after the layer lets go of its spare scratch, sends and snapshot pool | 1118, 953 | |
+| `68c4851` | Indirect budgets are 256-byte slots of shared 64 KiB slabs (about 37 MB) | memory stack, `VICTORY_BUDGET_PACK` | `VICTORY_BUDGET_PACK` (on) |
+| `33e62bb` | The start warns of no page file, or one that can grow to under 8 GB | configuration (windows-memory.md) | |
+| `f02e76c` | Pipeline workers past the first wait while commit headroom is under 2 GiB plus 512 MiB a worker | configuration (fxceless) | `VICTORY_PIPELINE_COMMIT_GATE` (on) |
+
+### In the report, not done here
+
+- Growing windows (477, about 0.9 GB): a window replaced by a longer one needs
+  every slot showing it moved to the new one; finer windows broke textures for
+  want of that, here and there. It needs runs on a card to be safe.
+- Releasing host textures whose title memory is gone (394): card memory here,
+  and its review found bugs; the memory stack's slot eviction: card memory.
+- Bury lag 16 on small PCs: `VICTORY_BURY_LAG=16` was rejected in this tree's
+  A/B before. Library rebuild past 1 GB (919): its file is mapped, not private
+  memory, and compacting it was rejected here (hitches).
+- Already so here: Series S is the launcher's default; staging blocks are 16 MB
+  with 2 kept; the library is saved less often under pressure; the room kept
+  for render targets follows their peak.
+- Quality trades (dropping top mips, 196) and frame generation on 8 GB cards are
+  the player's choice.
+
 ## A RAM pass: what was kept for the run without need (2026-11-28)
 
 A read of the tree for private memory held past its use, after the earlier

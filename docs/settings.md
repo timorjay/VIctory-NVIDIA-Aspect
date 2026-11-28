@@ -239,8 +239,26 @@ Also in, on by default:
     translated shader containers, oversized fetch buffers and list tables;
     pipelines share equal graphics states; a submitted list gets its next
     host list at its reset (`VICTORY_LIST_AT_RESET=0`: at once, as before).
+  - memory, second pass, after a research report on trustno1-coder's tree (not
+    measured in game yet; [CHANGES.md](../CHANGES.md)): host lists' command
+    allocators are made again at a reset once 30 s old
+    (`VICTORY_ALLOCATOR_TRIM_S`, 0: never); a full scratch pool lets its oldest
+    chunks go (`VICTORY_SCRATCH_EVICT=0`: as before) and PCs with 32 GB or
+    less keep 128 MiB of spare scratch (`VICTORY_LIMITED_RAM`); indirect
+    budgets share 64 KiB slabs (`VICTORY_BUDGET_PACK=0`); commit headroom
+    counts what page files can still grow by (`VICTORY_PAGEFILE_GROWTH=0`),
+    and pipeline workers past the first wait near the commit limit
+    (`VICTORY_PIPELINE_COMMIT_GATE=0`); at the commit limit the title's commit
+    is tried again after the layer lets go of its spare memory; the log warns
+    of a missing or small page file.
 
 Also in, off by default:
+
+- `VICTORY_KEEP_RAM_GB=<n>`: the process keeps at least `n` GB in the PC's
+  memory (a hard minimum working set). On a 32 GB PC with paging episodes
+  (frames falling to 5-10 a second while Windows pages the world back in), 14
+  ended them upstream. It saves no memory: other programs are paged out
+  instead.
 
 - `VICTORY_SHARPEN=<0 to 1>`: the game picture is sharpened (RCAS, as AMD's FSR
   1.0.2 does it) before the interface is laid over it; 0.8 is a good start. Set
@@ -371,7 +389,11 @@ What to expect:
   the card share half the RAM) and leaves it off on larger ones. Pass a cap in
   MiB to `play-nvidia.ps1` or any resolution wrapper to choose for yourself:
   `-WindowsBarMB 0` disables it, and `-More @{VICTORY_WINDOWS_BAR_MB='...'}`
-  takes precedence.
+  takes precedence. Every other launcher now gets the same from the runtime:
+  when the memory the card may share is under 10 GiB and the card has
+  CPU-mapped memory, windows go there (3,072 MiB, at most a quarter of the
+  card's budget) and so does send memory (`VICTORY_SEND_BAR`), unless set
+  (`VICTORY_SMALL_SHARED=0` turns the rule off).
 
 ### More than one card, and other cards
 
