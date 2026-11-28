@@ -47,7 +47,17 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn wanted() -> bool {
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
-    last != 0 && now + 1 < last + QUIET_MS && (mode() != Mode::ByTurns || now / TURN_MS % 2 == 1)
+    last != 0 && now + 1 < last + QUIET_MS && (mode() != Mode::ByTurns || now / TURN_MS % 2 == 1) && ab_on()
+}
+
+/// Diagnostics: whether `VICTORY_AB` has it on in this phase
+/// (`VICTORY_AB=<s>,VICTORY_CARD_AWAKE`; the thread is made as for `=1`).
+fn ab_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_AWAKE") {
+        return on;
+    }
+    true
 }
 
 /// With `VICTORY_CARD_AWAKE=turns`: this long on, this long off.
@@ -63,10 +73,16 @@ enum Mode {
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
+    *MODE.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if crate::ab::bit("VICTORY_CARD_AWAKE").is_some() {
+            return Mode::On;
+        }
+        match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
         Ok("1") => Mode::On,
         Ok("turns") => Mode::ByTurns,
         _ => Mode::Off,
+    }
     })
 }
 
