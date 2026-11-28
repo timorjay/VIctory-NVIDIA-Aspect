@@ -3543,6 +3543,66 @@ fn sync_after_ask() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_AFTER_ASK").is_none_or(|v| v != "0"))
 }
 
+/// Whether a submission sent ahead begins the round of the heaps' records
+/// (`crate::descriptor::begin_sync_heaps`) as soon as it holds the
+/// submission lock, before the steps done on the card are planned and
+/// flights are looked at (`VICTORY_HEAP_SYNC_FIRST=1`; off by default: after
+/// the write-watch asking, [`sync_after_ask`], as before; with `VICTORY_AB`
+/// naming it, on and off while the title runs).
+///
+/// Upstream trustno1-coder/VIctory-NVIDIA f1edd66 (`heap_sync_first`; set to
+/// 1 by KyleS98/VIctory-Neo's and Kemerd/VIctory-NVIDIA-RT's launchers): the
+/// submitting thread waited for those rounds at the end of its preparing,
+/// 2.7-5.8 ms a frame in its
+/// release run 233354, while the planning ahead of the round's start took
+/// 2-4 ms a frame. What changes: the round reads the heaps' pages earlier,
+/// by that planning's time. A record the title writes for this submission
+/// after submitting it (which the console's card could miss as well) is left
+/// to the next round; a submission that waited for flights to land begins
+/// another round after the wait, as the first saw title memory before they
+/// landed. Begun first, the round's own write-watch asking may meet this
+/// submission's ([`sync_after_ask`]'s reason): see "ranges held" among the
+/// lock waits on the frame line. Picture: check slots read through tables picked by
+/// index (`VICTORY_REFRESH_CHECK=1`, captures) before keeping it.
+fn heap_sync_first() -> bool {
+    crate::asked!("VICTORY_HEAP_SYNC_FIRST")
+}
+
+/// Since the last frame line, with [`heap_sync_first`]: submissions whose
+/// round of the heaps' records was begun first, and those that began
+/// another after a wait for flights.
+static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame line ([`split_line`]): the helpers' count, where they run and
+/// how they are woken, the heaps' records begun first, plans kept, the texture
+/// queue's lock left alone and the texture pass's frame cap.
+#[cfg(feature = "diagnostics")]
+fn threads_line(frames: f64) {
+    let (woken, threads, hot, chain, apart) = crate::shadow::helper_stats();
+    let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let marks = crate::descriptor::host::queue_not_taken();
+    tracing::info!(
+        "helpers per frame: {threads} kept (VICTORY_WIDE_THREADS), on processors {} (VICTORY_HELPER_CPUS), {:.1} wakes at a \
+         submission's start (VICTORY_PASSES_HOT {hot}), {:.1} wakes passed on by helpers (VICTORY_WIDE_CHAIN is {}), {:.1} times \
+         a helper left its caller's core (VICTORY_HELPER_OFF_SIBLING is {}); the heaps' records begun first {first:.1}, again \
+         after flights {again:.1} (VICTORY_HEAP_SYNC_FIRST is {}); {:.2} plans of the cut kept (VICTORY_PLAN_ONCE); the texture \
+         queue's lock left alone {:.0} times at table reads, {:.0} at slot records, {:.0} for stale slots (VICTORY_QUEUE_MARKS); \
+         {} texture passes cut short by the frame's cap so far (VICTORY_TEXSPK_PASS_MS)",
+        crate::cores::helper_cpus_now(),
+        woken[0] as f64 / frames,
+        woken[1] as f64 / frames,
+        if chain { "on" } else { "off" },
+        woken[2] as f64 / frames,
+        if apart { "on" } else { "off" },
+        if heap_sync_first() { "on" } else { "off" },
+        card_steps::plans_kept() as f64 / frames,
+        marks[0] as f64 / frames,
+        marks[1] as f64 / frames,
+        marks[2] as f64 / frames,
+        crate::draw::pass_capped(),
+    );
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
@@ -5611,6 +5671,8 @@ impl Host {
             return;
         }
         late_threads();
+        // A plan the cut keeps lives as long as this call (`VICTORY_PLAN_ONCE`).
+        let _plan = card_steps::PlanKept;
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             card_steps::cut_for(&runs)
@@ -5935,6 +5997,10 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // With [`heap_sync_first`]: the heaps' records begun now, beside the
+        // planning of steps done on the card and the look at flights.
+        let first_heaps = (late && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        let mut waited_for_flights = false;
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -5949,6 +6015,7 @@ impl Host {
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
+            waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -5966,7 +6033,22 @@ impl Host {
         // submission's one write-watch asking when that is made
         // ([`sync_after_ask`]).
         let late_sync = crate::watch::once() && sync_after_ask();
-        let mut heaps_synced = (!late_sync).then(crate::descriptor::begin_sync_heaps);
+        let mut heaps_synced = match first_heaps {
+            // Begun first ([`heap_sync_first`]), and no flight landed since.
+            Some(first) if !waited_for_flights => {
+                HEAP_SYNC_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                Some(first)
+            }
+            first => {
+                // Their landings wrote title memory after that round began:
+                // another, as before (the first is not waited for).
+                if let Some(first) = first {
+                    HEAP_SYNC_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                    std::mem::forget(first);
+                }
+                (!late_sync).then(crate::descriptor::begin_sync_heaps)
+            }
+        };
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -6002,6 +6084,9 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        // The helpers awake from here to the end (`VICTORY_PASSES_HOT`,
+        // `crate::shadow::hot`): their waking overlaps the asking.
+        let _hot = crate::shadow::hot();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -6033,7 +6118,7 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
-            if late_sync {
+            if late_sync && heaps_synced.is_none() {
                 heaps_synced = Some(crate::descriptor::begin_sync_heaps());
             }
             #[cfg(feature = "diagnostics")]
@@ -6257,6 +6342,8 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [lists];
+        // (Not awake while the card runs it.)
+        drop(_hot);
         submitting(2, runs.len());
         // Behind every submission handed over (`sender`).
         sender::drain();
@@ -8128,6 +8215,7 @@ fn split_line(frames: f64) {
         sends[3] as f64 / 1e6 / frames,
         if sender::on() { "on" } else { "off" },
     );
+    threads_line(frames);
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused, {:.2} ms of it, {:.0} more answered from the placeholder list); {:.0} questions \
