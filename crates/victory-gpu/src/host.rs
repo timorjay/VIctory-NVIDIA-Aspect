@@ -1459,14 +1459,15 @@ pub(crate) static ALLOCATORS_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::
 
 /// At a host list's reset (every submission of it has run): its allocator,
 /// made again if it is [`allocator_trim_ms`] old. The old one is retired,
-/// not dropped, in case a submission still names it.
-fn trim_allocator(allocator: &mut (ID3D12CommandAllocator, u64)) {
+/// not dropped, in case a submission still names it. Whether it was its
+/// time (the list's other kept memory is looked at then too).
+fn trim_allocator(allocator: &mut (ID3D12CommandAllocator, u64)) -> bool {
     let ms = allocator_trim_ms();
     let now = now_ms();
     if ms == 0 || now.saturating_sub(allocator.1) < ms {
-        return;
+        return false;
     }
-    let Some(host) = host() else { return };
+    let Some(host) = host() else { return false };
     // SAFETY: plain object creation.
     let made: windows::core::Result<ID3D12CommandAllocator> =
         unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
@@ -1479,7 +1480,12 @@ fn trim_allocator(allocator: &mut (ID3D12CommandAllocator, u64)) {
         // Kept, and tried again at the next reset.
         Err(_) => allocator.1 = now,
     }
+    true
 }
+
+/// Indirect-argument buffers let go by [`HostList::trim_indirect`] since the
+/// start, and their bytes.
+pub(crate) static INDIRECT_TRIMMED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A host list's indirect-work budget ([`HostList::budget`]): 256 bytes of
 /// a shared slab of memory the CPU maps. Each budget was a buffer of its
@@ -1605,6 +1611,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// The most bytes of `indirect_args` asked for since the last trim
+    /// ([`HostList::trim_indirect`]).
+    indirect_asked: std::sync::atomic::AtomicU64,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -4699,6 +4708,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                indirect_asked: std::sync::atomic::AtomicU64::new(0),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -6917,7 +6927,9 @@ impl HostList {
             }
         }
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        trim_allocator(&mut allocator);
+        if trim_allocator(&mut allocator) {
+            self.trim_indirect();
+        }
         // SAFETY: the list is not executing.
         let reset = unsafe {
             allocator
@@ -7701,6 +7713,7 @@ impl HostList {
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
+        self.indirect_asked.fetch_max(needed, Ordering::Relaxed);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
@@ -7722,6 +7735,27 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// At a reset where the allocator was made again ([`trim_allocator`],
+    /// every 30 s): the list's buffer for clamped indirect arguments goes if
+    /// its recordings since the last such reset asked for less than a
+    /// quarter of it, or none. It only ever doubled, to the largest batch
+    /// any recording of the list clamped, and pooled host lists record
+    /// whatever title list comes next: in time each held the largest one's
+    /// room, in the card's memory. The next execution makes one of the size
+    /// it needs. Called with every submission of the list run; the buffer is
+    /// retired, not dropped.
+    fn trim_indirect(&self) {
+        let asked = self.indirect_asked.swap(0, Ordering::Relaxed);
+        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(_, cap)| asked.saturating_mul(4) < *cap) {
+            if let Some((buffer, cap)) = slot.take() {
+                INDIRECT_TRIMMED[0].fetch_add(1, Ordering::Relaxed);
+                INDIRECT_TRIMMED[1].fetch_add(cap, Ordering::Relaxed);
+                retire_resource(buffer);
+            }
+        }
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
