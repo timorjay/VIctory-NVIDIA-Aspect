@@ -322,6 +322,18 @@ fn card_joins(shadow: &Arc<Shadow>) {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::downgrade(shadow), card.touched.clone()));
 }
 
+/// Whether a landed page's echo check reads title memory once
+/// ([`Shadow::take_landed`]; `VICTORY_ECHO_ONE_PASS=0`: into a buffer, then
+/// compared, as before; also by `VICTORY_AB`).
+fn echo_one_pass() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ECHO_ONE_PASS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ECHO_ONE_PASS").is_none_or(|v| v != "0"))
+}
+
 /// Whether [`card_dirty`] passes over the copies with nothing to go up by
 /// their mark alone (`VICTORY_CARD_DIRTY_FLAGS`, on; `=0`: each copy is made
 /// alive to be asked, as before). With every title buffer on the card that
@@ -4154,6 +4166,39 @@ impl Shadow {
                 if !noted {
                     self.copy(from, to);
                     continue;
+                }
+                // Whole pages in one pass where it can: each record of title
+                // memory read once, compared with the CPU side's and put
+                // over it where it differs ([`crate::safecopy::changed`]),
+                // where the page was first read into a buffer and then
+                // compared (list review RL-1). A page that is not whole, or
+                // not there, goes the way below.
+                let mut from = from;
+                if echo_one_pass() && crate::safecopy::on() {
+                    while from < to && from % KERNEL_PAGE == 0 && to - from >= KERNEL_PAGE {
+                        let next = from + KERNEL_PAGE;
+                        let mut bits = [0u64; KERNEL_PAGE / 32 / 64];
+                        // SAFETY: inside the mapping of the copy's CPU side,
+                        // which nothing else reads or writes there (as below);
+                        // title memory is read by the fault-safe copy.
+                        let there = unsafe {
+                            crate::safecopy::changed(from as *const u8, self.data.add(from - start), KERNEL_PAGE / 32, &mut bits)
+                        };
+                        if !there {
+                            break;
+                        }
+                        if bits.iter().any(|&b| b != 0) {
+                            ECHO[1].fetch_add(KERNEL_PAGE as u64, Ordering::Relaxed);
+                            self.changed(from - start, next - start);
+                            self.card_changed(from - start, next - start);
+                        } else {
+                            ECHO[0].fetch_add(KERNEL_PAGE as u64, Ordering::Relaxed);
+                        }
+                        from = next;
+                    }
+                    if from >= to {
+                        continue;
+                    }
                 }
                 title.resize(to - from, 0);
                 // (Pages that are not there read as zeros.)
