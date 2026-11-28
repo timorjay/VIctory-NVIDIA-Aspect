@@ -234,9 +234,13 @@ function Get-Quantile($values, [double]$q) {
     if ($sorted.Count -eq 0) { return $null }
     $sorted[[math]::Max(0, [math]::Ceiling($q * $sorted.Count) - 1)]
 }
-function Get-Count([string]$pattern) { @($lines | Where-Object { $_ -match $pattern }).Count }
+function Get-Count([string]$pattern, [switch]$CaseSensitive) {
+    if ($CaseSensitive) { @($lines | Where-Object { $_ -cmatch $pattern }).Count }
+    else { @($lines | Where-Object { $_ -match $pattern }).Count }
+}
 $counts = [ordered]@{
-    'errors' = Get-Count ' ERROR '
+    # (the log's level only: "(os error 32)" in an INFO line is not one)
+    'errors' = Get-Count ' ERROR ' -CaseSensitive
     'unhandled exceptions' = Get-Count 'unhandled exception'
     'panics' = Get-Count 'panicked'
     'device losses' = Get-Count 'DEVICE_REMOVED|DEVICE_HUNG|device (removed|lost)'
