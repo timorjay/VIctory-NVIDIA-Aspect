@@ -472,6 +472,14 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// The copy of a present to the back buffer went to the card as submission
+/// `number` (0: it was waited for), on this thread ([`behind`]'s frames
+/// ahead, `VICTORY_ASYNC_PRESENT`).
+#[cfg(windows)]
+pub(crate) fn present_flown(number: u64) {
+    behind::flown(number);
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {
@@ -892,6 +900,7 @@ extern "system" fn present(
     #[cfg(windows)]
     if !behind::on() {
         release_held(forces());
+        behind::present_alone();
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     // The room kept for render targets, and its line.
