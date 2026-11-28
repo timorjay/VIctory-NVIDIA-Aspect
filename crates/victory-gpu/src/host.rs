@@ -1480,6 +1480,85 @@ fn trim_allocator(allocator: &mut (ID3D12CommandAllocator, u64)) {
     }
 }
 
+/// A host list's indirect-work budget ([`HostList::budget`]): 256 bytes of
+/// a shared slab of memory the CPU maps. Each budget was a buffer of its
+/// own, and a committed buffer takes 64 KiB: some 600 of them, 37 MB, for
+/// 150 KB of words (the research report on trustno1-coder/VIctory-NVIDIA:
+/// its memory stack's `VICTORY_BUDGET_PACK`). `VICTORY_BUDGET_PACK=0`: a
+/// buffer each, as before.
+///
+/// Host lists all run on the one drawing queue, and a budget's slab is only
+/// ever written by the card one way per run (the copy at each list's close
+/// with [`card_budget`], else the clamp's atomics), each list its own 256
+/// bytes. A slot goes back to its slab when its list is dropped, after its
+/// runs, as its own buffer was freed then.
+struct BudgetSlot {
+    buffer: ID3D12Resource,
+    offset: u64,
+    /// The mapping of the slot's first byte.
+    data: usize,
+    /// Its slab in [`BUDGET_SLABS`] and its place there (`None`: a buffer
+    /// of its own).
+    slab: Option<(usize, u32)>,
+}
+
+/// Slots in a slab.
+const BUDGET_SLOTS: u32 = 256;
+/// A slot's bytes.
+const BUDGET_BYTES: u64 = 256;
+
+/// The budget slabs: buffer, mapping, free slots.
+static BUDGET_SLABS: Mutex<Vec<(ID3D12Resource, usize, Vec<u32>)>> = Mutex::new(Vec::new());
+
+// SAFETY: D3D12 objects are free-threaded; the mappings are persistent and
+// each slot is written by its own list only.
+unsafe impl Send for BudgetSlot {}
+// SAFETY: as above.
+unsafe impl Sync for BudgetSlot {}
+
+fn budget_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_none_or(|v| v != "0"))
+}
+
+impl BudgetSlot {
+    /// A free slot, from a slab with one or a new slab.
+    fn take() -> Option<BudgetSlot> {
+        let host = host()?;
+        if !budget_pack() {
+            let (buffer, data) = host.shared_buffer(BUDGET_BYTES)?;
+            return Some(BudgetSlot { buffer, offset: 0, data: data as usize, slab: None });
+        }
+        let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match slabs.iter().position(|(_, _, free)| !free.is_empty()) {
+            Some(at) => at,
+            None => {
+                let (buffer, data) = host.shared_buffer(u64::from(BUDGET_SLOTS) * BUDGET_BYTES)?;
+                name(&buffer, || "indirect budgets".to_owned());
+                slabs.push((buffer, data as usize, (0..BUDGET_SLOTS).rev().collect()));
+                slabs.len() - 1
+            }
+        };
+        let (buffer, data, free) = &mut slabs[at];
+        let place = free.pop()?;
+        let offset = u64::from(place) * BUDGET_BYTES;
+        let slot = *data + offset as usize;
+        // SAFETY: the slot's bytes of a live mapping, which no list uses now
+        // (its last one was dropped after its runs).
+        unsafe { std::ptr::write_bytes(slot as *mut u8, 0, BUDGET_BYTES as usize) };
+        Some(BudgetSlot { buffer: buffer.clone(), offset, data: slot, slab: Some((at, place)) })
+    }
+}
+
+impl Drop for BudgetSlot {
+    fn drop(&mut self) {
+        if let Some((at, place)) = self.slab {
+            // The next list zeroes the words before its first use.
+            BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner())[at].2.push(place);
+        }
+    }
+}
+
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
@@ -1515,8 +1594,9 @@ pub(crate) struct HostList {
     indirects: indirects::Shared,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// it what the clamp notes about mesh records. In memory the CPU maps:
+    /// 256 bytes of a shared slab ([`BudgetSlot`]).
+    budget: OnceLock<Option<BudgetSlot>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -7506,18 +7586,13 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        let slot = self.budget.get_or_init(BudgetSlot::take).as_ref()?;
+        let (buffer, data) = (&slot.buffer, slot.data);
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
+            let at = data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
@@ -7543,7 +7618,10 @@ impl HostList {
             }
         }
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(match card {
+            Some(card) => unsafe { card.GetGPUVirtualAddress() },
+            None => unsafe { buffer.GetGPUVirtualAddress() + slot.offset },
+        })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -7595,11 +7673,10 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let (Some(Some(card)), Some(Some(slot))) = (self.card_budget.get(), self.budget.get()) else {
             return;
         };
+        let (mapped, at) = (&slot.buffer, slot.offset);
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -7608,7 +7685,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, at + 4, card, 4, 16);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
