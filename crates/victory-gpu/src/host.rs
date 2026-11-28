@@ -149,6 +149,20 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
+/// The console window's title: what the runtime is doing, for whoever
+/// watches the window (making the host device; then, every 5 s with the
+/// frame line, the frame rate and the pipelines still being made).
+/// `VICTORY_CONSOLE_TITLE=0` leaves the title alone.
+pub(crate) fn console_title(text: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CONSOLE_TITLE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated string that lives through the call.
+    unsafe { windows_sys::Win32::System::Console::SetConsoleTitleW(wide.as_ptr()) };
+}
+
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -905,6 +919,7 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         tracing::info!(allocator = crate::heap::name(), "the runtime's heap");
+        console_title("victory: making the host device");
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
@@ -8952,6 +8967,11 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
+                let making = crate::pipeline::making();
+                console_title(&format!(
+                    "victory: {fps:.1} fps, {ms:.1} ms a frame, {draws:.0} draws{}",
+                    if making > 0 { format!(", {making} pipelines being made") } else { String::new() }
+                ));
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
