@@ -361,6 +361,13 @@ thread_local! {
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
+    // A range in a placeholder reservation (views or holes, never watched):
+    // the kernel would refuse it.
+    if in_placeholder(first * PAGE, last * PAGE) {
+        #[cfg(feature = "diagnostics")]
+        tally(14, 1);
+        return None;
+    }
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
@@ -1249,9 +1256,62 @@ fn placeholder(block: usize) -> bool {
     status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
 }
 
+/// The title's placeholder reservations (`victory-hle` xmem's 64 KiB-page
+/// reservations): start to end. Inside one there are only views of physical
+/// pages and holes, never memory the kernel watches, so asking the kernel
+/// what was written there is always refused: 350 such askings a frame, about
+/// 1 ms of the submitting thread's (list items C6 and the review's H-1). An
+/// entry goes at any free of or allocation in its range (dropping one only
+/// costs the asking again).
+static PLACEHOLDERS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// Whether [`PLACEHOLDERS`] answers for the kernel
+/// (`VICTORY_PLACEHOLDER_LIST=0`: the kernel is asked, as before).
+/// Diagnostics: `VICTORY_AB=<s>,VICTORY_PLACEHOLDER_LIST`.
+fn placeholder_list() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PLACEHOLDER_LIST") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACEHOLDER_LIST").is_none_or(|v| v != "0"))
+}
+
+/// Whether `[start, end)` lies wholly in one placeholder reservation.
+fn in_placeholder(start: usize, end: usize) -> bool {
+    if !placeholder_list() {
+        return false;
+    }
+    let list = PLACEHOLDERS.read().unwrap_or_else(|e| e.into_inner());
+    list.range(..=start).next_back().is_some_and(|(_, &e)| end <= e)
+}
+
+/// The runtime reserved `[at, at + len)` for the title as a placeholder.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut list = PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner());
+    forget_placeholders(&mut list, at, len);
+    list.insert(at, at.saturating_add(len));
+}
+
+/// Drops the placeholder reservations that overlap `[at, at + len)` (`len` 0:
+/// the one that holds `at`).
+fn forget_placeholders(list: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
+    let end = at.saturating_add(len.max(1));
+    let gone: Vec<usize> = list.range(..end).filter(|&(_, &e)| e > at).map(|(&s, _)| s).collect();
+    for s in gone {
+        list.remove(&s);
+    }
+}
+
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    if len != 0 && PLACEHOLDERS.read().unwrap_or_else(|e| e.into_inner()).range(..at.saturating_add(len)).next_back().is_some_and(|(_, &e)| e > at) {
+        forget_placeholders(&mut PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner()), at, len);
+    }
     if len == 0 || !known_holes() {
         return;
     }
@@ -1324,9 +1384,10 @@ fn published(start: usize, end: usize) -> bool {
 /// opened by ourselves; nanoseconds waiting for the guards' lock and
 /// nanoseconds of changing protections (all threads); questions to Windows
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
-/// 4 KiB pages they found written; nanoseconds in the refused ones.
+/// 4 KiB pages they found written; nanoseconds in the refused ones; askings
+/// answered as refused from the list of placeholder reservations.
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+static ASKS: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
 
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
@@ -1335,7 +1396,7 @@ fn tally(what: usize, n: u64) {
 
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 14] {
+pub(crate) fn asks() -> [u64; 15] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -2660,6 +2721,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    forget_placeholders(&mut PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner()), at, len);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];

@@ -180,6 +180,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // Views and holes only: the GPU side need not ask the kernel what was
+    // written there (it would refuse).
+    if !at.is_null() && placeholder {
+        victory_gpu::title_memory_placeholder(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
