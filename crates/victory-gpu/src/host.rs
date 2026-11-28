@@ -5917,6 +5917,9 @@ impl Host {
         batch.flush();
         batch.last_joined();
         crate::watch::ask_once_end();
+        // (`VICTORY_ASK_AHEAD_NEXT`: its ranges asked about again on a thread
+        // of its own, for the next submission.)
+        crate::watch::ask_next(&batch.ranges);
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
@@ -8327,10 +8330,12 @@ const JOIN_END: usize = 4;
 #[cfg(feature = "diagnostics")]
 fn one_join_line(frames: f64) {
     let j: Vec<f64> = JOINS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let n = crate::watch::next_asks();
     tracing::info!(
         "refreshes handed to helpers per frame: {:.1} pieces of work, waited for {:.1} times before title writes, {:.1} before \
          shaders were given a copy, {:.1} before another refresh of a copy, {:.1} at the end of the steps ({:.1} of the waits \
-         found them done), {:.2} ms waiting (VICTORY_ONE_JOIN is {})",
+         found them done), {:.2} ms waiting (VICTORY_ONE_JOIN is {}); asked ahead for the next submission {:.1} times, {:.0} \
+         kernel askings, {:.0} pages of 4 KiB found written, {:.2} ms on its thread (VICTORY_ASK_AHEAD_NEXT is {})",
         j[0],
         j[JOIN_TITLE],
         j[JOIN_SHADERS],
@@ -8339,6 +8344,11 @@ fn one_join_line(frames: f64) {
         j[5],
         j[6] / 1e6,
         if one_join() { "on" } else { "off" },
+        n[0] as f64 / frames,
+        n[1] as f64 / frames,
+        n[2] as f64 / frames,
+        n[3] as f64 / 1e6 / frames,
+        if crate::watch::ask_next_said() { "on" } else { "off" },
     );
 }
 
