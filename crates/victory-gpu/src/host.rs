@@ -1405,6 +1405,11 @@ type Note = (String, Option<(u64, u64)>);
 
 type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
 
+/// The entries a host list's tables keep room for over a reset
+/// ([`HostList::reset`]): more than most recordings name, so that those
+/// grow nothing again; a table grown past it gives the rest back.
+const RESET_ROOM: usize = 1024;
+
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
 /// in submission order, so a list cannot know which side an earlier list
@@ -6525,8 +6530,20 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Emptied, keeping room for [`RESET_ROOM`] entries: a list that once
+        // named thousands of textures kept a table that size through every
+        // later recording, and pooled host lists record any title list, so
+        // in time most kept the largest one's.
+        {
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            states.clear();
+            states.shrink_to(RESET_ROOM);
+        }
+        {
+            let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            twins.clear();
+            twins.shrink_to(RESET_ROOM);
+        }
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
