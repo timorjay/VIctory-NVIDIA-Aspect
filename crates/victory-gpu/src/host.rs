@@ -2815,6 +2815,8 @@ struct Deferred {
     placed: place::Snapshots,
     /// Table constant views shown on host copies (`VICTORY_DIRECT_CONSTANTS`).
     direct: direct::Directs,
+    /// Constant buffers the card may read in title memory (`VICTORY_UMA`).
+    uma: uma::Slots,
 }
 
 impl Deferred {
@@ -4406,6 +4408,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
+mod uma;
 pub(crate) mod warm;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -6437,12 +6440,14 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         };
+        let mut fills = uma::Fills::begin(*submitted);
         for list in runs {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)), &mut fills);
             if !beside {
                 put(list);
             }
         }
+        fills.end();
         // With `VICTORY_ONE_JOIN` the last fills and refreshes are handed to
         // the helpers, and everything handed over since the steps began is
         // waited for once, here: the snapshots, the card copies and the lists
@@ -7772,11 +7777,17 @@ impl HostList {
     }
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
-    /// title heap's address, and the slot) shows.
-    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
+    /// title heap's address, and the slot) shows, as `scratch` (its buffer
+    /// and the slot's GPU address) says.
+    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32), scratch: (&ID3D12Resource, u64)) {
+        let mut deferred = self.deferred();
+        deferred
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+        // (`VICTORY_UMA`: the slot may show title memory at submission.)
+        if uma::on() {
+            deferred.uma.note(dst as usize, scratch);
+        }
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
@@ -8197,7 +8208,7 @@ impl HostList {
     /// lists of a submission, through many ranges). Copies and fills that
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]).
-    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
+    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool, fills: &mut uma::Fills) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -8213,6 +8224,8 @@ impl HostList {
         let clock = |chain: &mut Option<std::time::Instant>| {
             if trim { *chain.get_or_insert_with(std::time::Instant::now) } else { std::time::Instant::now() }
         };
+        // (Out of the steps' lock for the loop, put back after it.)
+        let mut slots = std::mem::take(&mut self.deferred().uma);
         for (i, step) in self.deferred().copies.iter().enumerate() {
             // A step that is not timed ends the timed ones before it, before
             // its own work.
@@ -8235,6 +8248,7 @@ impl HostList {
                     batch.fill();
                     batch.title_written_at(dst, len);
                     merge::title_writing(dst, len);
+                    fills.writing(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::kept() && crate::descriptor::in_shader_heap(dst, len) {
@@ -8250,10 +8264,14 @@ impl HostList {
                     }
                     (started, len)
                 }
-                &Step::Fill(dst, src, len, _) => {
+                &Step::Fill(dst, src, len, ref to) => {
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
+                    }
+                    // Read by the card in title memory (`VICTORY_UMA`).
+                    if fills.bind(&mut slots, dst, src, len, to) {
+                        continue;
                     }
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
@@ -8274,6 +8292,7 @@ impl HostList {
                     if free {
                         batch.title_written();
                         merge::placed_writing(p.dst, p.len);
+                        fills.writing(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8296,6 +8315,7 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                         merge::title_writing(0, usize::MAX);
+                        fills.writing(0, usize::MAX);
                         // (It may write anywhere, a heap's records too.)
                         if crate::heap_marks::kept() {
                             crate::heap_marks::prep_wrote();
@@ -8363,6 +8383,7 @@ impl HostList {
         if let Some(began) = chain {
             us += began.elapsed();
         }
+        self.deferred().uma = slots;
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -8622,6 +8643,7 @@ fn split_line(frames: f64) {
     crate::launch::line(frames);
     crate::texture::card::line(frames);
     merge::line(frames);
+    crate::inplace::pool::line(frames);
     place::snapshot_line(frames);
     direct::frame_line(frames);
     memory_stack_line();

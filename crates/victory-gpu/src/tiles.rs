@@ -138,6 +138,21 @@ struct Heap {
 unsafe impl Send for Heap {}
 
 impl Heap {
+    /// A heap the tiles may be mapped to: only one of the card's own
+    /// memory. A heap opened over title memory (`crate::inplace`, the
+    /// committed slabs of `VICTORY_UMA_POOL`) is a custom heap in the PC's
+    /// memory, and handing such a heap to `UpdateTileMappings` removes the
+    /// device (the in-place probe, and stellarr-studio/kelvaroq patch 0063's
+    /// on a card). Checked once, before any tile of it is given out.
+    fn admit(heap: ID3D12Heap) -> Option<Heap> {
+        // SAFETY: a plain query of a live heap.
+        if unsafe { heap.GetDesc() }.Properties.Type != D3D12_HEAP_TYPE_DEFAULT {
+            tracing::warn!("a heap that is not of the card's own memory was offered for texture tiles: refused");
+            return None;
+        }
+        Some(Heap { heap, free: vec![(0, HEAP_TILES)] })
+    }
+
     fn free_tiles(&self) -> u32 {
         self.free.iter().map(|run| run.1).sum()
     }
@@ -175,10 +190,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
                 return None;
             }
-            let fresh = Heap {
-                heap: made?,
-                free: vec![(0, HEAP_TILES)],
-            };
+            let fresh = Heap::admit(made?)?;
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
                 Some(index) => {

@@ -48,6 +48,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 use windows_sys::Win32::System::Memory as mem;
 
+pub(crate) mod pool;
+pub use pool::{PoolCommit, uma_pool, uma_pool_reserved_slab};
+
 /// The unit heaps and placed buffers are cut on, and the console's page.
 const K64: usize = 64 << 10;
 /// The host's write watching (not in windows-sys' memory module).
@@ -184,6 +187,9 @@ pub(crate) struct Source {
     pub(crate) gpu: u64,
     pub(crate) bias: u64,
     view: usize,
+    /// With [`pool::uma_pool`]: the further views of ours that continue
+    /// `view` side by side, each of another slab ([`side_by_side`]).
+    more: Vec<usize>,
     bytes: u64,
 }
 
@@ -199,13 +205,13 @@ impl Drop for Source {
         self.buffer = None;
         self.heap = None;
         MERGE_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
-        if self.view != 0 {
+        for view in std::iter::once(self.view).chain(self.more.iter().copied()).filter(|&view| view != 0) {
             // SAFETY: a view of ours, which only this names.
-            let unmapped = unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view as *mut c_void }) } != 0;
+            let unmapped = unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void }) } != 0;
             if !unmapped {
                 // The runtime may hold the heap a little longer: tried
                 // again at the next opening or letting go.
-                UNMAP_LATER.lock().unwrap_or_else(|e| e.into_inner()).push(self.view);
+                UNMAP_LATER.lock().unwrap_or_else(|e| e.into_inner()).push(view);
             }
         }
         unmap_later();
@@ -231,6 +237,15 @@ fn unmap_later() {
 /// title cannot protect, decommit or free those pages while it is open; the
 /// write watch still works there, the guards would not). `Err` says why not.
 ///
+/// With the page pool in slabs ([`pool::uma_pool`]) a run of the title's
+/// views can go on from one slab into the next, which makes it views of more
+/// than one place here: the copy would stay the CPU's for good (the title's
+/// heap of 174 MB is one run, and cannot lie in one slab of 64 MiB). Such
+/// memory, when every piece is of a committed slab, is opened through views
+/// of ours of each piece side by side in one placeholder ([`side_by_side`]),
+/// if this PC's driver opens such a range as one part and the card reads
+/// each view's bytes through it ([`side_by_side_reads`], tried once).
+///
 /// `start` must be a multiple of 4 (the merge reads words). The caller holds
 /// `crate::watch::title_memory_reading`, so the views do not change meanwhile.
 pub(crate) fn open_source(device: &ID3D12Device, start: u64, len: u64, private: bool) -> Result<Source, &'static str> {
@@ -243,6 +258,7 @@ pub(crate) fn open_source(device: &ID3D12Device, start: u64, len: u64, private: 
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + MERGE_BYTES.load(Ordering::Relaxed) + bytes > most() {
         return Err("over VICTORY_INPLACE_MB");
     }
+    let mut more = Vec::new();
     let (opened, view) = match cover(at as usize, bytes as usize) {
         Cover::Run(section, offset) if offset.is_multiple_of(K64 as u64) => {
             // SAFETY: the section of a view the title has (the caller keeps
@@ -274,11 +290,38 @@ pub(crate) fn open_source(device: &ID3D12Device, start: u64, len: u64, private: 
             (open(device, From::Part(at as usize, bytes as usize)).map_err(|_| "refused by the host")?, 0)
         }
         Cover::None => return Err("private memory (VICTORY_CARD_MERGE=2 opens it)"),
+        Cover::Scattered if pool::uma_pool() => {
+            let pieces = slab_pieces(at as usize, bytes as usize).ok_or("view memory that is not one run of committed slabs")?;
+            // (Not a view the runtime keeps in its books alone.)
+            if !crate::watch::soft_runs(at as usize, bytes as usize).is_empty() {
+                return Err("views kept in the books alone");
+            }
+            if !side_by_side_reads(device) {
+                return Err("slabs side by side are not opened as one by this driver");
+            }
+            // SAFETY: sections of views the title has (the caller keeps the
+            // views as they are); each piece lies inside its section.
+            let (base, views) = unsafe { side_by_side(&pieces) }.ok_or("no views of ours of the slabs side by side")?;
+            if !committed(base, bytes as usize) {
+                unmap_all(&views);
+                return Err("pages of the slabs are not committed");
+            }
+            match open(device, From::Part(base, bytes as usize)) {
+                Ok(heap) => {
+                    more = views[1..].to_vec();
+                    (heap, base)
+                }
+                Err(_) => {
+                    unmap_all(&views);
+                    return Err("slabs side by side refused by the host");
+                }
+            }
+        }
         _ => return Err("view memory that is not one run of a section"),
     };
     MERGE_BYTES.fetch_add(bytes, Ordering::Relaxed);
-    // (From here a refusal lets the heap and the view go in `drop`.)
-    let mut source = Source { buffer: None, heap: Some(opened), gpu: 0, bias: start - at, view, bytes };
+    // (From here a refusal lets the heap and the views go in `drop`.)
+    let mut source = Source { buffer: None, heap: Some(opened), gpu: 0, bias: start - at, view, more, bytes };
     let buffer = place(device, source.heap.as_ref().ok_or("no heap")?, 0, bytes).map_err(|_| "no buffer placed in the heap")?;
     // SAFETY: a live buffer.
     source.gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -306,6 +349,155 @@ fn committed(at: usize, len: usize) -> bool {
         here = (info.BaseAddress as usize).saturating_add(info.RegionSize);
     }
     true
+}
+
+/// The pieces of `[at, at + len)` as the title's views show them, when they
+/// leave no hole and each is of a committed section at a 64 KiB offset:
+/// (section, offset, bytes), pieces of one section that continue each other
+/// joined. `None` otherwise.
+fn slab_pieces(at: usize, len: usize) -> Option<Vec<(usize, u64, usize)>> {
+    let v = views();
+    let end = at.checked_add(len)?;
+    let (&first, &view) = v.views.range(..=at).next_back().filter(|(base, view)| **base + view.0 > at)?;
+    let mut pieces: Vec<(usize, u64, usize)> = Vec::new();
+    let (mut base, mut view, mut here) = (first, view, at);
+    loop {
+        let (bytes, section, offset) = view;
+        let to = end.min(base + bytes);
+        let &(_, _, committed) = v.sections.iter().find(|s| s.0 == section)?;
+        let from = offset + (here - base) as u64;
+        if !committed || !from.is_multiple_of(K64 as u64) {
+            return None;
+        }
+        match pieces.last_mut() {
+            Some(last) if last.0 == section && last.1 + last.2 as u64 == from => last.2 += to - here,
+            _ => pieces.push((section, from, to - here)),
+        }
+        here = to;
+        if here >= end {
+            return Some(pieces);
+        }
+        (base, view) = (here, *v.views.get(&here)?);
+    }
+}
+
+/// Lets go of views of ours that nothing is opened on.
+fn unmap_all(views: &[usize]) {
+    for &view in views {
+        // SAFETY: our own views.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void }) };
+    }
+}
+
+/// Views of ours of `pieces` (section, offset, bytes: multiples of 64 KiB)
+/// side by side, in one placeholder cut for them: the first one's address
+/// and every view, in order (unmapping one frees its addresses). `None` if
+/// the host refused, with nothing left behind.
+///
+/// # Safety
+/// Each section is a live handle and each piece lies inside it.
+unsafe fn side_by_side(pieces: &[(usize, u64, usize)]) -> Option<(usize, Vec<usize>)> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let total: usize = pieces.iter().map(|p| p.2).sum();
+    // SAFETY (the whole function): the caller's sections; the placeholder is
+    // ours, cut and filled here only.
+    unsafe {
+        let process = GetCurrentProcess();
+        let base = mem::VirtualAlloc2(process, std::ptr::null(), total, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0) as usize;
+        if base == 0 {
+            return None;
+        }
+        let mut views: Vec<usize> = Vec::with_capacity(pieces.len());
+        let mut at = base;
+        for (i, &(section, offset, bytes)) in pieces.iter().enumerate() {
+            let last = i + 1 == pieces.len();
+            let cut = last || mem::VirtualFree(at as *mut c_void, bytes, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) != 0;
+            let view = if cut {
+                mem::MapViewOfFile3(section as _, process, at as *const c_void, offset, bytes, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0).Value
+                    as usize
+            } else {
+                0
+            };
+            if view != at {
+                unmap_all(&views);
+                // What is left: this piece's placeholder and, if it was cut
+                // off, the rest's.
+                mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE);
+                if cut && !last {
+                    mem::VirtualFree((at + bytes) as *mut c_void, 0, mem::MEM_RELEASE);
+                }
+                return None;
+            }
+            views.push(view);
+            at += bytes;
+        }
+        Some((base, views))
+    }
+}
+
+/// Whether this PC's driver opens views of two committed sections side by
+/// side as one part (`OpenExistingHeapFromAddress1`) and the card reads each
+/// view's own bytes through a buffer placed over it ([`side_by_side`]):
+/// tried once, on sections of our own, and said in the log. Nothing in the
+/// documentation says a part may span views; refused or wrong, copies over
+/// two slabs stay the CPU's.
+pub(crate) fn side_by_side_reads(device: &ID3D12Device) -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        let (ok, line) = try_side_by_side(device);
+        tracing::info!("in place: {line}");
+        ok
+    })
+}
+
+/// [`side_by_side_reads`]' trial: whether it holds, and the line saying so.
+fn try_side_by_side(device: &ID3D12Device) -> (bool, String) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    let mut rig = match Rig::new(device) {
+        Ok(rig) => rig,
+        Err(e) => return (false, format!("slabs side by side: no queue of its own ({e})")),
+    };
+    // SAFETY: sections and views of our own, made and let go here.
+    unsafe {
+        let make = || mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, (2 * K64) as u32, std::ptr::null());
+        let sections = [make(), make()];
+        let mut said = "slabs side by side: no sections to try with".to_owned();
+        let mut ok = false;
+        if !sections.iter().any(|s| s.is_null()) {
+            // Each section's second page, side by side.
+            let pieces = [(sections[0] as usize, K64 as u64, K64), (sections[1] as usize, K64 as u64, K64)];
+            if let Some((base, views)) = side_by_side(&pieces) {
+                fill(base as *mut u8, K64, 11);
+                fill((base + K64) as *mut u8, K64, 97);
+                let expected = std::slice::from_raw_parts(base as *const u8, 2 * K64).to_vec();
+                let opened = open(device, From::Part(base, 2 * K64));
+                let placed = opened.as_ref().ok().map(|heap| place(device, heap, 0, 2 * K64 as u64));
+                let read = match &placed {
+                    Some(Ok(buffer)) => rig.fetch(buffer, 0, 2 * K64).map(|got| got == expected),
+                    Some(Err(e)) => Err(e.clone()),
+                    None => Ok(false),
+                };
+                ok = matches!(read, Ok(true));
+                said = format!(
+                    "slabs side by side (views of two committed sections in one placeholder) opened as one part: {}; a buffer placed: {}; the card reads both \
+                     views' bytes: {} (so copies in the card's memory over two slabs are {}merged on the card)",
+                    hr(&opened),
+                    placed.as_ref().map_or("-".to_owned(), hr),
+                    match &read {
+                        Ok(same) => same.to_string(),
+                        Err(e) => format!("failed ({e})"),
+                    },
+                    if ok { "" } else { "not " }
+                );
+                drop((placed, opened));
+                unmap_all(&views);
+            }
+        }
+        for section in sections.into_iter().filter(|s| !s.is_null()) {
+            CloseHandle(section);
+        }
+        (ok, said)
+    }
 }
 
 /// What [`place_for`] gave is gone.
@@ -446,6 +638,9 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
+    // (Under the table's lock: a slab is opened by its handle's number only
+    // while the table says it is this section's, `pool::resolve_memo`.)
+    pool::registered(section);
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
@@ -458,6 +653,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        // Not opened as a heap from here on; the runtime's part of a
+        // committed slab's charge goes (heaps opened on it keep theirs).
+        pool::closed(section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -474,6 +672,7 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
+        pool::changed();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
@@ -499,6 +698,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    if !gone.is_empty() {
+        pool::changed();
+    }
     for base in gone {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
@@ -1003,6 +1205,8 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     unsafe {
         private(&mut p, &mut rig);
         section(&mut p, &mut rig);
+        // What a copy over two slabs of `VICTORY_UMA_POOL` needs.
+        p.lines.push(try_side_by_side(device).1);
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
@@ -1384,6 +1588,80 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
     lines
 }
 
+/// With [`probe_level`] 2 and the page pool in committed slabs
+/// (`VICTORY_UMA_POOL`): one slab the title shows is opened for a moment as
+/// a heap (`OpenExistingHeapFromFileMapping`), as `pool::resolve_memo` opens
+/// them, timed, with the working set and the card's account of the memory it
+/// shares before and after (Kelvaroq's card: 4.1 ms for 64 MiB, its full size
+/// added to the working set and charged to the shared memory), and 64 KiB the
+/// title shows read by the card and compared with what the CPU reads there.
+fn real_slab() -> Vec<String> {
+    let Some(host) = crate::host::host() else {
+        return Vec::new();
+    };
+    if !pool::uma_pool() {
+        return vec!["the title's slabs: VICTORY_UMA_POOL is off (the page pool is one reserved section)".to_owned()];
+    }
+    let shared = || host.video_memory().map_or(0, |m| m[3] >> 20);
+    let _reading = crate::watch::title_memory_reading();
+    // A page the title shows, in a committed slab, not in the books alone
+    // (asked out of the views' lock).
+    let candidates: Vec<(usize, usize, u64, u64)> = {
+        let v = views();
+        v.views
+            .iter()
+            .filter_map(|(&at, &(bytes, section, offset))| {
+                let &(_, size, committed) = v.sections.iter().find(|s| s.0 == section)?;
+                (committed && bytes >= K64 && offset.is_multiple_of(K64 as u64)).then_some((at, section, offset, size))
+            })
+            .take(64)
+            .collect()
+    };
+    let found = candidates.into_iter().find(|c| crate::watch::soft_runs(c.0, K64).is_empty());
+    let Some((at, section, offset, size)) = found else {
+        return vec!["the title's slabs: no page it shows in a committed slab".to_owned()];
+    };
+    let Some(own) = pool::duplicate(section) else {
+        return vec!["the title's slabs: no handle of ours".to_owned()];
+    };
+    let (set, account, started) = (working_set_mb(), shared(), std::time::Instant::now());
+    let opened = open(&host.device, From::Section(own));
+    let took = started.elapsed().as_secs_f64() * 1000.0;
+    let (set_opened, account_opened) = (working_set_mb(), shared());
+    let mut lines = vec![format!(
+        "the title's slab of {} MiB: {}; opened in {took:.1} ms; working set {set} -> {set_opened} MB; shared with the card {account} -> {account_opened} MB",
+        size >> 20,
+        hr(&opened)
+    )];
+    if let Ok(heap) = &opened {
+        let placed = place(&host.device, heap, 0, size);
+        lines.push(format!("  a buffer placed over all of it: {}", hr(&placed)));
+        if let (Ok(buffer), Ok(mut rig)) = (&placed, Rig::new(&host.device)) {
+            let mut before = vec![0u8; K64];
+            crate::host::copy_mapped(before.as_mut_ptr(), at as *const u8, K64, false);
+            let got = rig.fetch(buffer, offset, K64);
+            let mut after = vec![0u8; K64];
+            crate::host::copy_mapped(after.as_mut_ptr(), at as *const u8, K64, false);
+            match got {
+                Ok(got) => {
+                    let equal = (0..K64).filter(|&i| got[i] == before[i] || got[i] == after[i]).count();
+                    lines.push(format!(
+                        "  the card read 64 KiB the title shows at {at:#x} through the slab: {equal} of {K64} equal to what the CPU read just before or just after; \
+                         working set {} MB, shared with the card {} MB",
+                        working_set_mb(),
+                        shared()
+                    ));
+                }
+                Err(e) => lines.push(format!("  the card's read failed: {e}")),
+            }
+        }
+    }
+    drop(opened);
+    // SAFETY: our own copy of the handle.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(own as _) };
+    lines
+}
+
 /// Called once a second by the thread that submits, before a submission
 /// (`host::sweep`): with [`probe_level`], the probe at the first call, the
 /// census (on a thread of its own: it asks Windows about every copy) 30
@@ -1427,7 +1705,7 @@ pub(crate) fn tick() {
                 tracing::info!("in place {line}");
             }
             if which == 0 && probe_level() >= 2 {
-                for line in real_part(&spans) {
+                for line in real_part(&spans).into_iter().chain(real_slab()) {
                     tracing::info!("in place probe: {line}");
                 }
             }
@@ -1438,6 +1716,35 @@ pub(crate) fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run over the seam of two committed slabs is two pieces, joined
+    /// where one slab's views continue each other; a hole, a reserved
+    /// section or an offset off a page is none.
+    #[test]
+    fn a_run_over_two_slabs_is_two_pieces() {
+        let at = 0x7ff2_0000_0000_usize;
+        let (left, right, reserved) = (0x7101, 0x7102, 0x7103);
+        super::title_memory_section(left, 64 * K64 as u64, true);
+        super::title_memory_section(right, 64 * K64 as u64, true);
+        super::title_memory_section(reserved, 64 * K64 as u64, false);
+        // Pages 62 and 63 of the left slab in two views, then 0..3 of the right.
+        super::title_memory_view(at, K64, left, 62 * K64 as u64);
+        super::title_memory_view(at + K64, K64, left, 63 * K64 as u64);
+        super::title_memory_view(at + 2 * K64, 3 * K64, right, 0);
+        assert_eq!(cover(at, 5 * K64), Cover::Scattered);
+        assert_eq!(
+            slab_pieces(at, 5 * K64),
+            Some(vec![(left, 62 * K64 as u64, 2 * K64), (right, 0, 3 * K64)])
+        );
+        assert_eq!(slab_pieces(at + K64, 2 * K64), Some(vec![(left, 63 * K64 as u64, K64), (right, 0, K64)]));
+        assert_eq!(slab_pieces(at, 6 * K64), None, "a hole after the views");
+        super::title_memory_view(at + 5 * K64, K64, reserved, 0);
+        assert_eq!(slab_pieces(at, 6 * K64), None, "a reserved section");
+        views_gone(at, 6 * K64);
+        for section in [left, right, reserved] {
+            super::title_memory_section_gone(section);
+        }
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
