@@ -2483,6 +2483,12 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
 /// once, before the submit (`rsx::dma_manager::sync`, VKGSRender.cpp
 /// `close_and_submit_command_buffer`); research 2026-11-28,
 /// `docs/cpu-research/16-emulator-mirrors.md` design 1.
+///
+/// An item may spread work of its own ([`wide_each`] inside it: `take_all`'s
+/// pieces, a texture's bands with `VICTORY_TEXTURE_PIECES`), on a helper or on
+/// the thread that finishes: that inner call is joined as always, and with
+/// [`own_only`] its caller takes only that call's jobs, never another item
+/// of this one (the texture bands need that, and are off without it).
 pub(crate) struct Begun {
     spread: Option<Spread>,
     ends: Arc<AtomicU64>,
