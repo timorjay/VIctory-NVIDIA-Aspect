@@ -401,8 +401,8 @@ What is known to be wrong:
 Set your paths in the local `victory.toml` before launching.
 
 ```powershell
-git clone https://github.com/rorodev6/victory-nvidia-megafork.git
-Set-Location victory-nvidia-megafork
+git clone https://github.com/Aspect12/VIctory-NVIDIA-Aspect.git
+Set-Location VIctory-NVIDIA-Aspect
 Copy-Item .\victory.example.toml .\victory.toml
 ```
 
