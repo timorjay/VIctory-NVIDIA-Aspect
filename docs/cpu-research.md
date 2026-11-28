@@ -98,9 +98,11 @@ the port tracker's site. Each report marks which claims it read in code, read on
 
 ## Candidates, by expected submitting-thread ms
 
-"Expected" is an estimate for this tree. "Measured" is the other project's own number, on its own PC.
+"Expected" is an estimate for this tree. "Measured" is the other project's own number, on its own PC. The last
+column says what the first round did; the second round implemented the rest behind switches (see
+[cpu-switches.md](cpu-switches.md)).
 
-| Change | Expected | Measured elsewhere | Picture risk | On `CPU-WORK` |
+| Change | Expected | Measured elsewhere | Picture risk | First round |
 |---|---|---|---|---|
 | Helper priority level 2 (`VICTORY_HELPER_PRIORITY`) | 1.5-3.5 ms | refreshes 23.1 -> 17.6 ms, 8.6 -> 9.6 fps (upstream 80c70b7, i5-12400F) | none | switchable in-run, off |
 | Caller runs only its own jobs; caller-only spin; items from both ends, textures largest first; probe before waking helpers | 2-5 ms together | Blueyes fm14: 7.6 ms waiting; VIctory-lap 11.3/8.9 ms in front refreshes; Kemerd 38-40 flushes at 0.27 ms; El1xr +1.4 fps for the spin | none | yes (own jobs and the order on; the rest off) |
@@ -124,22 +126,32 @@ rehash interval that grows to 1 s, xenia-canary's one-frame-late readback, the t
 
 ## What `CPU-WORK` changes
 
-| Commit | Change | Switch (default) |
-|---|---|---|
-| `a2c6922` | A caller of the helper pool runs only its own jobs; the join waits on a counter of its own; new frame line "the submitting thread's work spread over helpers" (calls, ms waited after its own part, longest wait, others' jobs run, calls done alone) | `VICTORY_WIDE_OWN` (**on**; 0: as before) |
-|  | `wide_each`'s caller does items alone for a while before waking anyone | `VICTORY_WIDE_PROBE_US` (0; A/B: 100) |
-|  | The caller takes items from the back, helpers from the front; due textures are ordered largest first | `VICTORY_WIDE_TWO_ENDS` (off); the order is **always on** |
-|  | The caller alone waits awake for its last job | `VICTORY_WIDE_WAIT_SPIN` (0; A/B: 50) |
-|  | Helper priority seen before each job, level 3 added, switchable in-run | `VICTORY_HELPER_PRIORITY` (0; A/B: 2) |
-|  | A deliberate delay per submission, to measure the critical path (diagnostics) | `VICTORY_PAD_US` (0; A/B: 100) |
-| `38f3794` | `VICTORY_ASK_EARLY` switchable in-run; its count settable; why pieces are left out is logged | `VICTORY_ASK_EARLY`, `VICTORY_ASK_EARLY_MIN` (16) |
-| `b9e066c` | Turn-hash interval of guarded textures settable | `VICTORY_TEXTURE_HASH_EVERY` (8; A/B: 64) |
-| `baaf811` | Resetting write-watch askings one at a time (a reported kernel race) | `VICTORY_ASK_SERIAL` (off) |
-| `39c1e63` | Late submissions sent by `victory-send`; every other use of the drawing queue drains it first | `VICTORY_SEND_THREAD` (off) |
+Every finding in the table above is implemented on `CPU-WORK` behind a switch, except where
+[cpu-switches.md](cpu-switches.md) says "not done" or "partial". That page lists every switch with its default,
+whether `VICTORY_AB` can flip it, its source, and what to check in game. All are off by default but
+`VICTORY_WIDE_OWN`. Textures refreshed largest first is the one other change of behaviour.
 
-The two default changes are a caller of `wide` running only its own jobs, and textures refreshed largest first.
-Neither changes what is copied, only which thread does it and in what order. `VICTORY_WIDE_OWN=0` restores the
-first. Both still need an in-game check.
+The work came in two rounds. The first round made the helper pool, `VICTORY_ASK_EARLY`, the rehash interval,
+`VICTORY_ASK_SERIAL` and the send thread. The second made the rest, in 13 packages:
+
+| Package | Area |
+|---|---|
+| A | Write-combined copy-back skip, 64-byte change masks |
+| B | Lazy compare, one `ExecuteIndirect` for card passes |
+| C | Card lists recorded on the send thread |
+| D | Hot pages, `GUARD_HOT`, early asking, `ASK_SHARED` |
+| E | Refresh checks, `TITLE_RANGE`, Kemerd's and upstream's checks |
+| F | Textures |
+| G | Sending bytes |
+| H1 | El1xr's smaller moves |
+| H2 | Helper threads and upstream defaults |
+| I | Shaders |
+| J | One join per submission, asking ahead |
+| K | Detiling on the card |
+| L | The card merging copies opened in place |
+
+The packages were merged one by one. Where two met, the merge kept both, with one giving way where they could not
+both be on.
 
 ## How to measure, in order
 

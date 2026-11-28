@@ -322,6 +322,8 @@ Also in, off by default:
   reported kernel race between disjoint askings of one reservation; not seen
   here). `VICTORY_ASK_EARLY` can now be switched by `VICTORY_AB`, and
   `VICTORY_ASK_EARLY_MIN` (16) sets the count a piece needs.
+- Branch `CPU-WORK`'s second round adds about 60 more switches, all off by default. They are listed with what
+  each needs checked in [cpu-switches.md](cpu-switches.md).
 - `VICTORY_PAD_US=<us>` (diagnostics builds): a deliberate delay at the end of
   each submission's preparing, to measure how much of the submitting thread's
   time reaches the frame. Never for play.

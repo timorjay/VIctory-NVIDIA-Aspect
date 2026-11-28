@@ -8,6 +8,38 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## The submitting thread, second round: every finding behind a switch (2026-11-28, branch `CPU-WORK`)
+
+The rest of the research's findings, made in 13 packages and merged one by one. Each package is a merge commit,
+`Merge cpu/<letter>: ...`, with one commit per change under it. The switches, defaults, sources and in-game
+checks are in [docs/cpu-switches.md](docs/cpu-switches.md). **None was run in the title.** Each was type-checked
+for `x86_64-pc-windows-msvc`, with and without diagnostics and with the tests, and checked with clippy: no new
+warnings. `cargo xtask policy` passes, and so do the `victory-formats` and `victory-shader` tests (Linux). The
+pure logic of each package was tested on Linux in scratch copies. Every new switch is off by default.
+
+| Package | What | Main switches |
+|---|---|---|
+| A | Shader results in write-combined title memory left on the card; changed bytes found 64 at a time | `VICTORY_WC_NO_BACK`, `VICTORY_CHANGED_RUNS` |
+| B | Neo's lazy compare of big card copies (upstream PR 501); the card passes as one ExecuteIndirect | `VICTORY_LAZY_COMPARE_MB`, `VICTORY_CARD_INDIRECT` |
+| C | The card copies' lists recorded on the send thread (El1xr fe16a092) | `VICTORY_CARD_RECORD_SEND` |
+| D | Hot pages out of kernel askings; upstream GUARD_HOT; early asking retargeted; VIctory-lap ASK_SHARED (partial) | `VICTORY_WATCH_HOT`, `VICTORY_GUARD_HOT`, `VICTORY_ASK_EARLY_ONCE`, `VICTORY_ASK_SHARED` |
+| E | Write stamps, batched checks (upstream PR 1373, 1278), title copies flush what they overlap, Kemerd's look-ups | `VICTORY_REFRESH_STAMPS`, `VICTORY_NOTHING_NEW_BATCH`, `VICTORY_TITLE_RANGE`, `VICTORY_SEND_COPIED_FIND`, `VICTORY_DECLARE_ACROSS_LISTS`, `VICTORY_BATCH_DECLARED` |
+| F | Faster digest, cooling, hash skips, pieces, partial detiling, hash behind, write-back staging, in-place reads | `VICTORY_TEXTURE_*` |
+| G | One-pass send planning, streaming stores, the copy engine for sends, masks under shader writes, sends written by the refreshes | `VICTORY_SEND_ONE_PASS`, `VICTORY_STREAM_COPY`, `VICTORY_SEND_DMA`, `VICTORY_UNDER_MASKS`, `VICTORY_SEND_FUSED` |
+| H1 | El1xr's RESET_ASIDE, FLUSH_BESIDE, COPIED_SHARED, RESULT_RING, HEAP_WARM | same names |
+| H2 | Helper count and placement, helpers kept awake, chained wakes, HEAP_SYNC_FIRST, TEXSPK_PASS_MS, queue marks, plan once | `VICTORY_WIDE_THREADS`, `VICTORY_HELPER_CPUS`, `VICTORY_PASSES_HOT`, `VICTORY_WIDE_CHAIN`, ... |
+| I | Waterfall loops proven by shape (Neo 37b0ace); disjoint LDS barriers left out (VIctory-Hydra) | `VICTORY_WATERFALL_SHAPE`, `VICTORY_DISJOINT_BARRIERS` |
+| J | One helper join per submission; the next asking harvested early | `VICTORY_ONE_JOIN`, `VICTORY_ASK_AHEAD_NEXT` |
+| K | Texture detiling in a compute shader | `VICTORY_CARD_DETILE` |
+| L | Carded copies opened in place and refreshed on the card (partial) | `VICTORY_CARD_MERGE` |
+
+Not done:
+- Kemerd's `REFRESH_SET`: a new kind of step that every walk would have to know.
+- Biskwit's single step walk.
+- Xenia-style sparse mirror of title memory: a rewrite, not a switch.
+
+Partial items are listed in the switch page.
+
 ## The submitting thread: research and switches (2026-11-28, branch `CPU-WORK`)
 
 A research pass on what keeps the submitting thread busy (19 reports on this tree, the VIctory forks and
