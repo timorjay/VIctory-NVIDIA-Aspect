@@ -397,7 +397,8 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// title memory). Kept are: empty blocks of textures ([`crate::pool`]) below
 /// 85 % of the card's budget, windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
-/// scratch chunks.
+/// scratch chunks (past the first 128 MiB, for a minute that no list asks
+/// for them: [`scratch_spare_ms`]).
 pub(crate) fn keep_freed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
@@ -477,6 +478,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    let_go_stale_chunks();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2032,9 +2034,10 @@ fn scratch_pool() -> bool {
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+/// for one of the same size; each with its size and when it was given
+/// ([`now_ms`]), oldest first.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -2045,21 +2048,76 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+    /// `most`: then it comes back. `now` is when ([`now_ms`]).
+    fn give(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now));
         None
     }
+
+    /// The things kept past the first `keep` bytes that were given `ms` or
+    /// more before `now`, oldest first, taken out for the caller to let go.
+    /// (Those given last are taken first, so the oldest are the ones nobody
+    /// has asked for.)
+    fn stale(&mut self, keep: u64, ms: u64, now: u64) -> Vec<(T, u64)> {
+        let mut out = Vec::new();
+        while self.bytes > keep
+            && let Some(&(_, size, since)) = self.kept.first()
+            && now.saturating_sub(since) >= ms
+        {
+            let (thing, ..) = self.kept.remove(0);
+            self.bytes -= size;
+            out.push((thing, size));
+        }
+        out
+    }
+}
+
+/// How long scratch chunks past [`SPARE_MOST`] are kept while no list asks
+/// for them, in ms (`VICTORY_SCRATCH_SPARE_S`, 60; 0: kept for the run, as
+/// before). With [`keep_freed`] up to [`SPARE_KEPT`] (1 GiB) of upload memory
+/// was kept: what the burst of loading filled stayed in the PC's memory for
+/// the rest of the run. `keep_freed`'s reason, a read of memory given back
+/// seconds before, is about a chunk a list let go of a moment ago; one that
+/// waited a minute with nobody asking for one of its size is no such chunk.
+/// The first 128 MiB stay whatever their age.
+fn scratch_spare_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_SPARE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 1000
+    })
+}
+
+/// Lets go of the scratch chunks past [`SPARE_MOST`] that waited longer
+/// than [`scratch_spare_ms`] ([`SPARE`]). Called by the once-a-second sweep.
+fn let_go_stale_chunks() {
+    let ms = scratch_spare_ms();
+    if ms == 0 || !keep_freed() {
+        // (Without `keep_freed` no more than `SPARE_MOST` is kept.)
+        return;
+    }
+    let gone = SPARE.lock().unwrap_or_else(|e| e.into_inner()).stale(SPARE_MOST, ms, now_ms());
+    for (_, size) in &gone {
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(*size, Ordering::Relaxed);
+        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(*size, Ordering::Relaxed);
+    }
+    if !gone.is_empty() {
+        let bytes: u64 = gone.iter().map(|(_, size)| size).sum();
+        trail(|| format!("sweep: {} spare scratch chunks let go ({} KiB), asked for by no list", gone.len(), bytes >> 10));
+    }
+    // Freed outside the lock.
+    drop(gone);
 }
 
 /// Scratch chunks no list holds.
@@ -2093,11 +2151,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let mut freed = Vec::new();
+    let now = now_ms();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, if keep_freed() { SPARE_KEPT } else { SPARE_MOST })
+                spare.give(chunk, size, if keep_freed() { SPARE_KEPT } else { SPARE_MOST }, now)
             } else {
                 Some(chunk)
             };
@@ -10082,12 +10141,12 @@ mod spare {
     fn kept_things_come_back_by_size_within_the_limit() {
         let mut spare: Spare<u32> = Spare::new();
         assert_eq!(spare.take(4), None);
-        assert_eq!(spare.give(1, 4, 10), None);
-        assert_eq!(spare.give(2, 1, 10), None);
-        assert_eq!(spare.give(3, 4, 10), None);
+        assert_eq!(spare.give(1, 4, 10, 0), None);
+        assert_eq!(spare.give(2, 1, 10, 0), None);
+        assert_eq!(spare.give(3, 4, 10, 0), None);
         assert_eq!(spare.bytes, 9);
         // Past the limit: handed back, nothing changes.
-        assert_eq!(spare.give(4, 4, 10), Some(4));
+        assert_eq!(spare.give(4, 4, 10, 0), Some(4));
         assert_eq!(spare.bytes, 9);
         assert_eq!(spare.take(2), None, "no thing of that size");
         assert_eq!(spare.take(4), Some(3));
@@ -10096,6 +10155,29 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+
+    /// Only things past the bytes kept anyway and old enough go, oldest
+    /// first; a thing given again is young again.
+    #[test]
+    fn stale_things_past_the_floor_go_oldest_first() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.give(1, 4, 100, 0), None);
+        assert_eq!(spare.give(2, 4, 100, 10), None);
+        assert_eq!(spare.give(3, 4, 100, 50), None);
+        // Nothing is old enough yet.
+        assert!(spare.stale(0, 60, 59).is_empty());
+        // 1 and 2 are; with 4 bytes kept anyway, both go.
+        assert_eq!(spare.stale(4, 60, 70), vec![(1, 4), (2, 4)]);
+        assert_eq!(spare.bytes, 4);
+        // The floor holds the last whatever its age.
+        assert!(spare.stale(4, 60, 1_000).is_empty());
+        // Taken and given again: young again.
+        assert_eq!(spare.take(4), Some(3));
+        assert_eq!(spare.give(3, 4, 100, 1_000), None);
+        assert!(spare.stale(0, 60, 1_050).is_empty());
+        assert_eq!(spare.stale(0, 60, 1_060), vec![(3, 4)]);
+        assert_eq!(spare.bytes, 0);
     }
 }
 
