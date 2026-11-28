@@ -109,6 +109,24 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The frame (+1) whose turn hash it had ([`turn_once`]); 0: none.
+    turn_hashed: u64,
+}
+
+/// Whether a guarded texture the guard saw no write to is hashed on its turn
+/// once that frame, not at every refresh of it that frame
+/// (`VICTORY_TURN_ONCE=0`: at every one, as before; also by `VICTORY_AB`).
+/// All 34-42 MB hashed a frame in the world were such turns (list review
+/// T-0); a texture is refreshed several times a frame. Writes the guard sees
+/// are hashed at once as before; a change it cannot see is still found on
+/// its turn frame, at its first refresh then.
+fn turn_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TURN_ONCE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TURN_ONCE").is_none_or(|v| v != "0"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1310,8 +1328,13 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
+            // (Its turn this frame was had already.)
+            let turn = turn && !(turn_once() && unwritten && last.turn_hashed == frame + 1);
             if unwritten && !turn && !hot {
                 return 0;
+            }
+            if unwritten && turn {
+                last.turn_hashed = frame + 1;
             }
             blind = unwritten;
             why = if !unwritten {
