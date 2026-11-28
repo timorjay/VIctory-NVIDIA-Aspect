@@ -334,6 +334,24 @@ Notes from the review:
   that binds depth views of another depth format, each such pipeline is made
   once more, with a first-use hitch.
 
+## Progress you can see (2026-11-28)
+
+- Runtime: the console window's title says what it is doing: "making the host
+  device", then every 5 s the frame rate, time a frame, draws, and the pipelines
+  still being made. `VICTORY_CONSOLE_TITLE=0` leaves the title alone.
+- Scripts: `ab.ps1` shows a progress bar for its phases (build, cache copy,
+  pipelines made ahead, warm-ups, pair n of m), and `autotest.ps1` one for its run
+  (waiting for the world, pipelines still being made, seconds measured).
+- Looked at, not taken: xcl's (`nvidia-dev`) preparation screen, drawn with GDI in
+  the game's own window before the swap chain exists and before the title starts;
+  much more invasive than a status line for the same information.
+- Found along the way: the runtime already has `VICTORY_AB=<seconds>,<switch>..`
+  (`crates/victory-gpu/src/ab.rs`), which switches the switches that call
+  `ab::pick` back and forth inside one run and logs each phase's frame times: the
+  in-process A/B the testing list asked for, for the switches wired to it
+  (`VICTORY_SYNC_IN_PLACE`, `VICTORY_SYNC_FINE`, `VICTORY_JOIN_PARTS`,
+  `VICTORY_METER_THREAD`).
+
 ## Easy items of medium risk from the list (2026-11-28)
 
 The two items rated easy with medium risk (E/M), each A/B'd on the same build
