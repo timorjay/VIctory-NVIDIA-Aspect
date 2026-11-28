@@ -23,6 +23,9 @@ pub mod console;
 // LOCAL (port of fxceless): Series S interface plane laid over the game (VICTORY_COMPOSE=1).
 #[cfg(windows)]
 mod compose;
+// What the host device and Windows offer, logged once (list item N1).
+#[cfg(windows)]
+mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
