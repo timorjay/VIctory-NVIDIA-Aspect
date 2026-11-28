@@ -489,6 +489,25 @@ fn unlisted(dir: &std::path::Path) {
     }
 }
 
+/// A note when the library's pipelines come near what NVIDIA's driver keeps
+/// of pipelines' machine code (list item X13). xcl's testers (xcl issues
+/// 2403, 2590) found the driver keeps it in a heap of about 448-512 MB and
+/// removes the device past it (0x887a0005, with nothing in DRED), on cards
+/// from the 2070 Super to the 5090; a driver profile setting raises it. The
+/// library holds every pipeline made so far, not only those a run uses, so
+/// this is an upper bound of what a run may load.
+fn code_heap_note(bytes: u64) {
+    const NEAR: u64 = 448 << 20;
+    if bytes >= NEAR {
+        tracing::warn!(
+            mb = bytes >> 20,
+            "the host pipeline library holds nearly as much as NVIDIA's driver is known to keep of \
+             pipelines' machine code (about 448-512 MB): a run that loads most of it may lose the device \
+             with 0x887a0005 and nothing in DRED; if that happens, note it with this line"
+        );
+    }
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
@@ -504,6 +523,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                 let bytes = blob.bytes().len();
                 BLOB.store(bytes as u64, Ordering::Relaxed);
                 tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
+                code_heap_note(bytes as u64);
                 if let Blob::Mapped(file) = &blob {
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
