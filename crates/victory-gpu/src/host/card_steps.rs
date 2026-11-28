@@ -1242,6 +1242,29 @@ pub(super) fn log(frames: f64) {
     }
 }
 
+/// For `VICTORY_DIRECT_CONSTANTS` (`super::direct`): per host copy (by
+/// address), the title memory the flights of `line` write through it, and
+/// what they write through any other (another host copy, a read-back, a
+/// value behind a flight): `[from, to)` each, in order and joined. The
+/// flights being landed count, as for [`holder`].
+pub(super) fn written_through(line: &Line, copy: usize) -> [Vec<(usize, usize)>; 2] {
+    let mut all = writers(&line.line);
+    all.extend(line.landing.iter().map(|w| Writer {
+        shadow: w.shadow.clone(),
+        ..*w
+    }));
+    let [mut mine, mut others] = [Vec::new(), Vec::new()];
+    for w in &all {
+        match &w.shadow {
+            Some(s) if Arc::as_ptr(s) as usize == copy => mine.push((w.from, w.to)),
+            _ => others.push((w.from, w.to)),
+        }
+    }
+    join_ranges(&mut mine, []);
+    join_ranges(&mut others, []);
+    [mine, others]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

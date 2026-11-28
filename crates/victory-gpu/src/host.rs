@@ -2808,6 +2808,8 @@ struct Deferred {
     indirect_readable: usize,
     /// What constants read at a copy's place need (`VICTORY_PLACED_SNAPSHOT`).
     placed: place::Snapshots,
+    /// Table constant views shown on host copies (`VICTORY_DIRECT_CONSTANTS`).
+    direct: direct::Directs,
 }
 
 impl Deferred {
@@ -3516,7 +3518,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     // Destinations of copies at their place, if a step reads them.
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        for (i, step) in deferred.copies.iter().enumerate() {
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -3533,9 +3536,11 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 &Step::Fill(_, src, len, _) => {
-                    if read_blocked(written, src, len) {
+                    // (Not one shown on its host copy: `direct`.)
+                    if read_blocked(written, src, len) && !deferred.direct.kept(i) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
+                            direct::held();
                             #[cfg(feature = "diagnostics")]
                             blame("a fill of upload memory", written, src, len);
                         }
@@ -4003,6 +4008,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+    direct::waited();
     let was_working = working(false);
     let waiting = std::time::Instant::now();
     let _waiting = crate::timeline::span(match why {
@@ -4372,6 +4378,7 @@ mod beside;
 mod card_steps;
 mod card_rec;
 mod card_table;
+mod direct;
 pub(crate) mod indirects;
 mod lazy;
 pub(crate) mod merge;
@@ -6044,6 +6051,7 @@ impl Host {
                 counted = true;
                 LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
                 LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+                direct::waited();
             }
             LATE_STATS[11].fetch_add(flights as u64, Ordering::Relaxed);
             if flights > 0 {
@@ -6210,6 +6218,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Which table constant views stay on their host copy, before any
+        // look at the steps (`VICTORY_DIRECT_CONSTANTS`).
+        let _direct = direct::decide(runs);
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -8166,6 +8177,8 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        // Fills whose slot shows the host copy instead (`direct`).
+        let shown = self.deferred().direct.kept_steps();
         // With [`trim_submit_clocks`]: when the timed steps in a row began.
         let trim = trim_submit_clocks();
         let mut chain: Option<std::time::Instant> = None;
@@ -8181,7 +8194,7 @@ impl HostList {
             {
                 us += began.elapsed();
             }
-            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+            if (matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i)) || (matches!(step, Step::Fill(..)) && shown.binary_search(&i).is_ok()) {
                 continue;
             }
             let (started, copied) = match step {
@@ -8578,6 +8591,7 @@ fn split_line(frames: f64) {
     crate::texture::card::line(frames);
     merge::line(frames);
     place::snapshot_line(frames);
+    direct::frame_line(frames);
     memory_stack_line();
 }
 
