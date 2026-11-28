@@ -418,6 +418,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let _serial = ask_serial().then(|| SERIAL.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        // (`ask_shared`: what the title wrote before this number was taken
+        // is in the answer.)
+        let stamp = shared_kept().then(next_asking);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -439,6 +442,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         if failed {
             return None;
+        }
+        if let Some(stamp) = stamp {
+            stamped(first, last, stamp);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -552,6 +558,10 @@ fn ask_cold(first: usize, last: usize) -> Result<Vec<(usize, u16)>, Vec<(usize, 
     }
     let after = hot_after();
     let plan = hot_pages().plan(first, last, after, watch_hot());
+    // (`ask_shared`: the hot pages left out are noted written at this
+    // asking, so the run as a whole stands from a number taken before its
+    // first call.)
+    let stamp = (shared_kept() && !plan.cut.is_empty()).then(next_asking);
     let mut found = Vec::new();
     for (k, &(a, b)) in plan.ask.iter().enumerate() {
         match kernel_written(a, b) {
@@ -565,6 +575,9 @@ fn ask_cold(first: usize, last: usize) -> Result<Vec<(usize, u16)>, Vec<(usize, 
     hot_answered(&plan.ask, &found, &plan.cut, after);
     if plan.cut.is_empty() {
         return Ok(found);
+    }
+    if let Some(stamp) = stamp {
+        stamped(first, last, stamp);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -614,12 +627,26 @@ fn hot_forget(at: usize, len: usize) {
     }
 }
 
-/// The frame lines of [`guard_hot`] ([`GUARDS_HOT`]), and of [`watch_hot`]
+/// The frame lines of [`guard_hot`] ([`GUARDS_HOT`]); of [`ask_shared`]
+/// ([`SHARED`], while it is named, [`shared_kept`]); and of [`watch_hot`]
 /// and [`early_once`] from [`HOTS`] (only while pages are followed,
 /// [`hot_kept`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn hot_log(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
+    if shared_kept() {
+        let n: [f64; 5] = std::array::from_fn(|i| SHARED[i].swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "askings shared by submissions queued before them per frame (VICTORY_ASK_SHARED is {}): {:.1} with a mark; left \
+             out {:.1} runs ahead and {:.1} ranges alone, {:.0} MB; {:.1} ranges alone still asked",
+            if ask_shared() { "on" } else { "off" },
+            n[4],
+            n[0],
+            n[1],
+            n[2] * (PAGE >> 10) as f64 / 1024.0,
+            n[3],
+        );
+    }
     let longer = GUARDS_HOT.swap(0, Relaxed);
     if longer != 0 || guard_hot().is_some() {
         tracing::info!(
@@ -658,6 +685,191 @@ pub(crate) fn hot_log(frames: f64) {
     );
 }
 
+mod stamps;
+
+/// Whether a submission leaves out of its asking what was asked about since
+/// it was queued (`VICTORY_ASK_SHARED=1`; off by default; with `VICTORY_AB`
+/// naming it, on and off while the title runs): one asking serves every
+/// submission queued before it. Only submissions prepared well after the
+/// title queued them carry a mark, so only with `VICTORY_ASYNC_SUBMIT=1`
+/// (`crate::queue` behind's line).
+///
+/// Ported from ReZOnGithub/VIctory-lap 3dc581ca238f8d877a8d98106e9c88f6e43dedad
+/// (`VICTORY_ASK_SHARED`, on by default there) and c40337295c7d7b943915c415bd6092a22efc62b3
+/// (the marks, `VICTORY_ASK_MARKS`). What it was there (run q2): 470 kernel
+/// askings a frame over 2.2 GB of all threads, 18.6 ms; of the submitting
+/// thread's 7.4 ms asking, 5.1 ms were 113 ranges asked alone, nearly all
+/// of which found nothing (0x960710000 + 45 MB asked 7.9 times a frame, 0.0
+/// pages found, 0.98 ms). Its commit gives no figure after; with marks alone
+/// (am1) 166 of 219 runs a frame were left out and the preparing thread took
+/// as long as before. Not ported: lap's early thread asking what marks
+/// wanted (`ask_wanted`), its warming thread, and the renderer port's
+/// journal.
+///
+/// Why nothing is missed. The submission's one asking ([`once`]) already
+/// stands on this: what a submission's lists read the title wrote before it
+/// submitted them; what it writes later is for later submissions, found by
+/// their askings. A submission carries its mark, the asking number when the
+/// title queued it, raised to the latest of the waits its queue went past
+/// and of the parts it is joined with ([`set_ask_mark`]). A kernel asking
+/// whose number, taken just before it walks ([`kernel_written`]), is above
+/// the mark began after every such write: each was in its answer, or reset
+/// by an asking before it whose answer was noted first, and its pages are
+/// noted before its range is known as asked ([`stamps_publish`]). So the
+/// journal holds them, and the submission's refreshes take them from it as
+/// from an answer of its own. What we write into title memory ourselves
+/// after the mark is either told the journal ([`wrote`] under the asking,
+/// [`landed_beside`]) or raises a floor where it lies once the bytes are in
+/// ([`we_wrote`], [`we_write`]: copies of the title's, what shaders wrote
+/// put back, our steps' writes), or everywhere ([`wrote_unnoted`]: a step of
+/// ours, `Step::Run`, that does not say where); only an asking above the
+/// floor serves. What would have to be checked in the title: other writes
+/// of ours into title memory that tell neither (values written by the CPU
+/// when a list has run were not gone through), with
+/// `VICTORY_REFRESH_CHECK=1` in an A/B run.
+fn ask_shared() -> bool {
+    crate::asked!("VICTORY_ASK_SHARED")
+}
+
+/// Whether the numbers, ranges and floors of [`ask_shared`] are kept: with
+/// it set or named by `VICTORY_AB` (then kept in its phases off too, so that
+/// it can be switched on at any moment). Read once. Without it nothing of
+/// this is done, as before.
+fn shared_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if crate::ab::bit("VICTORY_ASK_SHARED").is_some() {
+            return true;
+        }
+        crate::switch::on("VICTORY_ASK_SHARED")
+    })
+}
+
+thread_local! {
+    /// The mark of the submission this thread is about to prepare; 0: none.
+    static ASK_MARK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Kernel askings this thread made whose pages may not be noted yet:
+    /// (first, last, the number taken before the asking).
+    static STAMPED: std::cell::RefCell<Vec<(usize, usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`stamps::Stamps`] of every thread's askings, once their pages are noted.
+static STAMPS: RwLock<stamps::Stamps> = RwLock::new(stamps::Stamps::new());
+
+/// [`stamps::Floors`], by piece of [`EARLY_PIECE`] pages.
+static FLOORS: Mutex<stamps::Floors> = Mutex::new(stamps::Floors::new());
+
+/// Since the last line: runs of a submission's asking ahead left out, ranges
+/// it asks alone left out, pages of 64 KiB those hold, alone ranges asked;
+/// submissions' askings with a mark.
+#[cfg(feature = "diagnostics")]
+static SHARED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(feature = "diagnostics")]
+fn shared_count(what: usize, n: u64) {
+    SHARED[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn shared_count(_: usize, _: u64) {}
+
+/// This thread asked the kernel about pages `[first, last)` after number
+/// `stamp`; known as asked once their pages are noted ([`stamps_publish`]).
+fn stamped(first: usize, last: usize, stamp: u64) {
+    STAMPED.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() > 4096 {
+            s.clear();
+        }
+        s.push((first, last, stamp));
+    });
+}
+
+/// The askings this thread made are noted in the journal: their ranges are
+/// known as asked.
+fn stamps_publish() {
+    if !shared_kept() {
+        return;
+    }
+    let done = STAMPED.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if done.is_empty() {
+        return;
+    }
+    let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
+    for (first, last, stamp) in done {
+        stamps.put(first, last, stamp);
+    }
+}
+
+/// We wrote title memory `[at, at + len)` (the bytes are in) and did not
+/// note it in the journal: the kernel's bits have it, and the next asking of
+/// it finds it, but a submission queued before it may not leave its asking
+/// to one made earlier ([`asked_since`]). Its pieces' floors go up to a
+/// number taken now. (Lap's `we_wrote`.)
+pub(crate) fn we_wrote(at: usize, len: usize) {
+    if len == 0 || !shared_kept() {
+        return;
+    }
+    let floor = next_asking();
+    let mut floors = FLOORS.lock().unwrap_or_else(|e| e.into_inner());
+    floors.raise(at / PAGE, at.saturating_add(len).div_ceil(PAGE), EARLY_PIECE, floor);
+}
+
+/// [`we_wrote`] when what [`we_write`] returns is dropped, after the bytes
+/// are in, however the writing ends.
+pub(crate) struct WeWrite(usize, usize);
+
+impl Drop for WeWrite {
+    fn drop(&mut self) {
+        we_wrote(self.0, self.1);
+    }
+}
+
+/// We are about to write title memory `[at, at + len)` and not note it in
+/// the journal: [`we_wrote`] when what this returns is dropped.
+pub(crate) fn we_write(at: usize, len: usize) -> WeWrite {
+    WeWrite(at, len)
+}
+
+/// We wrote title memory and where is not known (a step of ours,
+/// `Step::Run`): only an asking after this serves any submission.
+pub(crate) fn wrote_unnoted() {
+    if shared_kept() {
+        let floor = next_asking();
+        FLOORS.lock().unwrap_or_else(|e| e.into_inner()).raise_all(floor);
+    }
+}
+
+/// Whether the line of submissions keeps their marks ([`set_ask_mark`]):
+/// while [`ask_shared`] is named at all ([`shared_kept`]).
+pub(crate) fn marks_kept() -> bool {
+    shared_kept()
+}
+
+/// The number of the last asking so far, as a submission's mark: taken
+/// after what the title wrote before it queued the submission (the line
+/// takes it with its lock held).
+pub(crate) fn asking_now() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The submission the calling thread prepares next was queued when the
+/// asking number was `mark` (0: not known, everything is asked).
+pub(crate) fn set_ask_mark(mark: u64) {
+    ASK_MARK.set(mark);
+}
+
+/// Whether every page of `[first, last)` was asked about after `mark`, and
+/// after the floors there.
+fn asked_since(first: usize, last: usize, mark: u64) -> bool {
+    if mark == 0 || first >= last {
+        return false;
+    }
+    let above = mark.max(FLOORS.lock().unwrap_or_else(|e| e.into_inner()).of(first, last, EARLY_PIECE));
+    STAMPS.read().unwrap_or_else(|e| e.into_inner()).above(first, last, above)
+}
+
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
@@ -673,6 +885,12 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    ask_ahead_marked(ranges, 0);
+}
+
+/// [`ask_ahead`]; with `mark` ([`ask_shared`]) a run asked about since the
+/// submission's mark is not asked again.
+fn ask_ahead_marked(ranges: &[(usize, usize)], mark: u64) {
     // The submission's one asking stands (below): with [`refresh_skip`] that
     // is seen before the pieces are gathered and sorted, at every flush.
     if refresh_skip() && KEPT.load(std::sync::atomic::Ordering::Acquire) {
@@ -708,7 +926,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        // (`ask_shared`: everything the title wrote before the submission
+        // was queued is in the journal for a run asked about since.)
+        if k > i + 1 && asked_since(first, last, mark) {
+            asked.push((first, last));
+            shared_count(0, 1);
+            shared_count(2, (last - first) as u64);
+        } else {
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+        }
         i = k;
     }
     note_hot(&written);
@@ -719,6 +945,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    drop(j);
+    // Noted: known as asked from now on.
+    stamps_publish();
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -900,7 +1129,7 @@ fn ask_early(every: std::time::Duration) {
             // none holding a hot page.)
             if early_once() {
                 drop(hot);
-                hot_pages().once_pieces(EARLY_MOST, EARLY_ONCE_MIN, hot_after(), round % 64 == 0)
+                hot_pages().once_pieces(EARLY_MOST, EARLY_ONCE_MIN, hot_after(), round.is_multiple_of(64))
             } else {
                 // The most written: a piece with a few pages is as dear to
                 // ask as one with many.
@@ -972,13 +1201,22 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
-    ask_rest(ranges);
+    // (The mark is this submission's alone: taken, not left for the next.)
+    let mark = ASK_MARK.replace(0);
+    let mark = if mark != 0 && shared_kept() && ask_shared() {
+        shared_count(4, 1);
+        mark
+    } else {
+        0
+    };
+    ask_ahead_marked(ranges, mark);
+    ask_rest(ranges, mark);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
-fn ask_rest(ranges: &[(usize, usize)]) {
+/// asking stands. With `mark` ([`ask_shared`]), a range asked about since
+/// the submission's mark is not asked again.
+fn ask_rest(ranges: &[(usize, usize)], mark: u64) {
     let _all = Asking::hold_all();
     let mut ahead = {
         let mut j = journal_mut();
@@ -1004,7 +1242,20 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         } else {
             ahead.ranges.iter().any(|&(a, b)| a <= first && last <= b)
         };
-        if !held {
+        // (`ask_shared`: as for the runs left out ahead.)
+        let shared = !held && asked_since(first, last, mark);
+        if shared {
+            shared_count(1, 1);
+            shared_count(2, (last - first) as u64);
+            if skip {
+                added.add(first, last);
+            } else {
+                ahead.ranges.push((first, last));
+            }
+        } else if !held {
+            if mark != 0 {
+                shared_count(3, 1);
+            }
             match ask_cold(first, last) {
                 Ok(pages) => {
                     written.extend(pages);
@@ -1034,6 +1285,9 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(ahead);
+    drop(j);
+    // Noted: known as asked from now on.
+    stamps_publish();
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -1055,10 +1309,14 @@ pub(crate) fn ask_once_end() {
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
     if len == 0 || !KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        // (Not noted: the kernel is to be asked about it, `ask_shared`.)
+        we_wrote(at, len);
         return;
     }
     let mut j = journal_mut();
     if !j.kept || len == 0 {
+        drop(j);
+        we_wrote(at, len);
         return;
     }
     let now = next_asking();
@@ -1167,6 +1425,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                     j.note(page, parts, now);
                 }
             }
+            stamps_publish();
             guards_asked = true;
             if !guarded {
                 return None;
@@ -1189,7 +1448,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
     };
     if pages.is_empty() {
-        // Nothing to note: the others may go on reading.
+        // Nothing to note: the others may go on reading. (Known as asked
+        // from now on, `ask_shared`.)
+        stamps_publish();
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
@@ -1201,6 +1462,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         }
         (now, of(&j))
     };
+    // Its pages noted: known as asked from now on (`ask_shared`).
+    stamps_publish();
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
@@ -4228,7 +4491,7 @@ mod tests {
         let (copied, _) = writes(p, p + 4 * PAGE, false).expect("watched");
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_rest(&ranges);
+        ask_rest(&ranges, 0);
         let last = journal().written.get(&(p / PAGE + 1)).copied();
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");

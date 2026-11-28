@@ -7649,6 +7649,8 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        // (And every submission's mark, `VICTORY_ASK_SHARED`.)
+                        crate::watch::wrote_unnoted();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -8745,6 +8747,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if ask_first && !crate::texture::committed(dst, len) {
         return;
     }
+    // (`VICTORY_ASK_SHARED`: a floor where it lies once the bytes are in.)
+    let _floor = title_dst.then(|| crate::watch::we_write(dst as usize, len));
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
@@ -8958,6 +8962,8 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let direct = direct_writes();
     let since = crate::watch::changes();
+    // (`VICTORY_ASK_SHARED`: a floor where it lies once the bytes are in.)
+    let _floor = crate::watch::we_write(dst as usize, len);
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
         if crate::safecopy::on() {
