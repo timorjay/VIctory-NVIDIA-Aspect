@@ -9062,6 +9062,7 @@ fn split_line(frames: f64) {
     crate::shadow::checks::line(frames);
     crate::shadow::rebar::line(frames);
     crate::watch::hot_log(frames);
+    crate::watch::fault_line(frames);
     crate::watch::reservation_line(frames);
     warming::line(frames);
     let w = crate::shadow::waits();
