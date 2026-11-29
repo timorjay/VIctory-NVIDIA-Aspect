@@ -108,7 +108,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
-        || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || copy.holds.content.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
         || crate::resource::alias_of(resource).is_some()

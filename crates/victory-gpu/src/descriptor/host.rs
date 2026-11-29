@@ -306,11 +306,33 @@ pub(crate) fn levels_changed(start: u64) {
 /// [`levels_changed`] once the submissions begun so far (that of the list
 /// whose step calls this among them) have run.
 pub(crate) fn levels_changed_after(start: u64) {
-    let after = crate::host::submissions().0;
-    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
+    reshow_after(start, None);
 }
 
-static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// With `VICTORY_SHOW_MAPPED` (`crate::resource::show_mapped`): an upload of
+/// the placed texture at `start` found its levels from `mip` on mapped.
+/// Once the submissions begun so far have run, its views start there
+/// (`holds.visible_mip`), and its slots are made again ([`levels_changed`]).
+/// From nightmarecatt/VIctory-NVIDIA 4a029b0b.
+pub(crate) fn mapped_mip_uploaded(start: u64, holds: std::sync::Arc<crate::resource::Holds>, mip: u32) {
+    reshow_after(start, Some((holds, mip)));
+}
+
+fn reshow_after(start: u64, mapped_mip: Option<(std::sync::Arc<crate::resource::Holds>, u32)>) {
+    let after = crate::host::submissions().0;
+    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push(Reshow { after, start, mapped_mip });
+}
+
+/// A change of the levels a placed texture's views show, due once
+/// submission `after` has run ([`levels_changed_after`],
+/// [`mapped_mip_uploaded`]).
+struct Reshow {
+    after: u64,
+    start: u64,
+    mapped_mip: Option<(std::sync::Arc<crate::resource::Holds>, u32)>,
+}
+
+static RESHOWN_AFTER: Mutex<Vec<Reshow>> = Mutex::new(Vec::new());
 
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
@@ -2731,11 +2753,16 @@ impl HostHeap {
             if !after.is_empty() {
                 let finished = crate::host::submissions().1;
                 let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
-                after.retain(|&(at, start)| {
-                    if at <= finished {
-                        now.push(start);
+                after.retain(|change| {
+                    if change.after <= finished {
+                        // (`VICTORY_SHOW_MAPPED`: the levels that upload
+                        // found mapped are there now.)
+                        if let Some((holds, mip)) = &change.mapped_mip {
+                            holds.visible_mip.store(*mip, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        now.push(change.start);
                     }
-                    at > finished
+                    change.after > finished
                 });
             }
         }
@@ -5331,6 +5358,42 @@ fn make_twinned(
                         },
                     };
                     crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                }
+                // A streamed texture whose larger levels the title has
+                // unmapped (`VICTORY_SHOW_MAPPED=1`): shown from the first
+                // level an upload that has run found mapped, as above (the
+                // title's levels; `from_base` then shifts them to the copy's).
+                let first = if crate::resource::show_mapped() {
+                    copy.holds.visible_mip.load(std::sync::atomic::Ordering::Relaxed)
+                } else {
+                    0
+                };
+                if first > copy.base && copy.tiled.is_none() {
+                    // SAFETY: a live resource.
+                    let own = unsafe { texture.GetDesc() };
+                    let levels = u32::from(own.MipLevels) + copy.base;
+                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: own.Format,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: 5768,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MostDetailedMip: copy.base,
+                                MipLevels: u32::MAX,
+                                PlaneSlice: 0,
+                                ResourceMinLODClamp: 0.0,
+                            },
+                        },
+                    };
+                    crate::tiles::show_from(desc.get_or_insert(whole), first, levels);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 20 || n.is_power_of_two() {
+                            tracing::info!(first, levels, base = copy.base, shown = n + 1, "a streamed texture shown from its first level with memory");
+                        }
+                    }
                 }
                 if copy.base > 0
                     && let Some(desc) = &mut desc

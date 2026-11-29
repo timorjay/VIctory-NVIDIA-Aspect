@@ -1184,10 +1184,42 @@ pub(crate) struct HostTexture {
     flags: u32,
 }
 
-/// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// What a host copy was filled with last, shared by its staging buffers.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+#[derive(Default)]
+pub(crate) struct Holds {
+    /// The first level of it and the hash of the title memory it was read
+    /// from.
+    pub(crate) content: std::sync::Mutex<Option<(u32, crate::texture::Digest)>>,
+    /// With [`show_mapped`]: the first level all of whose memory was mapped
+    /// at the latest upload submitted (the title's level; 0: none said).
+    pub(crate) submitted_mip: std::sync::atomic::AtomicU32,
+    /// And at the latest one that has run: the level its views start at
+    /// at least (`descriptor::host` `make_twinned`).
+    pub(crate) visible_mip: std::sync::atomic::AtomicU32,
+}
+
+/// Whether views of a texture the title places and fills start at the
+/// first level whose memory was all mapped when its upload ran
+/// (`VICTORY_SHOW_MAPPED=1`; off by default, as in the source). The title
+/// streams a texture's larger levels out by unmapping them and keeps its
+/// view starting at level 0: a level without memory uploads zeros, a black
+/// object. Each upload notes the first level it found mapped (`texture.rs`
+/// `Staging::note_held`); once it has run, the slots that show the texture
+/// are made again from that level, and from larger ones as they arrive and
+/// are uploaded. Ported from nightmarecatt/VIctory-NVIDIA 2b78e81d and
+/// 4a029b0b (a fork of trustno1-coder/VIctory-NVIDIA).
+#[cfg(windows)]
+pub(crate) fn show_mapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SHOW_MAPPED").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_SHOW_MAPPED: views of streamed textures start at their first level with memory");
+        }
+        on
+    })
+}
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1556,6 +1588,16 @@ fn lazy() -> bool {
 fn fills(desc: &ResourceDesc) -> bool {
     const TARGET_DEPTH_UNORDERED: u32 = 0x7;
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
+}
+
+/// Whether `this` is a texture the title places in memory and fills itself
+/// ([`fills`], [`PLACED_TEXTURES`]).
+#[cfg(windows)]
+pub(crate) fn placed_filled(this: This) -> bool {
+    !this.is_null() && {
+        let r = resource(this);
+        r.host.placed.load(std::sync::atomic::Ordering::Relaxed) && fills(&r.desc)
+    }
 }
 
 /// Whether the title fills texture `this` itself ([`fills`]).
@@ -3629,7 +3671,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    *made_copy(resource)?.holds.content.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the filler words of a placed resource's description (1 and 13)
