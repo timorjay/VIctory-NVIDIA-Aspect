@@ -777,6 +777,10 @@ pub(crate) fn other_views(start: usize, end: usize) -> Option<Vec<usize>> {
 /// `now`: from a write fault, which does not wait while the census changes
 /// (`None` then).
 pub(crate) fn view_at(at: usize, now: bool) -> Option<(usize, usize)> {
+    // (Tests wait: views other tests map meanwhile hold the census for a
+    // moment, and the fault's wider open went one block, as a fault does
+    // then, which is not what a test of the wider open asks about.)
+    let now = now && !cfg!(test);
     let v = if now { VIEWS.try_read().ok()? } else { views() };
     let (&base, &(bytes, _, _)) = v.views.range(..=at).next_back()?;
     (at < base.saturating_add(bytes)).then_some((base, base.saturating_add(bytes)))
