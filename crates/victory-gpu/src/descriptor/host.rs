@@ -164,7 +164,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: Box<[Mutex<Option<SlotResource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Taken)>,
@@ -3190,7 +3190,7 @@ impl HostHeap {
                 // (A lock to a slot: see `kept`.)
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                    windows::core::Interface::as_raw(r.as_ref()?.resource()) as usize
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
@@ -3710,22 +3710,38 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_slot(index, resource.map(SlotResource::Resource));
+    }
+
+    /// [`HostHeap::keep`] with what the slot holds as it is: a resource, or
+    /// a buffer view's binding ([`bound_buffer_refresh`]). A binding is
+    /// replaced even by one of the same resource: its range may be another
+    /// (nightmarecatt/VIctory-NVIDIA ebb41c4d, 2571564f).
+    fn keep_slot(&self, index: u32, resource: Option<SlotResource>) {
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let new_raw = resource.as_ref().map(|new| new.resource().as_raw());
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            let same = match (slot.as_ref(), resource.as_ref()) {
+                (None, None) => true,
+                (Some(SlotResource::Resource(old)), Some(SlotResource::Resource(new))) => old.as_raw() == new.as_raw(),
+                _ => false,
+            };
+            if same {
                 return;
             }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        // this slot (not retired when the slot still views it).
+        if let Some(old) = old
+            && Some(old.resource().as_raw()) != new_raw
+        {
+            crate::host::retire_resource(old.into_resource());
         }
     }
 
@@ -3735,28 +3751,50 @@ impl HostHeap {
     /// and each took and dropped a reference to the same resources as the
     /// others (an atomic on a line they all write).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let new_raw = resource.map(Interface::as_raw);
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to take or retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            // The same again: nothing to take or retire. (A buffer binding
+            // is replaced even by its own resource: its title range no
+            // longer says what the slot views.)
+            if same_plain(slot.as_ref(), resource) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource.cloned())
+            std::mem::replace(&mut *slot, resource.cloned().map(SlotResource::Resource))
         };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        if let Some(old) = old
+            && Some(old.resource().as_raw()) != new_raw
+        {
+            crate::host::retire_resource(old.into_resource());
         }
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(slot.as_ref()?.resource().clone())
+    }
+
+    /// The host copy and title range (address, bytes) title slot `index`
+    /// was made from as a buffer view, if it was so made
+    /// ([`bound_buffer_refresh`]) and still holds the record at `handle`.
+    pub(crate) fn bound_buffer(&self, index: u32, handle: u64) -> Option<BufferBinding> {
+        let _made = self.made.lock(index);
+        let key = record_key(handle);
+        if key == 0 || self.made.get(index) != Some(key) {
+            return None;
+        }
+        let slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref()? {
+            SlotResource::Buffer(binding) => Some((**binding).clone()),
+            SlotResource::Resource(_) => None,
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -4143,6 +4181,10 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            let bound = !later && !self.sampler && bound_buffer_refresh();
+            if bound {
+                BOUND.with(|b| b.borrow_mut().take());
+            }
             let kept = if later {
                 None
             } else {
@@ -4155,7 +4197,15 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            // A buffer view's copy and range, as it was made from them
+            // ([`bound_buffer_refresh`]); else the resource alone.
+            let binding = if bound { BOUND.with(|b| b.borrow_mut().take()) } else { None };
+            match binding {
+                Some(binding) if kept.as_ref().is_some_and(Option::is_some) => {
+                    self.keep_slot(index, Some(SlotResource::Buffer(Box::new(binding))));
+                }
+                _ => self.keep(index, kept.flatten()),
+            }
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -4551,6 +4601,74 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
 
+/// The host copy and the title range (address, bytes) a buffer view was
+/// made from ([`bound_buffer_refresh`]).
+pub(crate) type BufferBinding = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+/// What a slot holds alive ([`HostHeap::keep`]): the resource it views,
+/// or, for a buffer view with [`bound_buffer_refresh`], the copy and range
+/// it was made from (which hold the copy's buffer).
+enum SlotResource {
+    Resource(ID3D12Resource),
+    Buffer(Box<BufferBinding>),
+}
+
+impl SlotResource {
+    /// The host resource the slot views.
+    fn resource(&self) -> &ID3D12Resource {
+        match self {
+            Self::Resource(resource) => resource,
+            Self::Buffer(binding) => &binding.0.buffer,
+        }
+    }
+
+    /// [`SlotResource::resource`], taken.
+    fn into_resource(self) -> ID3D12Resource {
+        match self {
+            Self::Resource(resource) => resource,
+            Self::Buffer(binding) => binding.0.buffer.clone(),
+        }
+    }
+}
+
+/// Whether a slot that holds `slot` holds plain `new` already (a buffer
+/// binding never counts as the same: [`HostHeap::keep_ref`]).
+fn same_plain(slot: Option<&SlotResource>, new: Option<&ID3D12Resource>) -> bool {
+    use windows::core::Interface;
+    match (slot, new) {
+        (None, None) => true,
+        (Some(SlotResource::Resource(old)), Some(new)) => old.as_raw() == new.as_raw(),
+        _ => false,
+    }
+}
+
+/// Whether a title buffer slot keeps the copy and range it was made from,
+/// and the heap's buffer pass brings that very copy up to date
+/// (`VICTORY_BOUND_BUFFER_REFRESH=1`; off by default, as in the source).
+/// Without it the pass finds the copy again from the view
+/// ([`buffer_copy`]), which may be another one than the slot shows when
+/// the copies changed since the slot was made: the one shown then kept old
+/// bytes. Ported from nightmarecatt/VIctory-NVIDIA ebb41c4d and the slot
+/// part of 2571564f (a fork of trustno1-coder/VIctory-NVIDIA).
+pub(crate) fn bound_buffer_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BOUND_BUFFER_REFRESH"))
+}
+
+thread_local! {
+    /// The binding [`buffer_srv`] or [`buffer_uav`] made last on this
+    /// thread, for the slot being made ([`bound_buffer_refresh`]).
+    static BOUND: std::cell::RefCell<Option<BufferBinding>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A buffer view of title range `[start, start + bytes)` was made on copy
+/// `shadow`: noted for the slot being made, with [`bound_buffer_refresh`].
+fn note_bound(shadow: &std::sync::Arc<crate::shadow::Shadow>, start: u64, bytes: u64) {
+    if bound_buffer_refresh() {
+        BOUND.with(|b| *b.borrow_mut() = Some((shadow.clone(), start, bytes)));
+    }
+}
+
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
 /// its first dword and its dwords. Translated shaders read untyped buffers
@@ -4727,6 +4845,13 @@ fn buffer_srv(
 ) -> Option<Kept> {
     let (mut shadow, home) = srv_copies(address, len, &desc)?;
     let mut offset = shadow.offset(address);
+    // The title range it views ([`bound_buffer_refresh`]).
+    let bound = {
+        let unit = element_size(&desc);
+        // SAFETY: a buffer view's union member.
+        let own = unsafe { desc.Anonymous.Buffer };
+        (address + own.FirstElement * unit, u64::from(own.NumElements) * unit)
+    };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
@@ -4813,6 +4938,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    note_bound(&shadow, bound.0, bound.1);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -4833,6 +4959,8 @@ fn buffer_uav(
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
+    // The title range it views ([`bound_buffer_refresh`]).
+    let bound = (start, u64::from(own.NumElements) * unit);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -4925,6 +5053,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
+    note_bound(&shadow, bound.0, bound.1);
     Some(Some(shadow.buffer.clone()))
 }
 

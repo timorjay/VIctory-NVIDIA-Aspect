@@ -1103,15 +1103,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
+    let bound = crate::descriptor::host::bound_buffer_refresh();
     let look = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
+        let handle = heap.handle(index)?;
+        let view = host.mirror_for_pass(index, handle)?;
         // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        // view's range alone would find; with `VICTORY_BOUND_BUFFER_REFRESH=1`
+        // the very copy and range it was made from, while it holds them.
+        let bound = if bound { host.bound_buffer(index, handle) } else { None };
+        let (shadow, address, len) = match bound {
+            Some(bound) => bound,
+            None => crate::descriptor::host::buffer_copy(&view)?,
+        };
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
