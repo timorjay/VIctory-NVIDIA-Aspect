@@ -78,25 +78,26 @@ Status: `todo`, `porting`, `measuring`, `default`, `kept off`, `dropped`, `n/a`.
 
 | Item | What | Measure | Status |
 |---|---|---|---|
-| licences | Verify: the list's claim that XCL went GPL-2 to GPL-3 on 27 Nov (06f90c1); XSEmu's core, forked from XCL; the GPL-3 licences of ReVIctory, cxchhh, nightmarecatt and upstream | Read their LICENSE files and that commit | todo |
-| CPU-WORK-2 | Bring the branch into `main` (a fast-forward from `be95ffd`; already merged with `main` and pushed) | Gated by the next row | todo |
-| RAM-WORK | Bring it in with `VICTORY_POOL_FULLEST` off by default (+287 MB measured) | Gated by the next row | todo |
-| defaults | `main` with both against `be95ffd`: the merge's defaults must not cost fps | `ab.ps1`, 4 pairs | todo |
-| CW2 `REFRESH_MEMO` | Recording threads: the deferred lock skipped for a refreshed range | In-run A/B with `TABLE_COPY_ONE` | todo |
+| licences | Verify: the list's claim that XCL went GPL-2 to GPL-3 on 27 Nov (06f90c1); XSEmu's core, forked from XCL; the GPL-3 licences of ReVIctory, cxchhh, nightmarecatt and upstream | Read their LICENSE files and that commit | **done**: all eight GPL-3.0 (this tree too); XCL 06f90c1 (2026-11-27) is "relicense XCL to GPL-3.0-or-later", so XCL code from then on may be taken with credit |
+| CPU-WORK-2 | Bring the branch into `main` (a fast-forward from `be95ffd`; already merged with `main` and pushed) | Gated by the next row | **merged** (`d530c6e`) |
+| RAM-WORK | Bring it in with `VICTORY_POOL_FULLEST` off by default (+287 MB measured) | Gated by the next row | **merged** (`876693e`), `POOL_FULLEST` off by default |
+| defaults | `main` with both against `be95ffd`: the merge's defaults must not cost fps | `ab.ps1`, 4 pairs | **done**: -0.3 fps (-1.7 to 1.1), 3 of 4 pairs within 0.6 fps, private memory -25 MB (-309 to 260), no new warning |
+| `WC_NO_BACK` | **Lime-green far vehicles and boats.** cxchhh leaves `VICTORY_WC_NO_BACK` off: with it on, far vehicles' and boats' paint, read through the title's tint records, came out flat lime green (its run lk10), gone with it off at equal frame time. It is on by default here since the CPU-WORK merge, and this tree's test scene shows no far traffic. The list's P13 (lime cars) may be this | Captures of a street or harbour with it on and off; `VICTORY_WC_READS=1`. If confirmed: off by default, or `WC_BACK_ON_READ` | todo |
+| CW2 `REFRESH_MEMO` | Recording threads: the deferred lock skipped for a refreshed range | In-run A/B with `TABLE_COPY_ONE` | measuring |
 | CW2 `TABLE_COPY_ONE` | A fresh table's descriptor copies in one call | (same run) | todo |
-| #14 | `VICTORY_TEXTURE_HASH_EVERY` 8 -> 64 | In-run A/B (it flips 8/64) | todo |
-| #1 | The shader's constant table starts after its instructions (upstream #1880; #550's switch). The `.min()` in `code_dword` is confirmed in this tree | Cold and warm runs each side; VRAM peak, fps warm, captures | todo |
-| P2 | Translator fixes: `v_mad`/`v_mac` signed-zero add, LDS out-of-bounds reads give 0 and writes are dropped, empty or NaN BVH boxes miss (cxchhh) | Unit tests; captures | todo |
-| #43 | Ray-tracing resolve programs not compiled without the builder (`RT_RESOLVE=0`) | Cold run: compiles counted; captures | todo |
-| #44 | The heap buffer-view pass does not mark slots it read as written (`HEAP_LOOK_QUIET`) | In-run A/B | todo |
-| #25 | Decoration bakes upload only the slots they sample (ReVIctory `BAKE_PICKS`) | In-run A/B; stall count | todo |
+| #14 | `VICTORY_TEXTURE_HASH_EVERY` 8 -> 64 | In-run A/B (it flips 8/64) | measuring, with #44 |
+| #1 | The shader's constant table starts after its instructions (upstream #1880; #550's switch). The `.min()` in `code_dword` is confirmed in this tree. #550 also reports the card at 76-224 ms a frame with it on the Series X profile (RTX 3080 Ti), 18-19 without; Series S fast either way | Cold and warm runs each side; VRAM peak, fps warm, captures | ported (`c730a21`), opt-in `VICTORY_CODE_TABLE_AFTER=1` (in the cache key) |
+| P2 | Translator fixes: `v_mad`/`v_mac` signed-zero add, LDS out-of-bounds reads give 0 and writes are dropped, empty or NaN BVH boxes miss (cxchhh) | Unit tests; captures | **done**, unconditional (correctness): `5a79e11` multiply, `41776b7` LDS, `e3112ab` BVH boxes; their tests pass (271 translator tests, +2) |
+| #43 | Ray-tracing resolve programs not compiled without the builder (`RT_RESOLVE=0`) | Cold run: compiles counted; captures | **deferred**: in cxchhh it leaves the pipelines out and drops their dispatches ("distant coloured specks may show"), through a leave-out mechanism this tree does not have and the list puts under picture trades; its gain is card time, and the frame here is CPU-bound |
+| #44 | The heap buffer-view pass does not mark slots it read as written (`HEAP_LOOK_QUIET`) | In-run A/B | ported (`f1f39cc`), `VICTORY_HEAP_LOOK_QUIET` (upstream efc721780); measuring with #14 |
+| #25 | Decoration bakes upload only the slots they sample (ReVIctory `BAKE_PICKS`, f641546686) | In-run A/B; stall count | **deferred to a driving route**: its gain is while driving (396 stalls of 10-150 ms in 375 s there); this tree's test save bakes 8 times a run, so nothing here can show it |
 | checkpoint | Profile the recording and submitting threads; `PAD_US` and `PAD_CLOSE_US` again: which chain sets the frame now | 2 runs | todo |
 
 ### Batch 2: memory, the picture set, the recording threads' next costs
 
 | Item | What | Measure | Status |
 |---|---|---|---|
-| #26 | Command memory from a pool, one allocator per submission in flight (ReVIctory `PRELUDE_POOL`); its claim is -2.1 GB of 4.3 GB of command memory. First read how much command memory this tree holds after the allocator trim | Memory lines, one run each side | todo |
+| #26 | Command memory from a pool, one allocator per submission in flight (ReVIctory `PRELUDE_POOL`); its claim is -2.1 GB of 4.3 GB of command memory. First read how much command memory this tree holds after the allocator trim | Memory lines, one run each side | todo: here 1,018 host lists alive and 888 preludes in a 300 s run, 7,057 allocators already made again by the trim |
 | #28 | Indirect batch scratch buffers to a pool (#1441); this tree uses `INDIRECT_BATCH` | Memory lines over a long run | todo |
 | #19 | `VICTORY_CARD_BUFFERS_MIN_MB=1` (setting) and #641's `_MIN_KB` | One run each side | todo |
 | P1 | The card full: a small level, not a neutral or old texture; grows back. Taken as one set (cxchhh, without `POOL_FULLEST` unless it is measured) | Captures indoors (black models, faces); VRAM | todo |
@@ -149,3 +150,4 @@ Port any of these only when cheap, with no measurement here, and say so.
 | Date | What happened |
 |---|---|
 | 2026-11-29 | Plan written. Facts checked: `.min()` in `code_dword` (#1) present; `TEXTURE_HASH_EVERY` defaults to 8 and flips by `VICTORY_AB`; the launcher sets `INDIRECT_BATCH=2`; CPU-WORK-2's CA package does not cherry-pick cleanly alone (35 commits under it), but the whole branch fast-forwards `main` |
+| 2026-11-29 | Batch 1: licences checked; CPU-WORK-2 and RAM-WORK merged, `POOL_FULLEST` off; defaults A/B clean; #1, P2, #44 ported and committed; #43 and #25 deferred; `WC_NO_BACK` lime-car lead added |
