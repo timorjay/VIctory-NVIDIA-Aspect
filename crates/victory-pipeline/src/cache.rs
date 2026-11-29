@@ -13,11 +13,20 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::of_parts(converter, &[input])
+    }
+
+    /// The key of the input that is `parts` one after the other, without
+    /// putting them together: the same key as [`CacheKey::new`] of their
+    /// concatenation.
+    pub fn of_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -48,14 +57,25 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let key = CacheKey::new(converter, input);
+        self.get_or_convert_parts(converter, &[input])
+    }
+
+    /// [`Cache::get_or_convert`] of the input that is `parts` one after the
+    /// other: they are put together only when the converter has to run (a
+    /// hit, the usual case, needs no copy of them).
+    pub fn get_or_convert_parts(&self, converter: &dyn Converter, parts: &[&[u8]]) -> Result<PathBuf> {
+        let key = CacheKey::of_parts(converter, parts);
         let path = self.path_for(&key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
+        let input: std::borrow::Cow<'_, [u8]> = match parts {
+            [one] => std::borrow::Cow::Borrowed(one),
+            _ => std::borrow::Cow::Owned(parts.concat()),
+        };
         let output = converter
-            .convert(input)
+            .convert(&input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -120,6 +140,30 @@ mod tests {
             self.runs.fetch_add(1, Ordering::Relaxed);
             Ok(input.to_ascii_uppercase())
         }
+    }
+
+    /// Parts give the key, the entry and the converter's input of their
+    /// concatenation: entries made either way are found the other way.
+    #[test]
+    fn parts_are_the_same_input_as_their_concatenation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            CacheKey::of_parts(&conv, &[b"ab", b"", b"cd"]).to_hex(),
+            CacheKey::new(&conv, b"abcd").to_hex()
+        );
+        let whole = cache.get_or_convert(&conv, b"abcd").unwrap();
+        let parts = cache.get_or_convert_parts(&conv, &[b"ab", b"cd"]).unwrap();
+        assert_eq!(whole, parts);
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1, "the parts found the entry");
+        // A miss given in parts converts their concatenation.
+        let made = cache.get_or_convert_parts(&conv, &[b"ef", b"gh"]).unwrap();
+        assert_eq!(std::fs::read(made).unwrap(), b"EFGH");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 2);
     }
 
     #[test]

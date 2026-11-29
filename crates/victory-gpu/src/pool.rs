@@ -173,6 +173,31 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    /// Whether [`Ranges::take`] would find room for `len` bytes at a
+    /// multiple of `align`.
+    fn fits(&self, len: u64, align: u64) -> bool {
+        self.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
+    }
+
+    /// The free bytes in all.
+    fn free(&self) -> u64 {
+        self.0.values().sum()
+    }
+}
+
+/// Whether a piece goes into the fullest block with room for it, empty ones
+/// last (on by default; `VICTORY_POOL_FULLEST=0`: the first block with room,
+/// as before). After XCL's 8cf249e5, which takes reused tiles from the
+/// fullest partly used heap and leaves draining and empty ones alone:
+/// peak commit 22,042 to 21,818 MB there, steady pools 5,440 to 5,376 MB,
+/// 17% fewer tile mappings, no device loss. Taken by place, a piece went to
+/// whichever block came first, an empty one made ahead or one nearly
+/// drained, which then stayed held by it: a block goes back only when
+/// whole.
+fn fullest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
 }
 
 /// A part of a block.
@@ -247,13 +272,33 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if fullest() {
+            // The fullest ripe block with room; empty ones only when none
+            // that holds pieces has room; the first of equals.
+            let mut best: Option<(usize, (bool, u64))> = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && block.free.fits(len, align)
+                {
+                    let rank = (block.free.whole(size), block.free.free());
+                    if best.is_none_or(|(_, b)| rank < b) {
+                        best = Some((i, rank));
+                    }
+                }
+            }
+            if let Some((i, _)) = best {
+                found = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align)).map(|start| (i, start));
+            }
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -897,6 +942,32 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE, BLOCK);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    /// A piece goes to the fullest block with room for it, before an empty
+    /// one and before a nearly drained one.
+    #[test]
+    fn pieces_go_to_the_fullest_block_with_room() {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT, BLOCK);
+        let mut n = 0;
+        let mut make = || {
+            n += 1;
+            Some(n)
+        };
+        let quarter = BLOCK / 4;
+        // Three blocks: one with three quarters taken, one with one, one empty.
+        let a: Vec<Piece> = (0..3).map(|_| pool.take(quarter, 65536, 0, &mut make).unwrap().0).collect();
+        let b = pool.take(BLOCK / 2, 65536, 0, &mut make).unwrap().0;
+        let c = pool.take(BLOCK / 2, 65536, 0, &mut make).unwrap().0;
+        assert_eq!(pool.blocks(), 2);
+        pool.give(b, 0);
+        pool.give(c, 0);
+        // b's block and c's (the second) hold a half each before: now
+        // block 0 holds three quarters, block 1 nothing once rested.
+        let third = pool.take(quarter, 65536, REST, &mut make).unwrap().0;
+        assert_eq!(third.block, a[0].block, "the fullest block, not the empty one");
+        let more = pool.take(quarter, 65536, REST, &mut make).unwrap().0;
+        assert_eq!(more.block, c.block, "the full one has no room: the empty one next");
     }
 
     #[test]
