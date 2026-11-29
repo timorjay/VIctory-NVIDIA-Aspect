@@ -4705,6 +4705,15 @@ pub(crate) mod sender;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::sends_copied;
 pub(crate) use send::{fused as send_fused, fused_ever as send_fused_ever, fused_room as send_fused_room};
+
+/// Whether a copy in the card's memory may be thin (`crate::shadow::card_thin_on`)
+/// as far as this module goes: what goes up is the submission's own
+/// (`VICTORY_SEND_OWN`), the send thread does not record from CPU sides
+/// (`VICTORY_CARD_RECORD_SEND`), and neither the card's merge
+/// (`VICTORY_CARD_MERGE`) nor the refresh check (`upcheck`) reads them.
+pub(crate) fn thin_allowed() -> bool {
+    send::own() && !card_rec::on() && merge::level() == 0 && !upcheck::on()
+}
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -5333,6 +5342,27 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty, sent_as) } else { None };
         taking.end();
+        // Without the sends' own memory what goes up is copied out of the CPU
+        // sides, which thin copies have not (`crate::shadow::card_thin_on`):
+        // they get theirs, and all of each goes up with the next submission.
+        // This one's shaders read what the card held before.
+        if own.is_none() && crate::shadow::card_thin_on() {
+            let thin: Vec<&Arc<crate::shadow::Shadow>> = dirty.iter().map(|(s, _)| s).filter(|s| s.card_thin()).collect();
+            if !thin.is_empty() {
+                let still = thin.iter().filter(|s| s.card_thin_unsent()).count();
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(
+                        copies = thin.len(),
+                        still_thin = still,
+                        so_far = n,
+                        "the sends of a submission could not be made: its thin copies in the card's memory get their CPU sides, \
+                         and go up whole with the next one (VICTORY_CARD_THIN)"
+                    );
+                }
+            }
+        }
         // The lists recorded by the send thread (`card_rec`), or here.
         let handed = card_rec::handed(self);
         let synced: Vec<Arc<crate::shadow::Shadow>> = dirty.iter().map(|(shadow, _)| shadow.clone()).collect();
@@ -11303,6 +11333,30 @@ impl Meter {
                         per_frame(4) / 1e6,
                         per_frame(5),
                         per_frame(6) / 1e3
+                    );
+                }
+                if crate::shadow::cards() {
+                    // What a CPU side costs, and what VICTORY_CARD_THIN leaves out.
+                    let [unwritten, written, thin, windows, windows_written, windows_thin] = crate::shadow::card_sides_bytes();
+                    let [arena, fallback, made] = [0, 1, 2].map(|i| match i {
+                        2 => crate::shadow::THIN[i].load(Ordering::Relaxed),
+                        _ => crate::shadow::THIN[i].swap(0, Ordering::Relaxed),
+                    });
+                    tracing::info!(
+                        "CPU sides of the host copies in the card's memory: title buffers {} MB no shader was declared to write, {} MB \
+                         shaders write, {} MB not kept; windows {} MB, {} MB shaders write, {} MB not kept (thin copies, \
+                         VICTORY_CARD_THIN is {}); thin copies per frame: {:.1} MB taken straight into the sends, {:.2} MB read out of \
+                         title memory by the sends; {} sides made since the start",
+                        unwritten >> 20,
+                        written >> 20,
+                        thin >> 20,
+                        windows >> 20,
+                        windows_written >> 20,
+                        windows_thin >> 20,
+                        if crate::shadow::card_thin_on() { "on" } else { "off" },
+                        arena as f64 / 1e6 / frames,
+                        fallback as f64 / 1e6 / frames,
+                        made
                     );
                 }
                 let making = crate::pipeline::making();

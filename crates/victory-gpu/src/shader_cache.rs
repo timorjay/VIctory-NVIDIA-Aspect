@@ -227,7 +227,9 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+    // The key's input is the build, then the container: hashed in two
+    // parts, put together only if it has to be translated.
+    let input: [&[u8]; 2] = [&build[..], container];
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
@@ -239,7 +241,7 @@ fn cached(
         // and every draw with it was dropped for the whole run. It is
         // translated without the cache then (a translation that fails fails
         // the same way again, and that error is the shader's).
-        let path = match cache.get_or_convert(&converter, &input) {
+        let path = match cache.get_or_convert_parts(&converter, &input) {
             Ok(path) => path,
             Err(e) => {
                 let translated = (converter.translate)(container);
@@ -250,7 +252,7 @@ fn cached(
                 return translated;
             }
         };
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some(shader) = std::fs::read(&path).ok().and_then(decode_owned) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
@@ -366,7 +368,33 @@ fn encode(s: &HostShader) -> Vec<u8> {
     out
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 fn decode(bytes: &[u8]) -> Option<HostShader> {
+    let (mut shader, dxil) = decode_parts(bytes)?;
+    shader.dxil = bytes[dxil].to_vec();
+    Some(shader)
+}
+
+/// [`decode`] of a cache file's bytes read whole: the host code is moved to
+/// the front of the file's own buffer, which becomes the shader's `dxil`,
+/// instead of being copied out of it (after XCL's 3ceadfb6, "reuse unsplit
+/// cache file buffers": about half the heap's peak while warm caches load,
+/// and 27-35% faster loads of 4-16 MiB there). Every shader of a warm cache
+/// was a buffer of the file's size and another of its code's, the first
+/// freed at once: tens of kilobytes each, past the size the process heap's
+/// low-fragmentation buckets serve, which is what slows later allocations.
+fn decode_owned(mut bytes: Vec<u8>) -> Option<HostShader> {
+    let (mut shader, dxil) = decode_parts(&bytes)?;
+    let len = dxil.len();
+    bytes.copy_within(dxil, 0);
+    bytes.truncate(len);
+    shader.dxil = bytes;
+    Some(shader)
+}
+
+/// A cache file's shader, but for its host code (left empty), and where in
+/// `bytes` that code lies.
+fn decode_parts(bytes: &[u8]) -> Option<(HostShader, std::ops::Range<usize>)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -387,7 +415,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         return None;
     }
     let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
+    let dxil = {
+        let n = r.word()? as usize;
+        let at = bytes.len() - r.0.len();
+        r.take(n)?;
+        at..at + n
+    };
     let n = r.word()? as usize;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -436,9 +469,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(HostShader {
+    r.0.is_empty().then_some((HostShader {
         stage,
-        dxil,
+        dxil: Vec::new(),
         user_data,
         samplers,
         static_samplers,
@@ -447,7 +480,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         half_views,
-    })
+    }, dxil))
 }
 
 #[cfg(test)]
@@ -534,6 +567,9 @@ mod tests {
     fn entries_round_trip_and_reject_damage() {
         let bytes = encode(&shader());
         assert_eq!(decode(&bytes), Some(shader()));
+        // The file's own buffer, its code moved to the front: the same shader.
+        assert_eq!(decode_owned(bytes.clone()), Some(shader()));
+        assert_eq!(decode_owned(bytes[..bytes.len() - 1].to_vec()), None);
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);

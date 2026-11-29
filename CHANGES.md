@@ -8,6 +8,81 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## RAM-WORK: what carries over from XCL (2026-11-29, branch `RAM-WORK`)
+
+XCL ([xcl-dev/xcl](https://github.com/xcl-dev/xcl), a different emulator) was read at `d8bd9a3` for its memory work since
+2026-11-01. Its announcement's "1,024 pending pipelines shared 80 KiB of shader payload instead of 80 MiB" is not in its
+public code; this tree already keeps one container per content hash for every pending pipeline. Its largest video-memory
+gains (sparse windows of the page pool in the card's memory) belong to a design this tree does not have. What applies,
+and keeps to the lesson of the measured merge above (no churn of blocks past the low-fragmentation heap's sizes):
+
+| Commit | What it does | From XCL | Switch (default) |
+|---|---|---|---|
+| `98df5dd` | A shader read from the cache keeps the file's own buffer as its code (moved to the front) instead of copying the code out of it | 3ceadfb6 (about half the heap's peak while warm caches load there) | |
+| `8699e1f` | A cache lookup hashes the build and the container as two parts (the same key) and puts them together only to translate: no copy of the container per hit | in the spirit of 3ceadfb6 | |
+| `f2ede51` | A piece of the texture or staging pools goes to the fullest block with room, empty blocks last, so draining blocks empty out and go back | 8cf249e5 (peak commit -224 MB, pools -64 MB, 17% fewer tile mappings there) | `VICTORY_POOL_FULLEST` (on) |
+
+**Not measured here** (no Windows PC): checked with `cargo check` for `x86_64-pc-windows-msvc`, with and without
+diagnostics, `victory-pipeline`'s tests (a new one for the parted key) and the pool's tests run on their own.
+
+### Title memory on the card with no copy in the PC's memory (`VICTORY_CARD_THIN`, off)
+
+XCL mirrors the title's page pool on the card and keeps no host copy of it (sparse windows: per-64-byte hashes decide
+what goes up). This tree's copies in the card's memory (title buffers past `card_limits`, and windows with
+`VICTORY_CARD_WINDOWS_MB`) each keep a full CPU side in the PC's memory. While no shader is declared to write a copy,
+nothing compares with that side (`VICTORY_SEND_CHANGED` is off), and it only stands between title memory and the
+sends. With `VICTORY_CARD_THIN=1` (`buffers` or `windows` for one kind):
+
+- such a copy has no CPU side: its refresh copies the pages the title wrote straight into the sends' arena, on the same
+  helper threads, and the send takes them from there (one copy of each sent byte fewer, and no copy-engine copy);
+- what the arena holds no note for is read out of title memory by the submitting thread, by the fault-safe copy;
+- when shaders are first declared to write the copy (a dispatch's view, a range they pick, a copy in a list, the
+  structure builder's stores), it gets its side then, filled from title memory, and all of it goes up with the next
+  sends. Every such declaration comes before that submission's sends are taken, so both sides are the same when its
+  shaders start, as the compare and merge assume. Without memory for the side, its shader writes stay on the card (as
+  for write-combined memory) and the log says so.
+
+The memory line now has a "CPU sides" line: bytes of title-buffer copies and windows nobody declared a write for (what
+the switch leaves out), of those shaders write, and of those left out. With the switch, `VICTORY_CARD_WINDOWS_MB`
+moves windows, most of the memory the card shares, off the PC's memory entirely. That is the step from "a copy on the
+card" to XCL's "the card holds title memory".
+
+| Commit | What it does | Switch (default) |
+|---|---|---|
+| `8a0f234` | `VICTORY_WINDOWS_BAR_MB=auto`: windows in card memory the CPU maps sized as on a small-RAM PC (3,072 MiB, a quarter of the budget at most), on any PC | (number or unset, as before) |
+| `a152ec2`, `86f2fac` | Thin copies in the card's memory, the "CPU sides" memory line | `VICTORY_CARD_THIN` (off) |
+
+**To measure** (31 GB PC, baseline profile, `scripts/ab.ps1`, warm cache; the new lines are in every build):
+
+1. `-More @{VICTORY_WINDOWS_BAR_MB='auto'}` against none: private memory, shared GPU memory, frame times, captures.
+2. `VICTORY_CARD_THIN=buffers` against off: the "CPU sides" line gives the RAM it takes off; check the frame times,
+   that "read out of title memory by the sends" stays near 0, and captures (skinned bodies, the world heap).
+3. `VICTORY_CARD_THIN=1` with `VICTORY_CARD_WINDOWS_MB=1024`, against `VICTORY_CARD_WINDOWS_MB=1024` alone and against
+   neither: the windows' bytes leave the PC's memory with the switch, and the card's budget takes them.
+
+**Not done: XCL's sparse windows themselves.** They replace windows with one mirror of the page pool in reserved
+(tiled) buffers on the card, made resident as touched (XCL `XCL_SPARSE_LAZY`: 7,503 -> 3,022 MB of card memory on a
+3060 Ti). That is about 15,000 lines there (`sparse.rs`, `uma.rs`) and touches how every view of title memory is bound,
+which no check here can stand in for. Tile mappings are also a known risk in this tree: into an opened heap they remove
+the device (`inplace.rs`). Thin windows above give the RAM half of it within this design. The other half, one copy of
+memory several windows overlap, is worth doing only if run 3 shows windows on the card pay.
+
+**Not measured here** (no Windows PC): `cargo check` and `cargo clippy` for `x86_64-pc-windows-msvc`, with and without
+diagnostics (no new warnings), and the arena's cover test run on its own.
+
+### Looked at in XCL, not taken
+
+- Already here in another form: allocator spares and idle resets (`VICTORY_ALLOCATOR_TRIM_S`), DirectStorage and Opus
+  scratch reuse, commit-aware pipeline workers (`VICTORY_PIPELINE_COMMIT_GATE`), the memory line by owner, small (4 KiB)
+  texture placements, and the video-memory budget in the memory line.
+- Not applicable: per-namespace allocator pools (bf42a6ee), the RAM cap of driver blobs (our library is a mapped file),
+  sparse-window and tile-pool work (our page pool stays in the PC's memory; `tiles.rs` levels on demand is off).
+- Not taken: evicting compute pipelines under pressure (a hitch to rebuild; no measurement there), a bounded cache of
+  translations (dropping and re-reading code is the churn the merge measured), dropping top mips (picture).
+- To try on a test PC, no code: the Segment Heap for `victory.exe` (Image File Execution Options,
+  `FrontEndHeapDebugOptions` = 0x08, as administrator), against the process heap's fragmentation that the merge's A/B
+  found slowing allocations.
+
 ## CPU-WORK, measured and merged (2026-11-29)
 
 Branch `CPU-WORK` (rounds one to four below, made without a Windows PC) ran in the title here for the first
