@@ -73,6 +73,12 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// A per-material ray-tracing resolve (`*:CS_RaytracingResolve`) whose
+    /// pipelines are made without waiting ([`make::async_resolves`]): worked
+    /// out at creation, before the container is let go, and only with the
+    /// structure builder (always `false` without `VICTORY_BVH_BUILDER=1`).
+    #[cfg(windows)]
+    pub(crate) rt_resolve: bool,
     /// Boxed: most containers are never translated, and a translation
     /// inline was some 270 bytes of each.
     #[cfg(windows)]
@@ -131,6 +137,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 builder: OnceLock::new(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                rt_resolve: stage == "compute" && make::async_resolves() && make::rt_resolve(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
