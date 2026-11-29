@@ -129,6 +129,42 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// Since the last line: the title's DirectStorage enqueues that took no
+/// scheduler's lock, and those that took it to look at their lane again
+/// (victory-hle, `VICTORY_DSTORAGE_BATCH`).
+static DSTORAGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// victory-hle: an enqueue with `VICTORY_DSTORAGE_BATCH`, `avoided` if it
+/// took no scheduler's lock.
+pub fn dstorage(avoided: bool) {
+    DSTORAGE[usize::from(!avoided)].fetch_add(1, Relaxed);
+}
+
+/// The frame-rate line's part about the title's I/O calls: kernel reads into
+/// title memory that took no guards' lock (`VICTORY_IO_UNLOCKED`), and
+/// DirectStorage enqueues that took no scheduler's lock
+/// (`VICTORY_DSTORAGE_BATCH`), per frame; nothing while neither is on or
+/// counted.
+pub(crate) fn io_line(frames: f64) {
+    let (io, io_on) = crate::watch::io_unlocked_counts();
+    let d: Vec<u64> = DSTORAGE.iter().map(|n| n.swap(0, Relaxed)).collect();
+    if !io_on && io.iter().all(|&n| n == 0) && d.iter().all(|&n| n == 0) {
+        return;
+    }
+    let frames = frames.max(1e-9);
+    tracing::info!(
+        "the title's I/O per frame: {:.1} kernel reads into title memory without the guards' lock ({:.2} MB), {:.1} the locked way \
+         after all (VICTORY_IO_UNLOCKED {}); {:.1} DirectStorage enqueues without the scheduler's lock, {:.1} with it \
+         (VICTORY_DSTORAGE_BATCH)",
+        io[0] as f64 / frames,
+        io[1] as f64 / 1e6 / frames,
+        io[2] as f64 / frames,
+        if io_on { "on" } else { "off" },
+        d[0] as f64 / frames,
+        d[1] as f64 / frames,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

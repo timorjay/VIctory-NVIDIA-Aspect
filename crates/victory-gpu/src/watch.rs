@@ -2752,6 +2752,9 @@ fn open_unlocked(block: usize) -> bool {
 /// whoever takes the lock, before anything else ([`guards`]).
 fn settle(g: &mut Guards) {
     use std::sync::atomic::Ordering::SeqCst;
+    // (The kernel's writes that took no lock, `VICTORY_IO_UNLOCKED`: one
+    // load while there are none.)
+    settle_kernel(g);
     if TO_SETTLE.load(SeqCst) == 0 {
         return;
     }
@@ -2895,8 +2898,9 @@ fn publish(pages: &[usize]) {
             PUBLISHED.set(page);
             // (Put there since, or opened by a fault since: whoever did
             // clears the bit after this is set, or its own bit is found
-            // here.)
-            if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
+            // here. So for a kernel write that took no lock and cleared the
+            // bit before this set it: its slot, `KERNEL_NOW`.)
+            if BESIDE.any(page, page + 1) || unsettled(page, page + 1) || KERNEL_NOW.any(page, page + 1) {
                 PUBLISHED.clear(page);
             }
         }
@@ -3349,6 +3353,7 @@ struct Guards {
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
         self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+            || KERNEL_NOW.any(block, block + 1)
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -3927,6 +3932,12 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     // 2 fps, without this).
     if soft_block(block) {
         PROTECTED.set(block);
+        // (After the bit: a read that took no lock and did not see it is
+        // seen here, [`KERNEL_NOW`].)
+        if KERNEL_NOW.any(block, block + 1) {
+            PROTECTED.clear(block);
+            return false;
+        }
         g.protected.insert(block);
         SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
@@ -3936,6 +3947,12 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     }
     // Ahead of the protection.
     PROTECTED.set(block);
+    // The kernel writes it, and took no lock: as when it is left alone
+    // (after the bit, [`KERNEL_NOW`]).
+    if KERNEL_NOW.any(block, block + 1) {
+        PROTECTED.clear(block);
+        return false;
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -3997,6 +4014,10 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
+    // The kernel writes some of them, and took no lock (seen after the bits,
+    // [`KERNEL_NOW`]): those are left as they are, neither guarded nor
+    // clean, and told as written at the next asking, as blocks left alone.
+    let kernel = KERNEL_NOW.any(from, to);
     // Views in the runtime's books alone ([`use_soft_views`]) are guarded
     // there: the host has a placeholder at their addresses, would refuse,
     // and the block would count as not there (left out of its copies).
@@ -4004,12 +4025,16 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     // written first ([`title_memory_making_real`]).
     let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
-    if soft.is_empty() && set(from, to) {
+    if soft.is_empty() && !kernel && set(from, to) {
         note(g, from, to);
         return;
     }
     let mut uncommitted_until = from;
     for block in from..to {
+        if kernel && KERNEL_NOW.any(block, block + 1) {
+            PROTECTED.clear(block);
+            continue;
+        }
         if in_books(block) {
             note(g, block, block + 1);
             SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4143,9 +4168,229 @@ pub fn writing(at: usize, len: usize) {
     crate::descriptor::host::remapped(at, len);
 }
 
+// Kernel writes without the guards' lock (`VICTORY_IO_UNLOCKED`).
+//
+// `ReadFile` and `fread` into title memory (victory-hle `files`), and the
+// raw DirectStorage reads, tell us first ([`kernel_writing`]), and both that
+// call and the drop of what it returns took the guards' lock: twice a read,
+// on the title's I/O threads. That lock is the one our submitting thread and
+// its helpers hold while they guard a submission's memory ([`guard`]): one
+// hold is the scan of a range's words and one run's protection change
+// (`VirtualProtect` over the run, and over every other view of its pages,
+// [`cover`]), the lock let go between runs; [`open`] of a read into guarded
+// memory holds it for a protection change a block; the runtime's mapping
+// changes ([`title_memory_changed`], [`views_mapped`]) for their ranges. By
+// the measurements in [`guard_spin`]'s note it is held a few microseconds at
+// a time, about 6 ms of a 42 ms frame in all, and waited for longest (7 to
+// 13 ms) when its holder is not running: with some 8.7 of 8 cores busy
+// (docs/CPU-WORK-2.md), a holder put aside holds it for a time slice. A read
+// stood behind that, twice.
+//
+// A read into memory none of whose blocks is guarded (read-only by our
+// hand, [`PROTECTED`]) or guarded with other views of its pages
+// ([`ALIASED`]) has nothing to open: what the lock gave it was only that no
+// guard is taken of its blocks until it is done (`Guards::kernel`). Here
+// that is a slot of [`KERNEL_NOW`] instead, which whoever guards a block
+// looks at after the block's `PROTECTED` bit is set and before its
+// protection changes ([`protect_here`], [`protect_alias`]); the read sets
+// its slot before it looks at the bits: of the two, one sees the other (both
+// in one order of all SeqCst operations), and it goes the locked way, or the
+// block is left as it is and told as written, as one in `Guards::kernel` is.
+// What else the locked way did, the range's blocks forgotten as known holes
+// (`Guards::absent`, `held`), is done by the next holder of the lock
+// ([`settle`]), before anything else, as for write faults that take no
+// lock; their `PUBLISHED` bits are cleared before the read, and [`publish`]
+// takes back one it sets in a slot's range.
+
+/// Blocks (first, past the last) the kernel writes now, taken without the
+/// guards' lock ([`kernel_writing`]).
+static KERNEL_NOW: Slots = Slots::new();
+
+/// A few ranges of blocks, each in a slot of its own, that any thread can
+/// take, give back and look at without a lock: a bit a slot in `used`, and
+/// the range packed as `first << 32 | last` (0: none). Block numbers fit 31
+/// bits (`Bits::PIECES`, 128 TiB of 64 KiB blocks).
+struct Slots {
+    used: std::sync::atomic::AtomicU32,
+    ranges: [std::sync::atomic::AtomicU64; Slots::COUNT],
+}
+
+impl Slots {
+    /// More than the threads that read at once (the title's few, and the
+    /// storage workers); a read that finds none free goes the locked way.
+    const COUNT: usize = 32;
+
+    const fn new() -> Slots {
+        Slots { used: std::sync::atomic::AtomicU32::new(0), ranges: [const { std::sync::atomic::AtomicU64::new(0) }; Slots::COUNT] }
+    }
+
+    /// `[first, last)` packed, if it is a range a slot can hold.
+    fn pack(first: usize, last: usize) -> Option<u64> {
+        (first < last && last <= u32::MAX as usize).then_some((first as u64) << 32 | last as u64)
+    }
+
+    /// Takes a free slot for `[first, last)`: which, or `None` (none free, or
+    /// no range a slot can hold). The range is in it when this returns.
+    fn take(&self, first: usize, last: usize) -> Option<usize> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let range = Slots::pack(first, last)?;
+        let mut used = self.used.load(SeqCst);
+        loop {
+            let slot = (!used).trailing_zeros() as usize;
+            if slot >= Slots::COUNT {
+                return None;
+            }
+            match self.used.compare_exchange_weak(used, used | 1 << slot, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.ranges[slot].store(range, SeqCst);
+                    return Some(slot);
+                }
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    /// Gives back a slot [`Slots::take`] gave.
+    fn give(&self, slot: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.ranges[slot].store(0, SeqCst);
+        self.used.fetch_and(!(1 << slot), SeqCst);
+    }
+
+    /// Whether a slot's range has a block of `[first, last)`. One load while
+    /// no slot is taken. (A slot being taken or given back may be seen with
+    /// no range, or with that of its last taker: who relies on this looks
+    /// after a store the taker looks at after its own, as [`KERNEL_NOW`]
+    /// says.)
+    fn any(&self, first: usize, last: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut used = self.used.load(SeqCst);
+        while used != 0 {
+            let slot = used.trailing_zeros() as usize;
+            used &= used - 1;
+            let range = self.ranges[slot].load(SeqCst);
+            let (from, to) = ((range >> 32) as usize, (range & u64::from(u32::MAX)) as usize);
+            if range != 0 && from < last && first < to {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Ranges of blocks read into without the guards' lock whose known holes
+/// the next holder of the lock forgets ([`settle`]), and how many.
+static KERNEL_OPENED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static KERNEL_TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the kernel's writes into title memory nothing guards take no
+/// guards' lock ([`KERNEL_NOW`]; `VICTORY_IO_UNLOCKED=1`, off unless set;
+/// diagnostics builds switch it while the title runs by `VICTORY_AB`: each
+/// read remembers the way it took, and the guards look at the slots either
+/// way). Tests choose per thread ([`IO_UNLOCKED_IN_TEST`]).
+fn io_unlocked() -> bool {
+    #[cfg(test)]
+    {
+        IO_UNLOCKED_IN_TEST.get().unwrap_or_else(|| crate::asked!("VICTORY_IO_UNLOCKED"))
+    }
+    #[cfg(not(test))]
+    {
+        crate::asked!("VICTORY_IO_UNLOCKED")
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`io_unlocked`], for this thread's reads: `None` follows the switch.
+    static IO_UNLOCKED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Diagnostics, since the last line: kernel writes taken without the
+/// guards' lock, their bytes, and those that went the locked way after all
+/// (guarded or aliased blocks found, or no slot free).
+#[cfg(feature = "diagnostics")]
+static IO_UNLOCKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`IO_UNLOCKED`], taken, and whether the switch is on now.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn io_unlocked_counts() -> ([u64; 3], bool) {
+    (std::array::from_fn(|i| IO_UNLOCKED[i].swap(0, std::sync::atomic::Ordering::Relaxed)), io_unlocked())
+}
+
+/// [`kernel_writing`] without the guards' lock: what it returns, if the
+/// range has no guarded or aliased block and a slot was free.
+fn kernel_writing_unlocked(at: usize, len: usize, first: usize, last: usize) -> Option<KernelWrite> {
+    // (Past 4 GiB, a range is the title's `fread` asking for more than a
+    // file can hold: the bits' walk is the locked way's.)
+    if len == 0 || last - first > 1 << 16 {
+        return None;
+    }
+    #[cfg(feature = "diagnostics")]
+    let fell = || IO_UNLOCKED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(slot) = KERNEL_NOW.take(first, last) else {
+        #[cfg(feature = "diagnostics")]
+        fell();
+        return None;
+    };
+    // After the slot is set (`KERNEL_NOW`). A block being opened by a fault
+    // that took no lock is `PROTECTED` still, and so is another view a fault
+    // told as written ([`TOLD`]).
+    if PROTECTED.any(first, last) || ALIASED.any(first, last) {
+        KERNEL_NOW.give(slot);
+        #[cfg(feature = "diagnostics")]
+        fell();
+        return None;
+    }
+    // Before the read: whoever notes one published after this looks at the
+    // slot ([`publish`]).
+    PUBLISHED.clear_all(first, last);
+    {
+        let mut opened = KERNEL_OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        opened.push((first, last));
+        KERNEL_TO_SETTLE.store(opened.len(), std::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        IO_UNLOCKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IO_UNLOCKED[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    crate::descriptor::host::remapped(at, len);
+    Some(KernelWrite(first, last, Some(slot)))
+}
+
+/// [`settle`]'s part for the reads taken without the lock
+/// ([`kernel_writing_unlocked`]): what the locked way does under it.
+fn settle_kernel(g: &mut Guards) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if KERNEL_TO_SETTLE.load(SeqCst) == 0 {
+        return;
+    }
+    let opened = {
+        let mut opened = KERNEL_OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        KERNEL_TO_SETTLE.store(0, SeqCst);
+        std::mem::take(&mut *opened)
+    };
+    for (first, last) in opened {
+        forget_absent(g, first, last);
+    }
+}
+
+/// Nothing known of the holes of `[first, last)` stands: the kernel writes
+/// there.
+fn forget_absent(g: &mut Guards, first: usize, last: usize) {
+    let absent: Vec<usize> = g.absent.range(first..last).collect();
+    for block in absent {
+        g.absent.remove(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
+}
+
 /// The kernel writes title memory `[at, at + len)` until what this returns
-/// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+/// is dropped ([`kernel_writing`]): its blocks, and the slot of
+/// [`KERNEL_NOW`] it holds if it took no lock.
+pub struct KernelWrite(usize, usize, Option<usize>);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -4158,27 +4403,34 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // in the runtime's books alone real ([`SoftViews`]): made so first.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    // Nothing guarded there: no lock (`VICTORY_IO_UNLOCKED`, [`KERNEL_NOW`]).
+    if light()
+        && io_unlocked()
+        && let Some(writing) = kernel_writing_unlocked(at, len, first, last)
+    {
+        return writing;
+    }
     {
         let mut g = guards_timed();
         open(&mut g, at, at.saturating_add(len));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
-            let absent: Vec<usize> = g.absent.range(first..last).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
-            }
+            forget_absent(&mut g, first, last);
             g.kernel.push((first, last));
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, if len == 0 { first } else { last }, None)
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
+        if let Some(slot) = self.2 {
+            // Its blocks may be guarded again, and are told as written at the
+            // next asking (none of them is clean: none was guarded).
+            KERNEL_NOW.give(slot);
+            return;
+        }
         if self.0 == self.1 {
             return;
         }
@@ -5536,6 +5788,143 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    /// The slots of the kernel's writes that take no lock (`KERNEL_NOW`):
+    /// taken, looked at and given back with no lock, and as many at once as
+    /// there are slots.
+    #[test]
+    fn kernel_slots_are_taken_and_given_back() {
+        let slots = Slots::new();
+        assert!(!slots.any(0, usize::MAX));
+        assert_eq!(Slots::pack(5, 5), None);
+        assert_eq!(Slots::pack(1, u32::MAX as usize + 1), None);
+        assert_eq!(slots.take(7, 7), None);
+        let a = slots.take(10, 20).expect("a slot");
+        let b = slots.take(0, 1).expect("a slot");
+        assert_ne!(a, b);
+        assert!(slots.any(19, 30) && slots.any(0, 11) && slots.any(15, 16));
+        assert!(!slots.any(20, 30) && !slots.any(1, 10));
+        slots.give(a);
+        assert!(!slots.any(10, 20) && slots.any(0, 1));
+        let all: Vec<usize> = (0..Slots::COUNT - 1).map(|i| slots.take(100 + i, 101 + i).expect("a slot")).collect();
+        assert_eq!(slots.take(500, 501), None, "every slot is taken");
+        assert!((0..Slots::COUNT - 1).all(|i| slots.any(100 + i, 101 + i)));
+        slots.give(all[3]);
+        assert_eq!(slots.take(500, 501), Some(all[3]));
+        assert!(slots.any(500, 501) && !slots.any(103, 104));
+    }
+
+    /// The same from many threads: no slot is had by two at once, and what
+    /// one holds is seen by the others.
+    #[test]
+    fn kernel_slots_are_had_by_one_at_a_time() {
+        static SLOTS: Slots = Slots::new();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for round in 0..2_000 {
+                        let first = 1_000 * t + round % 500;
+                        if let Some(slot) = SLOTS.take(first, first + 1) {
+                            assert!(SLOTS.any(first, first + 1));
+                            SLOTS.give(slot);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(SLOTS.used.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!SLOTS.any(0, usize::MAX));
+    }
+
+    /// A kernel read into view memory nothing guards takes no guards' lock
+    /// (`VICTORY_IO_UNLOCKED`): it is told and done while another thread
+    /// holds the lock; a refresh meanwhile tells its block as written and
+    /// leaves it open, and the first after it guards it again. One into a
+    /// guarded block goes the locked way, which opens it, as before.
+    #[test]
+    fn a_kernel_read_into_what_nothing_guards_takes_no_lock() {
+        use std::io::{Read, Seek, Write};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        // SAFETY: a pagefile section of two blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (2 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK)
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        let pages = |block: usize| at / PAGE + block..at / PAGE + block + 1;
+        // The second block guarded, the first not.
+        assert!(guard(at + BLOCK, at + 2 * BLOCK).is_some());
+        assert!(!writable(at + BLOCK) && writable(at));
+        let file = |text: &[u8]| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(text).unwrap();
+            file.rewind().unwrap();
+            file
+        };
+        // With the guards' lock held here, on another thread.
+        let (to, from) = std::sync::mpsc::channel();
+        {
+            let _held = guards();
+            let into = at + 100;
+            std::thread::spawn(move || {
+                IO_UNLOCKED_IN_TEST.set(Some(true));
+                let writing = kernel_writing(into, 13);
+                let unlocked = writing.2.is_some();
+                // SAFETY: 13 bytes of our view, nothing else refers to them.
+                let into = unsafe { std::slice::from_raw_parts_mut(into as *mut u8, 13) };
+                let read = file(b"from the disk").read(into).ok();
+                drop(writing);
+                to.send((unlocked, read)).unwrap();
+            });
+            assert_eq!(from.recv_timeout(std::time::Duration::from_secs(20)), Ok((true, Some(13))), "done without the lock");
+        }
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::slice::from_raw_parts((at + 100) as *const u8, 13) }, b"from the disk");
+        IO_UNLOCKED_IN_TEST.set(Some(true));
+        let writing = kernel_writing(at + 200, 13);
+        assert!(writing.2.is_some());
+        for _ in 0..2 {
+            assert_eq!(guard(at, at + 2 * BLOCK), Some(pages(0).collect()), "the kernel may be writing it");
+            assert!(writable(at) && !writable(at + BLOCK));
+            assert!(!published(at, at + BLOCK));
+        }
+        // SAFETY: as above.
+        let into = unsafe { std::slice::from_raw_parts_mut((at + 200) as *mut u8, 13) };
+        assert_eq!(file(b"and once more").read(into).expect("the kernel's write lands"), 13);
+        drop(writing);
+        assert_eq!(guard(at, at + 2 * BLOCK), Some(pages(0).collect()));
+        assert!(!writable(at));
+        assert_eq!(guard(at, at + 2 * BLOCK), Some(Vec::new()));
+        // Guarded now: the locked way, which opens it.
+        let writing = kernel_writing(at + 300, 13);
+        assert!(writing.2.is_none() && writable(at));
+        // SAFETY: as above.
+        let into = unsafe { std::slice::from_raw_parts_mut((at + 300) as *mut u8, 13) };
+        assert_eq!(file(b"guarded first").read(into).expect("the kernel's write lands"), 13);
+        drop(writing);
+        IO_UNLOCKED_IN_TEST.set(None);
+        assert_eq!(guard(at, at + 2 * BLOCK), Some(pages(0).collect()));
+        title_memory_unmapping(at, 2 * BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// The tests of the kernel's writes, with those into what nothing guards
+    /// taking no lock (`VICTORY_IO_UNLOCKED`): every asking says what it
+    /// said. (A hole the kernel is to write takes no lock; a guarded block,
+    /// the locked way.)
+    #[test]
+    fn kernel_reads_that_take_no_lock_tell_the_same() {
+        IO_UNLOCKED_IN_TEST.set(Some(true));
+        a_refresh_leaves_open_what_the_kernel_is_writing();
+        what_is_left_alone_is_no_known_hole();
+        IO_UNLOCKED_IN_TEST.set(None);
     }
 
     /// A refresh during a change of mapping guards nothing the runtime has
