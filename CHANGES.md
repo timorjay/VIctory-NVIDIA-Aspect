@@ -50,7 +50,7 @@ card" to XCL's "the card holds title memory".
 | Commit | What it does | Switch (default) |
 |---|---|---|
 | `8a0f234` | `VICTORY_WINDOWS_BAR_MB=auto`: windows in card memory the CPU maps sized as on a small-RAM PC (3,072 MiB, a quarter of the budget at most), on any PC | (number or unset, as before) |
-| the commit after it | Thin copies in the card's memory, the "CPU sides" memory line | `VICTORY_CARD_THIN` (off) |
+| `a152ec2`, `86f2fac` | Thin copies in the card's memory, the "CPU sides" memory line | `VICTORY_CARD_THIN` (off) |
 
 **To measure** (31 GB PC, baseline profile, `scripts/ab.ps1`, warm cache; the new lines are in every build):
 
