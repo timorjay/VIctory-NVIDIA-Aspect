@@ -8,6 +8,36 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## RAM-WORK: what carries over from XCL (2026-11-29, branch `RAM-WORK`)
+
+XCL ([xcl-dev/xcl](https://github.com/xcl-dev/xcl), a different emulator) was read at `d8bd9a3` for its memory work since
+2026-11-01. Its announcement's "1,024 pending pipelines shared 80 KiB of shader payload instead of 80 MiB" is not in its
+public code; this tree already keeps one container per content hash for every pending pipeline. Its largest video-memory
+gains (sparse windows of the page pool in the card's memory) belong to a design this tree does not have. What applies,
+and keeps to the lesson of the measured merge above (no churn of blocks past the low-fragmentation heap's sizes):
+
+| Commit | What it does | From XCL | Switch (default) |
+|---|---|---|---|
+| `98df5dd` | A shader read from the cache keeps the file's own buffer as its code (moved to the front) instead of copying the code out of it | 3ceadfb6 (about half the heap's peak while warm caches load there) | |
+| `8699e1f` | A cache lookup hashes the build and the container as two parts (the same key) and puts them together only to translate: no copy of the container per hit | in the spirit of 3ceadfb6 | |
+| `f2ede51` | A piece of the texture or staging pools goes to the fullest block with room, empty blocks last, so draining blocks empty out and go back | 8cf249e5 (peak commit -224 MB, pools -64 MB, 17% fewer tile mappings there) | `VICTORY_POOL_FULLEST` (on) |
+
+**Not measured here** (no Windows PC): checked with `cargo check` for `x86_64-pc-windows-msvc`, with and without
+diagnostics, `victory-pipeline`'s tests (a new one for the parted key) and the pool's tests run on their own.
+
+### Looked at in XCL, not taken
+
+- Already here in another form: allocator spares and idle resets (`VICTORY_ALLOCATOR_TRIM_S`), DirectStorage and Opus
+  scratch reuse, commit-aware pipeline workers (`VICTORY_PIPELINE_COMMIT_GATE`), the memory line by owner, small (4 KiB)
+  texture placements, and the video-memory budget in the memory line.
+- Not applicable: per-namespace allocator pools (bf42a6ee), the RAM cap of driver blobs (our library is a mapped file),
+  sparse-window and tile-pool work (our page pool stays in the PC's memory; `tiles.rs` levels on demand is off).
+- Not taken: evicting compute pipelines under pressure (a hitch to rebuild; no measurement there), a bounded cache of
+  translations (dropping and re-reading code is the churn the merge measured), dropping top mips (picture).
+- To try on a test PC, no code: the Segment Heap for `victory.exe` (Image File Execution Options,
+  `FrontEndHeapDebugOptions` = 0x08, as administrator), against the process heap's fragmentation that the merge's A/B
+  found slowing allocations.
+
 ## CPU-WORK, measured and merged (2026-11-29)
 
 Branch `CPU-WORK` (rounds one to four below, made without a Windows PC) ran in the title here for the first
