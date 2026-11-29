@@ -47,10 +47,20 @@
 //! - Memory the write watch stops answering for is copied whole again at
 //!   each refresh: only copies whose memory is watched (by the kernel or the
 //!   guards) when the range is declared are left on the card.
+//!
+//! Every place that reads such memory on the CPU after shaders wrote it is
+//! listed, with whether it can happen here, in `docs/wc-no-back-reads.md`.
+//! `VICTORY_WC_READS` counts the reads of our submissions' steps that land
+//! on what is left ([`reads_counted`]); `VICTORY_WC_BACK_ON_READ` brings it
+//! back first ([`back_on_read`], `crate::host`'s `wc_back`).
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+use crate::shadow::Shadow;
+
+mod left;
 
 /// The console's write-combined protection bit.
 pub(crate) const WRITE_COMBINE: u32 = 0x400;
@@ -151,6 +161,14 @@ pub fn title_memory_unprotected(at: usize, len: usize) {
         cut(&mut regions, from, to);
         CHANGES.fetch_add(1, Ordering::Release);
     }
+    drop(regions);
+    // What shaders left there is of no account any more.
+    if HELD.load(Ordering::Acquire) {
+        book_change(|book| {
+            book.left.cut_everywhere(from as usize, to as usize);
+            true
+        });
+    }
 }
 
 /// Takes `[from, to)` out of `map`'s ranges: those it overlaps keep their
@@ -228,6 +246,247 @@ fn lies_in(seen: &Seen, start: u64, copy_len: u64, address: u64, len: u64, least
         3 => holds(address, address + len),
         _ => false,
     }
+}
+
+/// Whether the steps of a submission that read title memory on the CPU
+/// where shaders' writes were left on the card first bring those bytes back
+/// (`VICTORY_WC_BACK_ON_READ=1`; off by default; with `VICTORY_AB` naming
+/// it, on and off while the title runs).
+///
+/// With [`on`], what a declared range's shaders write in write-combined
+/// memory stays in the copy's card side, and title memory keeps the older
+/// bytes. Upstream's cutscenes went near black with every such range left
+/// there (see the file). A reader of ours that takes the title's bytes on
+/// the CPU (a title buffer copy, a constant buffer filled from title
+/// memory, a texture's memory, vertices expanded, another host copy of the
+/// same bytes) passes those older bytes on to the card, and none of them
+/// waits, since the range is not declared. With this switch, before such a
+/// submission's steps run, the flights in the air are waited for, the pages
+/// read that lie in what was left are fetched from the copy's card side,
+/// and what the shaders wrote there goes into title memory as the landing
+/// of a declared range puts it with the relay (`Shadow::card_merge_relay`:
+/// what the card's side holds where it differs from the CPU's side, but
+/// where the CPU's side holds title bytes still to go up). That is the
+/// normal copy-back, for those pages alone and only when a read finds them.
+/// A range a later submission writes again is left again.
+///
+/// What it does not see: the title's own reads (write-combined memory is not
+/// guarded for reads, and a guard that would be cannot be made safe: see
+/// `docs/wc-no-back-reads.md`), and our reads outside a submission's steps,
+/// which are counted only. What was left while neither this nor
+/// [`reads_counted`] was on is not in the book: it is found from the next
+/// submission that writes it on.
+pub(crate) fn back_on_read() -> bool {
+    crate::asked!("VICTORY_WC_BACK_ON_READ")
+}
+
+/// Whether what is left on the card is booked and the reads that land on
+/// it are counted for the frame line: with [`back_on_read`], or alone with
+/// `VICTORY_WC_READS=1` (off by default; with `VICTORY_AB` naming it, on and
+/// off while the title runs). Alone it changes nothing the card or the
+/// title sees, but it costs the submitting thread a step of its own per
+/// range left and a look per step of each submission (some 33,000 steps a
+/// frame, a binary search each), which is why it is not on by default.
+pub(crate) fn reads_counted() -> bool {
+    back_on_read() || crate::asked!("VICTORY_WC_READS")
+}
+
+/// What was left, and the copies it was left in by number.
+#[derive(Default)]
+struct Book {
+    left: left::Left,
+    copies: std::collections::HashMap<u64, Weak<Shadow>>,
+    /// `left` as one list ([`left::Left::flat`]), made again at a change.
+    flat: Arc<Vec<(usize, usize)>>,
+}
+
+static BOOK: Mutex<Option<Book>> = Mutex::new(None);
+
+/// Whether [`BOOK`] holds anything: a submission with nothing left looks no
+/// further.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// `change` made to the book under its lock; if it says it changed
+/// anything, the flat list is made again.
+fn book_change(change: impl FnOnce(&mut Book) -> bool) {
+    let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let book = book.get_or_insert_with(Book::default);
+    if !change(book) {
+        return;
+    }
+    if book.copies.len() > 64 {
+        // (Copies with nothing left go; a copy's number is never given again.)
+        let held: std::collections::HashSet<u64> = book.left.copies().collect();
+        book.copies.retain(|copy, _| held.contains(copy));
+    }
+    book.flat = Arc::new(book.left.flat());
+    HELD.store(!book.left.is_empty(), Ordering::Release);
+}
+
+/// At a submission, in the order of its steps (the step that
+/// `HostList::defer_left` put in for [`left_on_card`]): what the shaders of
+/// copy `shadow` write at `[address, address + len)` stays on the card.
+pub(crate) fn left_written(shadow: &Arc<Shadow>, address: usize, len: usize) {
+    let (start, size) = shadow.span();
+    let (from, to) = (address.max(start as usize), address.saturating_add(len).min((start + size) as usize));
+    let id = shadow.id();
+    // Declared at every submission: nearly all add nothing.
+    let known = BOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|b| b.left.holds(id, from, to));
+    if known || from >= to {
+        return;
+    }
+    book_change(|book| {
+        book.copies.entry(id).or_insert_with(|| Arc::downgrade(shadow));
+        book.left.add(id, from, to)
+    });
+}
+
+/// The book as one list (in order, joined), if it holds anything.
+pub(crate) fn left_flat() -> Option<Arc<Vec<(usize, usize)>>> {
+    if !HELD.load(Ordering::Acquire) {
+        return None;
+    }
+    BOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.flat.clone()).filter(|f| !f.is_empty())
+}
+
+/// Whether `[from, to)` touches `flat` ([`left_flat`]).
+pub(crate) fn touches(flat: &[(usize, usize)], from: usize, to: usize) -> bool {
+    left::touches(flat, from, to)
+}
+
+/// The bytes of `[from, to)` that `flat` holds.
+pub(crate) fn left_bytes(flat: &[(usize, usize)], from: usize, to: usize) -> u64 {
+    left::bytes_in(flat, from, to)
+}
+
+/// The parts of `[from, to)` left on the card, by copy: the copy and the
+/// title addresses. Copies let go since are taken out of the book.
+pub(crate) fn left_in(from: usize, to: usize) -> Vec<(Arc<Shadow>, usize, usize)> {
+    let mut gone = Vec::new();
+    let found: Vec<(Arc<Shadow>, usize, usize)> = {
+        let book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(book) = book.as_ref() else {
+            return Vec::new();
+        };
+        book.left
+            .hits(from, to)
+            .into_iter()
+            .filter_map(|(copy, a, b)| match book.copies.get(&copy).and_then(Weak::upgrade) {
+                Some(shadow) => Some((shadow, a, b)),
+                None => {
+                    gone.push(copy);
+                    None
+                }
+            })
+            .collect()
+    };
+    if !gone.is_empty() {
+        book_change(|book| {
+            gone.iter().for_each(|&copy| book.left.forget(copy));
+            true
+        });
+    }
+    found
+}
+
+/// `[from, to)` of copy `copy` is in title memory again ([`back_on_read`]).
+pub(crate) fn brought_back(copy: u64, from: usize, to: usize) {
+    book_change(|book| {
+        book.left.cut(copy, from, to);
+        true
+    });
+}
+
+/// Who read title memory where what shaders wrote was left on the card
+/// ([`READS`]' places).
+#[derive(Clone, Copy)]
+pub(crate) enum Read {
+    /// A title buffer copy on the CPU (`Step::Copy`): its source.
+    Copy,
+    /// Upload memory filled from title memory (`Step::Fill`): constant
+    /// buffers of descriptor tables, the start of an uploaded buffer.
+    Fill,
+    /// A texture's memory, uploaded from title memory (`Step::Texture`).
+    Texture,
+    /// A copy at its place (`Step::Placed`) whose source goes up through
+    /// upload memory.
+    Placed,
+    /// Work of ours on the title's bytes (`Step::Host` with a range: a rect
+    /// list's vertices expanded).
+    Host,
+    /// A refresh of another host copy of the same bytes (`Step::Refresh`).
+    Refresh,
+    /// A queue's wait for a memory value (`crate::list::ValueWait`).
+    Wait,
+}
+
+/// Since the last frame-rate line, per [`Read`]: reads that landed on what
+/// is left, and their bytes there.
+static READS: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
+
+/// Since the last frame-rate line ([`back_on_read`]): fetches, pages
+/// fetched, bytes put into title memory, microseconds the submitting thread
+/// waited for the flights and the fetch.
+static FETCHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A read by `read` of `bytes` bytes that lie in what is left.
+pub(crate) fn seen(read: Read, bytes: u64) {
+    let i = read as usize;
+    READS[i][0].fetch_add(1, Ordering::Relaxed);
+    READS[i][1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// For a reader outside a submission's steps: `read` reads `[at, at + len)`
+/// now; counted if that lands on what is left (with [`reads_counted`]).
+pub(crate) fn seen_at(read: Read, at: usize, len: usize) {
+    if !HELD.load(Ordering::Relaxed) || !reads_counted() {
+        return;
+    }
+    let to = at.saturating_add(len);
+    if let Some(flat) = left_flat()
+        && touches(&flat, at, to)
+    {
+        seen(read, left_bytes(&flat, at, to));
+    }
+}
+
+/// A fetch ([`back_on_read`]) brought `pages` pages back, `written` bytes
+/// of them into title memory, after a wait of `us` microseconds.
+pub(crate) fn fetched(pages: u64, written: u64, us: u64) {
+    for (i, n) in [1, pages, written, us].into_iter().enumerate() {
+        FETCHES[i].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// The frame-rate line's part for the reads ([`reads_counted`]): per frame,
+/// the reads that landed on what is left, by who read, and what was fetched
+/// for them.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn reads_line(frames: f64) {
+    let reads = READS.each_ref().map(|r| [0, 1].map(|i| r[i].swap(0, Ordering::Relaxed)));
+    let fetches = [0, 1, 2, 3].map(|i| FETCHES[i].swap(0, Ordering::Relaxed));
+    if !reads_counted() && reads.iter().all(|r| r[0] == 0) {
+        return;
+    }
+    let (ranges, bytes) =
+        BOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0), |b| (b.flat.len(), b.left.bytes()));
+    let names = ["copies", "fills", "textures", "copies at their place", "work of ours", "other copies' refreshes", "memory waits"];
+    let read: Vec<String> = names
+        .iter()
+        .zip(&reads)
+        .map(|(name, [n, b])| format!("{name} {:.1} ({:.1} KB)", *n as f64 / frames, *b as f64 / 1024.0 / frames))
+        .collect();
+    tracing::info!(
+        "reads of shader writes left on the card per frame (VICTORY_WC_BACK_ON_READ {}): {}; {:.2} fetches, {:.1} pages, \
+         {:.1} KB into title memory, {:.2} ms waited; left now: {ranges} ranges, {} MB",
+        if back_on_read() { "on" } else { "off" },
+        read.join(", "),
+        fetches[0] as f64 / frames,
+        fetches[1] as f64 / frames,
+        fetches[2] as f64 / 1024.0 / frames,
+        fetches[3] as f64 / 1e3 / frames,
+        bytes >> 20,
+    );
 }
 
 /// The frame-rate line's part: what was left on the card per frame, and the

@@ -24,6 +24,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+mod roots;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -443,10 +445,74 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// What the host list holds of each root parameter, graphics and
+    /// compute ([`bind_dirty`]).
+    set_roots: [roots::Roots; 2],
+    /// Room `bind` fills for every draw that reads title memory by
+    /// address, and `tables` for every table made afresh with views picked
+    /// by index ([`bind_scratch`]): root view addresses, written addresses,
+    /// root constants; selected slots.
+    scratch: Scratch,
+}
+
+/// Vectors a bind fills and empties again ([`bind_scratch`]).
+#[derive(Default)]
+struct Scratch {
+    addresses: Vec<u64>,
+    written: Vec<u64>,
+    constants: Vec<u32>,
+    selected: Vec<u32>,
+}
+
+/// Whether a draw sets only the root arguments its host list does not hold
+/// already (`VICTORY_BIND_DIRTY=1`; off by default; with `VICTORY_AB`
+/// naming it, on and off while the title runs). Every draw set all of
+/// them: user data, root views, one-view tables (`bind`, `root_uav`,
+/// `root_srv_table`). What it leaves out, and why the list is the same
+/// without it, is in [`roots`]. Everything else a draw does for them (the
+/// host copies refreshed, written ranges noted, slots made) is done as
+/// before; only the driver calls that would set the same value again are
+/// left out. Counted on the frame line ([`bind_line`]).
+fn bind_dirty() -> bool {
+    crate::asked!("VICTORY_BIND_DIRTY")
+}
+
+/// Whether the vectors a bind fills for a draw that reads title memory by
+/// address (`memory_ready`: root view addresses, written addresses, root
+/// constants) and for a table made afresh with views picked by index
+/// (`tables`: the slots selected) are the list state's, emptied and filled
+/// again, instead of new ones each draw (`VICTORY_BIND_SCRATCH=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+/// They hold the same values in the same order either way. Counted on the
+/// frame line ([`bind_line`]).
+fn bind_scratch() -> bool {
+    crate::asked!("VICTORY_BIND_SCRATCH")
+}
+
+/// Root arguments set by `bind` since the last frame line, and those left
+/// out as the list held them ([`bind_dirty`]); vectors filled in the list
+/// state's room ([`bind_scratch`]).
+static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::new() }; 3];
+
+/// For the frame-rate line (`split_line`), with either switch on.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn bind_line(frames: f64) {
+    let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
+    if !bind_dirty() && !bind_scratch() && set + skipped + scratch == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "root arguments per frame: {set:.0} set, {skipped:.0} left as the list held them (VICTORY_BIND_DIRTY); \
+         {scratch:.0} vectors filled in the list's room (VICTORY_BIND_SCRATCH)"
+    );
 }
 
 impl Drop for State {
     fn drop(&mut self) {
+        // (`VICTORY_DYN_BLOCKS`: under one take of each heap's lock.)
+        if crate::descriptor::host::dyn_blocks() {
+            return crate::descriptor::release_dynamic_all(&self.dynamic);
+        }
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -468,6 +534,11 @@ impl State {
         if self.tables_gone {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        // (`VICTORY_DYN_BLOCKS`: under one take of each heap's lock.)
+        if crate::descriptor::host::dyn_blocks() {
+            crate::descriptor::release_dynamic_all(&self.dynamic);
+            self.dynamic.clear();
         }
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -1483,22 +1554,27 @@ impl State {
         t: &crate::pipeline::Translated,
         compute: bool,
         use_: crate::memory::Use,
+        room: &mut Scratch,
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        // (Empty, or emptied here: `bind_scratch`.)
+        let Scratch { addresses, written, constants, .. } = room;
+        addresses.clear();
+        written.clear();
+        constants.clear();
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
+        written.extend(
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+                .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => None,
+                }),
+        );
         for root in self.roots_ref(compute) {
             match root {
                 // (Of a program that only walks structures, the structures'
@@ -1513,7 +1589,7 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        crate::memory::ready(list, heap, addresses, written, constants, use_, t.threads)
     }
 
     /// The bound heap holding `handle`.
@@ -1685,6 +1761,8 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            // Its root arguments are undefined until set.
+            self.set_roots[usize::from(compute)].reset(root);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1730,7 +1808,16 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                // The list state's room, or new vectors as before.
+                let kept = bind_scratch();
+                let mut room = if kept { std::mem::take(&mut self.scratch) } else { Scratch::default() };
+                let ready = self.memory_ready(list, t, compute, use_, &mut room);
+                if kept {
+                    let filled = [!room.addresses.is_empty(), !room.written.is_empty(), !room.constants.is_empty()];
+                    BOUND[2].add(filled.iter().filter(|&&f| f).count() as u64);
+                    self.scratch = room;
+                }
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1768,12 +1855,14 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                if self.root_words_new(compute, param, values) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -1781,7 +1870,9 @@ impl State {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
+                        if let Some(m) = &memory
+                            && self.root_new(compute, param, m.directory)
+                        {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -1798,6 +1889,7 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
+                            Some(gpu) if !self.root_new(compute, param, gpu) => {}
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -1845,6 +1937,9 @@ impl State {
                             None,
                         ));
                     }
+                    if !self.root_new(compute, param, gpu) {
+                        continue;
+                    }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, srv) {
@@ -1859,7 +1954,9 @@ impl State {
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
+                    if let Some(m) = &memory
+                        && self.root_new(compute, param, m.faults)
+                    {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
@@ -1955,6 +2052,9 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
+            if !self.root_new(compute, param, gpu) {
+                return true;
+            }
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
@@ -2006,6 +2106,9 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
+        if !self.root_new(compute, param, handle.ptr) {
+            return true;
+        }
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -2089,6 +2192,9 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
+        if !self.root_new(compute, param, handle.ptr) {
+            return true;
+        }
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -2964,6 +3070,8 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // (Not what `bind` set there: the next bind sets it again.)
+                self.set_roots[1].forget(param);
             }
         }
         // D3D12 runs at most 65,535 groups in each dimension; the console
@@ -3421,6 +3529,37 @@ impl State {
         }
     }
 
+    /// Whether root parameter `param` of the graphics or compute bind point
+    /// must be set to the view or table at `value`: not if the host list
+    /// holds that already ([`bind_dirty`]).
+    fn root_new(&mut self, compute: bool, param: u32, value: u64) -> bool {
+        let c = usize::from(compute);
+        if !bind_dirty() {
+            // (Set while off: nothing known when it is on again.)
+            if self.set_roots[c].root() != 0 {
+                self.set_roots[c].reset(0);
+            }
+            return true;
+        }
+        let new = self.set_roots[c].view(self.host_roots[c], param, value);
+        BOUND[usize::from(!new)].add(1);
+        new
+    }
+
+    /// As [`State::root_new`], for root constants.
+    fn root_words_new(&mut self, compute: bool, param: u32, values: &[u32]) -> bool {
+        let c = usize::from(compute);
+        if !bind_dirty() {
+            if self.set_roots[c].root() != 0 {
+                self.set_roots[c].reset(0);
+            }
+            return true;
+        }
+        let new = self.set_roots[c].words(self.host_roots[c], param, values);
+        BOUND[usize::from(!new)].add(1);
+        new
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -3542,6 +3681,10 @@ impl State {
             }
         }
         let mut made = Few::default();
+        // The slots selected of each table below (`bind_scratch`: the list
+        // state's room, else a new vector for each as before).
+        let kept = bind_scratch();
+        let mut selected: Vec<u32> = if kept { std::mem::take(&mut self.scratch.selected) } else { Vec::new() };
         for &slot in fresh.iter() {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
@@ -3561,20 +3704,16 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = indexed
-                .iter()
-                .filter(|index| index.table_slot == slot)
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            if kept {
+                selected.clear();
+            } else {
+                selected = Vec::new();
+            }
+            selected.extend(indexed.iter().filter(|index| index.table_slot == slot).map(|index| {
+                let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                // The shader adds i32 byte offsets and shifts by 5.
+                index.byte_offset.wrapping_add(constant << index.shift) / 32
+            }));
             // The descriptors the shader moves halves through are made too,
             // and the table reaches them: they may lie past the range starts
             // the entries give (a range of several views names only its
@@ -3586,6 +3725,9 @@ impl State {
             );
             selected.sort_unstable();
             selected.dedup();
+            if kept && !selected.is_empty() {
+                BOUND[2].add(1);
+            }
             let n = entries()
                 .map(|u| u.table_offset_dwords / 8)
                 .chain(selected.last().copied())
@@ -3639,7 +3781,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in &selected {
                     if entries().any(|u| u.table_offset_dwords / 8 == k) {
                         continue;
                     }
@@ -3694,6 +3836,9 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // (`VICTORY_TABLE_COPY_ONE`: the copies `make_listed` makes for
+            // the table, written in one call when it is done.)
+            let copies = crate::descriptor::host::copies::Table::begin();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -3799,7 +3944,11 @@ impl State {
                     }
                 }
             }
+            drop(copies);
             made.push((slot, first * 32));
+        }
+        if kept {
+            self.scratch.selected = selected;
         }
         made
     }
@@ -4117,6 +4266,9 @@ impl State {
             let at = base + u64::from(i) * u64::from(stride);
             ran &= crate::launch::record(list, launch.roots, crate::launch::Launch::Record(at));
         }
+        // (The stage's own parameters, which `bind` does not set: forgotten
+        // all the same.)
+        launch.roots.iter().for_each(|&r| self.set_roots[0].forget(r));
         self.mesh_scissor(list, false);
         self.drew(Some(p));
         if ran {

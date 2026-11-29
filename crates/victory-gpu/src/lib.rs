@@ -99,6 +99,9 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+// Our threads' spinning and polling, cut and counted (VICTORY_SPIN_LESS, docs/spin-audit.md).
+#[cfg(windows)]
+pub mod spins;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
@@ -110,6 +113,12 @@ mod texture;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
+// Delays on the title's threads and its cheaper runtime calls, counted (VICTORY_PAD_TITLE_SUBMIT_US, VICTORY_PAD_HLE).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod titlecalls;
+// The title's mapping calls: kernel calls made and left out, time on its threads (VICTORY_MAP_*).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod mapcalls;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
@@ -153,6 +162,20 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// The number of `switch` among those `VICTORY_AB` turns on and off while the
+/// title runs, if it is one: for a switch of another crate's, read once and
+/// then asked with [`switch_on`] (as `crate::asked!` does), not by name.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn switch_bit(switch: &str) -> Option<u32> {
+    ab::bit(switch)
+}
+
+/// Whether the switch of that number ([`switch_bit`]) is on now.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn switch_on(bit: u32) -> bool {
+    ab::on(bit)
+}
+
 /// How long every frame presented has run 500 draws or more, without a
 /// break: the title's world is shown (`capture::world_for`). Zero at its
 /// start screen, videos, menus and loading screens.
@@ -181,6 +204,7 @@ pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_placeholder, title_memory_reading,
     title_memory_remapped,
     title_memory_remapping, title_memory_remapping_in, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_kept,
     writing as kernel_will_write,
 };
 #[cfg(windows)]

@@ -132,6 +132,14 @@ pub(super) struct Snapshots {
 }
 
 impl Snapshots {
+    /// Emptied as a new one is, its list keeping the room `room` says
+    /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
+    pub(super) fn emptied(&mut self, room: &mut super::room::Emptier) {
+        let Snapshots { written, buffer } = self;
+        room.empty(written);
+        *buffer = None;
+    }
+
     /// A buffer copy done on the CPU at submission writes title memory
     /// `[at, at + len)`: a copy at its place is not the last to write it any
     /// more, and a fill reads it as before.
@@ -392,7 +400,7 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
         }));
-        deferred.title_written();
+        deferred.title_written(&self.refreshed_gen);
         self.changed_something();
         true
     }
