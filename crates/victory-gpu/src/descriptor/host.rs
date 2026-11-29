@@ -1058,6 +1058,28 @@ struct Waiting {
     checked: (u64, u64, u64, u8, u64),
 }
 
+impl Waiting {
+    /// What [`TextureQueue::recheck`] noted of it, with the bytes of its
+    /// memory mapped then (0: uploaded whole), if it waits for such a look.
+    fn checked(&self) -> Option<Checked> {
+        let (at, len, print, looks, uploaded) = self.checked;
+        (print != 0).then_some((at, len, print, looks, uploaded, self.mapped))
+    }
+}
+
+/// Whether a texture uploaded while partly mapped is looked at again by
+/// fingerprint and mapped bytes, as one uploaded whole is
+/// (`VICTORY_RECHECK_PARTLY=1`; off by default, and `VICTORY_AB` can flip
+/// it). Without it such a slot is looked at only for more of its memory
+/// mapped: a title that fills or rewrites the part that is there (the
+/// smaller levels of a texture streaming in) with no descriptor write kept
+/// the host copy of the first upload. Ported from
+/// nightmarecatt/VIctory-NVIDIA e3b717c7 (a fork of
+/// trustno1-coder/VIctory-NVIDIA).
+pub(crate) fn recheck_partly() -> bool {
+    crate::asked!("VICTORY_RECHECK_PARTLY")
+}
+
 /// Whether due texture slots are served in turns, a slot looked at before
 /// and one never looked at ([`TextureQueue::due`]; on unless
 /// `VICTORY_FAIR_DUE=0`).
@@ -1249,7 +1271,7 @@ impl TextureQueue {
                 if w.looks > 0 || w.mapped > 0 {
                     // (Only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped.)
-                    due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
+                    due.again.push((w.written, index, w.write, w.checked()));
                 } else {
                     due.fresh.push((w.written, index, w.write));
                 }
@@ -1259,10 +1281,11 @@ impl TextureQueue {
     }
 }
 
-/// What [`TextureQueue::recheck`] noted of a slot uploaded whole: where its
+/// What [`TextureQueue::recheck`] noted of an uploaded slot: where its
 /// memory is (address, bytes), its fingerprint, the looks that found it
-/// unchanged, the frame of the upload.
-pub(crate) type Checked = (u64, u64, u64, u8, u64);
+/// unchanged, the frame of the upload, and the bytes of its memory mapped
+/// then (0: uploaded whole; else [`recheck_partly`]).
+pub(crate) type Checked = (u64, u64, u64, u8, u64, u64);
 
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
 /// (frame written, slot, write number) of those looked at before, with what
@@ -1325,9 +1348,9 @@ pub(crate) enum Told {
     /// Up to date ([`HostHeap::texture_slot_done`]): due again from frame
     /// `.0` with `.1` bytes of its memory there, or not until written.
     Done(Option<(u64, u64)>),
-    /// Uploaded whole, looked at again ([`HostHeap::texture_slot_recheck`]):
-    /// from frame, memory (address, bytes), fingerprint, looks, upload frame.
-    Recheck(u64, (u64, u64), u64, u8, u64),
+    /// Uploaded, looked at again ([`HostHeap::texture_slot_recheck`]): from
+    /// frame, and what is looked at ([`Checked`]).
+    Recheck(u64, Checked),
     /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
     Later(u64, u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
@@ -1362,7 +1385,7 @@ impl TextureQueue {
         match what {
             Told::Done(Some((frame, mapped))) => self.partly(index, write, frame, mapped),
             Told::Done(None) => self.done(index, write),
-            Told::Recheck(due, at, print, looks, uploaded) => self.recheck(index, write, due, at, print, looks, uploaded),
+            Told::Recheck(due, checked) => self.recheck(index, write, due, checked),
             Told::Later(frame, most) => self.later(index, write, frame, most),
             Told::Held(due) => self.hold(index, write, due),
         }
@@ -1425,25 +1448,30 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            // (A look noted before is not of this upload.)
+            if recheck_partly() {
+                w.checked = (0, 0, 0, 0, 0);
+            }
         }
     }
 
-    /// Slot `index` was uploaded whole from memory `at` (address, bytes)
-    /// with fingerprint `print`: looked at again from frame `due`, for a
-    /// title that fills a texture's memory after it wrote the view (the
-    /// `looks`-th such look; `uploaded` is the upload's frame).
-    #[allow(clippy::too_many_arguments)]
-    fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
+    /// Slot `index` was uploaded from memory `at` (address, bytes) with
+    /// fingerprint `print` (`checked`): looked at again from frame `due`,
+    /// for a title that fills a texture's memory after it wrote the view
+    /// (the `looks`-th such look; `uploaded` is the upload's frame; `mapped`
+    /// the bytes of its memory there then, 0 for all of it).
+    fn recheck(&mut self, index: u32, write: u64, due: u64, checked: Checked) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
-            w.checked = (at.0, at.1, print, looks, uploaded);
+            let (at, len, print, looks, uploaded, mapped) = checked;
+            (w.due, w.looks, w.mapped) = (due, 1, mapped);
+            w.checked = (at, len, print, looks, uploaded);
         }
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+    fn checked(&self, index: u32) -> Option<Checked> {
+        self.slots.get(&index).and_then(Waiting::checked)
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -2465,24 +2493,14 @@ impl HostHeap {
         }
     }
 
-    /// Title slot `index` was uploaded whole: see [`TextureQueue::recheck`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn texture_slot_recheck(
-        &self,
-        index: u32,
-        write: u64,
-        due: u64,
-        at: (u64, u64),
-        print: u64,
-        looks: u8,
-        uploaded: u64,
-    ) {
+    /// Title slot `index` was uploaded: see [`TextureQueue::recheck`].
+    pub(crate) fn texture_slot_recheck(&self, index: u32, write: u64, due: u64, checked: Checked) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures.recheck(index, write, due, at, print, looks, uploaded);
+        textures.recheck(index, write, due, checked);
     }
 
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<Checked> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
     }
 
@@ -6604,7 +6622,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         }
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w31 = write(&q, 31);
-        q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2);
+        q.recheck(31, w31, 5, (0x2000, 4096, 9, 0, 2, 0));
         let w32 = write(&q, 32);
         q.later(32, w32, 2, 4);
         let w33 = write(&q, 33);
@@ -6619,6 +6637,29 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         }
         let (_, known) = q.due_and_census(u64::MAX).0.ordered(100);
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
+    }
+
+    /// A slot uploaded while partly mapped and looked at again
+    /// (`VICTORY_RECHECK_PARTLY`, nightmarecatt/VIctory-NVIDIA e3b717c7)
+    /// keeps the bytes that were mapped with its fingerprint; one uploaded
+    /// whole has none.
+    #[test]
+    fn a_partly_mapped_upload_is_looked_at_with_its_mapped_bytes() {
+        let mut q = TextureQueue::default();
+        for i in 0..2u32 {
+            q.written(40 + i, 1, 0, false);
+        }
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w40, w41) = (write(&q, 40), write(&q, 41));
+        q.recheck(40, w40, 6, (0x3000, 8192, 5, 0, 4, 4096));
+        q.recheck(41, w41, 6, (0x9000, 8192, 6, 0, 4, 0));
+        assert_eq!(q.checked(40), Some((0x3000, 8192, 5, 0, 4, 4096)));
+        assert_eq!(q.checked(41), Some((0x9000, 8192, 6, 0, 4, 0)));
+        assert_eq!(q.slots[&40].mapped, 4096);
+        // Still due at its frame, and handed out with what is known of it.
+        let (order, known) = q.due_and_census(u64::MAX).0.ordered(100);
+        let at = order.iter().position(|d| d.0 == 40).unwrap();
+        assert_eq!(known[at], Some((0x3000, 8192, 5, 0, 4, 4096)));
     }
 
     /// What the pass tells of several slots at once ends as told slot by
@@ -6640,7 +6681,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let what = [
             (0, Told::Done(None)),
             (1, Told::Done(Some((12, 4096)))),
-            (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10)),
+            (2, Told::Recheck(14, (0x1000, 8192, 7, 0, 10, 4096))),
             (3, Told::Later(10, 4)),
             (4, Told::Held(30)),
             (5, Told::Done(None)),
@@ -6650,7 +6691,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(told.is_empty());
         b.texture_slot_done(0, w(0), None);
         b.texture_slot_done(1, w(1), Some((12, 4096)));
-        b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10);
+        b.texture_slot_recheck(2, w(2), 14, (0x1000, 8192, 7, 0, 10, 4096));
         b.texture_slot_later(3, w(3), 10, 4);
         b.texture_slot_held(4, w(4), 30);
         b.texture_slot_done(5, 0, None);

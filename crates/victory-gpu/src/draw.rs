@@ -181,9 +181,7 @@ impl Tells<'_> {
             let host = self.host;
             match what {
                 Told::Done(again) => host.texture_slot_done(index, write, again),
-                Told::Recheck(due, at, print, looks, uploaded) => {
-                    host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
-                }
+                Told::Recheck(due, checked) => host.texture_slot_recheck(index, write, due, checked),
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
             }
@@ -2720,18 +2718,26 @@ impl State {
                 Some(knew) if host.texture_slot_write(index) == Some(write) => knew,
                 _ => host.texture_slot_checked(index),
             };
-            if let Some((at, len, print, looks, uploaded)) = checked {
-                if crate::texture::fingerprint(at, len) == print {
+            // (A slot uploaded partly mapped and looked at again,
+            // `VICTORY_RECHECK_PARTLY`, found changed: uploaded again with
+            // no more of its memory mapped.)
+            let mut changed_in_place = false;
+            if let Some((at, len, print, looks, uploaded, mapped)) = checked {
+                // Of one uploaded partly mapped: its mapping as it was too.
+                let same_mapping = mapped == 0 || crate::texture::mapped_bytes(at as *const u8, len as usize) == mapped;
+                if same_mapping && crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     // A slot found changed lately is looked at every frame
                     // (`VICTORY_RECHECK_HOT=1`, [`hot`]).
                     let (wait, looks) = next_look(hot(heap_key, index, frame), looks);
                     tells.tell(index, write, match wait {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
-                        None => Told::Done(None),
+                        Some(wait) => Told::Recheck(frame + wait, (at, len, print, looks, uploaded, mapped)),
+                        // One partly mapped waits for more of it, as before.
+                        None => Told::Done((mapped != 0).then_some((frame + 1, mapped))),
                     });
                     continue;
                 }
+                changed_in_place = mapped != 0;
                 if recheck_soon() {
                     again_in = 1;
                 }
@@ -2775,7 +2781,7 @@ impl State {
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    if !changed_in_place && mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         tells.tell(index, write, Told::Later(frame, most));
                         continue;
@@ -2783,7 +2789,7 @@ impl State {
                     if !crate::texture::committed(address as *const u8, 1) {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
-                    partly = Some(mapped);
+                    partly = Some((address, len, mapped));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -2883,6 +2889,24 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // What the queue is told of an uploaded slot: looked at again by
+            // fingerprint, its whole span (`whole_span`) or, uploaded partly
+            // mapped with `VICTORY_RECHECK_PARTLY=1`, what was mapped of it
+            // with those bytes; else `again`, as before.
+            let recheck = |again: Option<(u64, u64)>, whole_span: Option<(u64, u64)>| {
+                let (span, mapped) = match partly {
+                    Some((at, len, mapped)) if crate::descriptor::host::recheck_partly() => (Some((at, len)), mapped),
+                    Some(_) => (None, 0),
+                    None => (whole_span, 0),
+                };
+                match span.filter(|_| heap_recheck()) {
+                    Some((at, len)) => {
+                        let print = crate::texture::fingerprint(at, len);
+                        Told::Recheck(frame + again_in, (at, len, print, 0, frame, mapped))
+                    }
+                    None => Told::Done(again),
+                }
+            };
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -2897,16 +2921,9 @@ impl State {
                 } else {
                     at_once();
                 }
-                let again = partly.map(|mapped| (frame + 1, mapped));
+                let again = partly.map(|(_, _, mapped)| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                let what = match memory {
-                    Some((at, len)) => {
-                        let print = crate::texture::fingerprint(at, len);
-                        Told::Recheck(frame + again_in, (at, len), print, 0, frame)
-                    }
-                    None => Told::Done(again),
-                };
-                tells.tell(index, write, what);
+                tells.tell(index, write, recheck(again, memory));
                 continue;
             }
             // The first upload of a texture no list has used: on a queue of
@@ -2976,7 +2993,7 @@ impl State {
             // more of it is mapped; a texture object at an address the
             // title mapped: again in 120 frames, as before).
             let again = match partly {
-                Some(mapped) => Some((frame + 1, mapped)),
+                Some((_, _, mapped)) => Some((frame + 1, mapped)),
                 None => (!whole).then_some((frame + 120, 0)),
             };
             if again.is_some() {
@@ -3010,15 +3027,9 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            let what = match memory {
-                // Whole and uploaded: looked at again (see above).
-                Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
-                    Told::Recheck(frame + again_in, (at, len), print, 0, frame)
-                }
-                None => Told::Done(again),
-            };
-            tells.tell(index, write, what);
+            // Uploaded whole (or partly, `VICTORY_RECHECK_PARTLY`): looked at
+            // again (see above).
+            tells.tell(index, write, recheck(again, memory));
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
