@@ -132,6 +132,15 @@ pub(super) struct Snapshots {
 }
 
 impl Snapshots {
+    /// Emptied as a new one is, its list keeping room for `room` entries
+    /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
+    pub(super) fn emptied(&mut self, room: usize) {
+        use super::room::Emptied as _;
+        let Snapshots { written, buffer } = self;
+        written.emptied(room);
+        *buffer = None;
+    }
+
     /// A buffer copy done on the CPU at submission writes title memory
     /// `[at, at + len)`: a copy at its place is not the last to write it any
     /// more, and a fill reads it as before.
