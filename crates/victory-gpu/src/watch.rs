@@ -452,6 +452,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         #[cfg(feature = "diagnostics")]
         {
+            sited(started.elapsed().as_nanos() as u64, count == 0);
             tally(12, count as u64);
             use crate::copystat::{C, add};
             add(C::Watches, 1);
@@ -892,12 +893,110 @@ thread_local! {
     /// Whether the step of ours running on this thread told what it wrote
     /// ([`run_wrote`]).
     static RUN_TOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What it told, `(at, len)`, up to [`RUN_TOLD_MOST`]; `None` past that.
+    static RUN_AT: std::cell::RefCell<Option<Vec<(usize, usize)>>> = const { std::cell::RefCell::new(Some(Vec::new())) };
 }
+
+/// The ranges a step of ours may tell before [`run_done`] ends the asking
+/// all the same.
+const RUN_TOLD_MOST: usize = 64;
+
+/// Whether a step of ours (`Step::Run`) that told every range it wrote
+/// ([`run_wrote`]) leaves the submission's one asking standing, those ranges
+/// noted in the journal as written after it ([`wrote`]), instead of ending it
+/// (`VICTORY_WATCH_RUN_TOLD=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs).
+///
+/// The only such step is the title's `CopyMemoryToMemoryX` where it is not
+/// placed on the card nor made a buffer copy (`crate::list`, unless
+/// `VICTORY_MEMORY_COPY_STEP=1`): it copies `[dst, dst + len)`, or nothing
+/// if a side is not committed, and tells exactly that range. Ending the
+/// asking made every later flush of the submission ask the kernel again
+/// ([`ask_ahead`]) and every refresh outside the flushes' runs ask for itself
+/// ([`writes`]), on the thread that prepares the submission (with the
+/// launcher's settings, the title's own submitting thread) and its helpers:
+/// ReZOnGithub/VIctory-lap counted 49-50 such steps a frame in its run q2.
+/// `VICTORY_MEMORY_COPY_STEP` keeps the asking too, but by copying another way
+/// (a buffer copy that takes the mapped parts of both ranges); this keeps the
+/// step's own copy and only stops the asking from ending.
+///
+/// Why no write is missed: a refresh while the asking stands copies every
+/// page the journal noted after the copy took it. [`wrote`] notes every page
+/// of each told range, and the same blocks at the title's other views of
+/// them, at a new asking number taken after the bytes are in, and moves the
+/// asking's number to it: a copy taken before the step copies them again,
+/// whole, and one taken after counts from after the write. The step writes
+/// nothing else. What the title's own threads write while the submission is
+/// prepared is left to the next submission's asking, as it is for every
+/// step before this one ([`once`]'s argument: what this submission's lists
+/// read was written before they were submitted). The kernel's bits of the
+/// pages the step wrote are not reset, so the next asking finds them written
+/// again: a copy more, never one less. Guarded view memory the step writes
+/// faults and is noted by the guards as before. A step that told nothing, or
+/// more ranges than [`RUN_TOLD_MOST`], ends the asking as before.
+fn run_told_keeps() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RUN_KEEPS_HERE.get() {
+        return on;
+    }
+    crate::asked!("VICTORY_WATCH_RUN_TOLD")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`run_told_keeps`] for this test thread.
+    static RUN_KEEPS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a step of ours ended the submission's asking, and none stood
+/// since ([`run_done`]): kernel askings then are counted as such.
+#[cfg(feature = "diagnostics")]
+static RUN_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the last frame line ([`sites_line`]): steps of ours that ended the
+/// submission's asking, and that left it standing ([`run_told_keeps`]).
+#[cfg(feature = "diagnostics")]
+static RUN_STEPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A step of ours that may write title memory (`Step::Run`) begins on this
 /// thread.
 pub(crate) fn run_begins() {
     RUN_TOLD.set(false);
+    RUN_AT.with_borrow_mut(|at| match at {
+        Some(at) => at.clear(),
+        None => *at = Some(Vec::new()),
+    });
+}
+
+/// The step of ours begun by [`run_begins`] is done, on this thread: the
+/// submission's one asking ends (and every submission's mark moves, unless
+/// the step told where it wrote: [`wrote_unnoted`]), or with
+/// [`run_told_keeps`] the ranges it told are noted and the asking stands.
+pub(crate) fn run_done() {
+    let told = RUN_TOLD.get();
+    let kept = told
+        && run_told_keeps()
+        && KEPT.load(std::sync::atomic::Ordering::Acquire)
+        && RUN_AT.with_borrow(|at| {
+            at.as_ref().is_some_and(|at| {
+                for &(at, len) in at {
+                    wrote(at, len);
+                }
+                true
+            })
+        });
+    #[cfg(feature = "diagnostics")]
+    RUN_STEPS[usize::from(kept)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if kept {
+        RUN_TOLD.set(false);
+        return;
+    }
+    ask_once_end();
+    #[cfg(feature = "diagnostics")]
+    RUN_ENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !run_ends() {
+        wrote_unnoted();
+    }
 }
 
 /// The step of ours running wrote title memory `[at, at + len)` and nothing
@@ -911,6 +1010,17 @@ pub(crate) fn run_begins() {
 pub(crate) fn run_wrote(at: usize, len: usize) {
     we_wrote(at, len);
     RUN_TOLD.set(true);
+    // (For [`run_told_keeps`], kept whether it is on or not: it may be
+    // flipped before the step ends.)
+    RUN_AT.with_borrow_mut(|told| {
+        if let Some(ranges) = told {
+            if ranges.len() < RUN_TOLD_MOST {
+                ranges.push((at, len));
+            } else {
+                *told = None;
+            }
+        }
+    });
 }
 
 /// The step of ours is done: whether it told what it wrote.
@@ -1137,7 +1247,85 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    let _site = Site::enter(SITE_AHEAD);
     ask_ahead_marked(ranges, 0);
+}
+
+/// Where a kernel asking comes from, for [`sites_line`]: a refresh's own
+/// ([`writes`]; also the asking threads of ours), a submission's one asking
+/// ([`ask_once`]), a flush's asking ahead ([`ask_ahead`]).
+const SITE_OWN: u8 = 0;
+const SITE_ONCE: u8 = 1;
+const SITE_AHEAD: u8 = 2;
+
+thread_local! {
+    /// This thread's [`Site`].
+    static SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(SITE_OWN) };
+}
+
+/// The site of this thread's kernel askings while it lives.
+struct Site(u8);
+
+impl Site {
+    fn enter(site: u8) -> Site {
+        Site(SITE.replace(site))
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        SITE.set(self.0);
+    }
+}
+
+/// Since the last line ([`sites_line`]), per kind of thread (the title's,
+/// ours) and [`Site`]: kernel askings, their nanoseconds, those that found
+/// nothing written; and the same of the askings made while a step of ours
+/// had ended the submission's asking ([`RUN_ENDED`]).
+#[cfg(feature = "diagnostics")]
+static SITES: [[[std::sync::atomic::AtomicU64; 3]; 3]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 3] }; 2];
+#[cfg(feature = "diagnostics")]
+static AFTER_RUN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// One kernel asking of `ns` nanoseconds, which found nothing written if
+/// `empty`.
+#[cfg(feature = "diagnostics")]
+fn sited(ns: u64, empty: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let whose = usize::from(crate::shadow::lookups::ours());
+    let site = &SITES[whose][usize::from(SITE.get()).min(2)];
+    site[0].fetch_add(1, Relaxed);
+    site[1].fetch_add(ns, Relaxed);
+    site[2].fetch_add(u64::from(empty), Relaxed);
+    if RUN_ENDED.load(Relaxed) {
+        AFTER_RUN[0].fetch_add(1, Relaxed);
+        AFTER_RUN[1].fetch_add(ns, Relaxed);
+        AFTER_RUN[2].fetch_add(u64::from(empty), Relaxed);
+    }
+}
+
+/// The frame line of where the kernel is asked from ([`sited`]) and of
+/// [`run_told_keeps`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn sites_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let take = |n: &std::sync::atomic::AtomicU64| n.swap(0, Relaxed) as f64 / frames;
+    let of = |n: &[std::sync::atomic::AtomicU64; 3]| {
+        let [calls, ns, empty] = [take(&n[0]), take(&n[1]), take(&n[2])];
+        format!("{calls:.0} ({:.2} ms, {empty:.0} finding nothing)", ns / 1e6)
+    };
+    let [title, ours] = [0, 1].map(|w| {
+        format!("a refresh's own {}, the submission's one asking {}, a flush's asking ahead {}", of(&SITES[w][0]), of(&SITES[w][1]), of(&SITES[w][2]))
+    });
+    tracing::info!(
+        "kernel askings of the write watch per frame, by where: on the title's threads {title}; on ours {ours}; while a step of \
+         ours had ended the submission's asking {}; steps of ours that ended it {:.1}, that left it standing {:.1} \
+         (VICTORY_WATCH_RUN_TOLD is {})",
+        of(&AFTER_RUN),
+        take(&RUN_STEPS[0]),
+        take(&RUN_STEPS[1]),
+        if run_told_keeps() { "on" } else { "off" },
+    );
 }
 
 /// [`ask_ahead`]; with `mark` ([`ask_shared`]) a run asked about since the
@@ -1452,6 +1640,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    let _site = Site::enter(SITE_ONCE);
     ask_once_end();
     // (The mark is this submission's alone: taken, not left for the next.)
     let mark = ASK_MARK.replace(0);
@@ -1734,6 +1923,8 @@ fn ask_rest(ranges: &[(usize, usize)], mark: u64) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    #[cfg(feature = "diagnostics")]
+    RUN_ENDED.store(false, std::sync::atomic::Ordering::Relaxed);
     if !KEPT.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
@@ -6582,6 +6773,46 @@ mod tests {
         let last = journal().written.get(&(p / PAGE + 1)).copied();
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_WATCH_RUN_TOLD`: a step of ours that told where it wrote
+    /// leaves the submission's asking standing, and what it wrote counts as
+    /// written after a copy taken before it, whether the asking stood or
+    /// another test ended it meanwhile; one that told nothing ends it.
+    #[test]
+    fn a_step_that_told_where_it_wrote_keeps_the_asking_and_is_seen() {
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        for keeps in [true, false] {
+            RUN_KEEPS_HERE.set(Some(keeps));
+            let ranges = [(p, p + 4 * PAGE)];
+            ask_once(&ranges);
+            let (copied, _) = writes(p, p + 4 * PAGE, false).expect("watched");
+            run_begins();
+            // SAFETY: committed pages of ours, as the step's copy writes.
+            unsafe { ((p + 2 * PAGE + 8) as *mut u64).write_volatile(7) };
+            run_wrote(p + 2 * PAGE + 8, 8);
+            run_done();
+            let (_, written) = writes(p, p + 4 * PAGE, false).expect("watched");
+            assert!(
+                written.iter().any(|&(page, n)| page == p / PAGE + 2 && n > copied),
+                "keeps {keeps}: {written:?} after {copied}"
+            );
+            // Nothing told: the asking ends (unless another test's stands
+            // again by now: then its number is newer than ours).
+            ask_once(&ranges);
+            let stood = ASKED.load(std::sync::atomic::Ordering::SeqCst);
+            run_begins();
+            run_done();
+            assert!(!asking_stands() || journal().ahead_asked > stood);
+            ask_once_end();
+        }
+        RUN_KEEPS_HERE.set(None);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
