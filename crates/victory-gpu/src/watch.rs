@@ -5967,11 +5967,30 @@ mod tests {
     /// A pagefile section mapped twice: two views of the same physical
     /// pages, the second left for the test; the section handle, the two
     /// addresses.
+    ///
+    /// Mapped as the runtime maps title memory: under a change of mapping
+    /// ([`title_memory_remapping`]), and told ([`title_memory_remapped`])
+    /// before the view is. Mapped any time, a view could land at an address
+    /// another test had just unmapped inside its own change, while the
+    /// guards still noted it as being changed (`Guards::changing`, until that
+    /// change ends): the many askers' thread unmaps a 64 KiB view of its own
+    /// 300 times a call, after `title_memory_unmapping` and before its
+    /// `Remapping` is dropped, which then waits for the guards' lock that its
+    /// eight askers hold most of the time. A view of [`BLOCK`] here is often
+    /// put in that hole. Its block is then left alone ([`Guards::left_alone`]):
+    /// the first `guard` of the other view guards it but cannot cover this
+    /// one ([`protect_alias`]), so it is not clean, and the second `guard`
+    /// says the page written where the test expects nothing
+    /// (`what_the_kernel_writes_through_is_not_guarded_for_another_view`,
+    /// 1-3 in 100 runs of the module, never with one test thread). A change
+    /// holds its lock until its notes are gone, so a view mapped under one
+    /// comes after.
     fn two_views(bytes: usize) -> (usize, usize, usize) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
         };
+        let _changing = title_memory_remapping();
         // SAFETY: a fresh pagefile section, mapped twice; the views keep
         // the section alive and the handle is closed by the caller.
         unsafe {
@@ -5988,8 +6007,10 @@ mod tests {
             let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
             assert_ne!(one, 0);
             assert_ne!(two, 0);
-            crate::inplace::title_memory_view(one, bytes, section as usize, 0);
-            crate::inplace::title_memory_view(two, bytes, section as usize, 0);
+            for view in [one, two] {
+                title_memory_remapped(view, bytes);
+                crate::inplace::title_memory_view(view, bytes, section as usize, 0);
+            }
             (section as usize, one, two)
         }
     }

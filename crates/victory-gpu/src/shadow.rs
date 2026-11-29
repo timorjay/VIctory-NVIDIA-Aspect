@@ -53,6 +53,11 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Counted up (from 1) before a range of `ranged` is dropped with no
+    /// range kept holding it as late ([`checks::ranged_dropped`]), under
+    /// `copied`'s exclusive lock, with `VICTORY_REFRESH_STAMPS`: a stamp that
+    /// leaned on `ranged` holds while this is what it was ([`checks::Stamp`]).
+    ranged_moved: AtomicU64,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -957,8 +962,9 @@ enum Snap {
     Alone,
     /// The journal tells, for `[from, to)`: nothing new if nothing there was
     /// written after `least`. `exact`: every page was taken then, so "no"
-    /// is the look's own answer.
-    Check { from: usize, to: usize, least: u64, exact: bool },
+    /// is the look's own answer. `needs` and `moved`, for the copy's stamp
+    /// ([`checks::Stamp::set`]), as they were when `least` was found.
+    Check { from: usize, to: usize, least: u64, exact: bool, needs: u64, moved: u64 },
 }
 
 /// Of up to 32 refreshes (copy, from, to), those that may copy something, a
@@ -987,7 +993,7 @@ pub(crate) fn nothing_new_chunk(batch: &[(Arc<Shadow>, usize, usize)]) -> (u32, 
         let journal = crate::watch::journal_read();
         checks::count(checks::Count::Batches);
         for (i, snap) in snaps.iter().enumerate().take(batch.len()) {
-            let &Snap::Check { from, to, least, exact } = snap else {
+            let &Snap::Check { from, to, least, exact, needs, moved } = snap else {
                 continue;
             };
             if journal.nothing_new_least(from, to, least) {
@@ -995,7 +1001,7 @@ pub(crate) fn nothing_new_chunk(batch: &[(Arc<Shadow>, usize, usize)]) -> (u32, 
                 checks::count(checks::Count::BatchedLooks);
                 if let Some(notes) = notes {
                     let start = batch[i].0.start as usize;
-                    batch[i].0.stamp.set(start, from - start, to - start, notes);
+                    batch[i].0.stamp.set(start, from - start, to - start, notes, needs, moved);
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4381,6 +4387,7 @@ impl Shadow {
             len,
             copied: RwLock::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            ranged_moved: AtomicU64::new(1),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_any: std::sync::atomic::AtomicBool::new(false),
@@ -5221,15 +5228,30 @@ impl Shadow {
         // (Before the journal is read: what is counted later is not in it.)
         let notes = checks::stamps_armed().then(checks::notes);
         let copied = self.copied_look();
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let ranged = self.ranged(from, to);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
         if same && let Some(notes) = notes {
-            self.stamp.set(start, from - start, to - start, notes);
+            // (What it leaned on, read with `copied` held: `ranged` changes
+            // only under its exclusive lock.)
+            let taken = (from / PAGE).checked_sub(start / PAGE).and_then(|first| copied.get(first..to.div_ceil(PAGE) - start / PAGE));
+            let (needs, moved) = match taken {
+                Some(taken) => self.stamp_needs(taken, ranged),
+                None => (u64::MAX, 0),
+            };
+            self.stamp.set(start, from - start, to - start, notes, needs, moved);
         }
         drop(copied);
         if stamped {
             checks::count(checks::Count::CheckedStamped);
             if !same {
                 checks::count(checks::Count::CheckedDiffering);
+                // Still held after the journal's look: the stamp says more
+                // than the journal. Not held: something changed between the
+                // two looks (a fault cleared a block's bit, a note came, the
+                // asking ended), and each answered as of its own moment.
+                if self.stamped(from, to) {
+                    checks::count(checks::Count::CheckedHeld);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5263,12 +5285,20 @@ impl Shadow {
     /// Whether the stamp holds `[from, to)` (inside the copy) now: the
     /// journal is whole for it, asked first, as [`Shadow::nothing_new`] asks
     /// it ([`crate::watch::held_now`]), then no note came for its pages since
-    /// the stamp was made.
+    /// the stamp was made, nor was the range taken whole it leaned on dropped.
     fn stamped(&self, from: usize, to: usize) -> bool {
         let start = self.start as usize;
-        self.stamp.get().is_some_and(|(f, t, _)| f <= from - start && to - start <= t)
+        self.stamp.get().is_some_and(|(f, t, _, _)| f <= from - start && to - start <= t)
             && crate::watch::held_now(from, to)
-            && self.stamp.holds(start, from - start, to - start)
+            && self.stamp.holds(start, from - start, to - start, self.ranged_moved.load(Ordering::SeqCst))
+    }
+
+    /// For the stamp of a look that found nothing new, with `copied` held:
+    /// whether it leaned on `ranged` (`taken`: the look's pages' notes; then
+    /// the count of dropped ranges now, else 0), and that count.
+    fn stamp_needs(&self, taken: &[u64], ranged: u64) -> (u64, u64) {
+        let moved = self.ranged_moved.load(Ordering::SeqCst);
+        (if checks::needs_range(taken, ranged) { moved } else { 0 }, moved)
     }
 
     /// [`Shadow::nothing_new`] of `[address, address + len)` as far as the
@@ -5317,7 +5347,8 @@ impl Shadow {
             return Snap::Skip;
         }
         // (The notes of the copy only grow: what it took then it holds now.)
-        Snap::Check { from, to, least, exact: least == most }
+        let (needs, moved) = if checks::stamps_armed() { self.stamp_needs(taken, ranged) } else { (0, 0) };
+        Snap::Check { from, to, least, exact: least == most, needs, moved }
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -5475,10 +5506,16 @@ impl Shadow {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
+            let mut next = *ranged;
+            next[0] = (from, to, now);
+            if to - from >= next[1].1 - next[1].0 {
+                next[1] = (from, to, now);
             }
+            // (Counted first: a stamp asked from now on finds it moved.)
+            if checks::stamps_armed() && checks::ranged_dropped(&ranged, &next) {
+                self.ranged_moved.fetch_add(1, Ordering::SeqCst);
+            }
+            *ranged = next;
         }
         bytes
     }
