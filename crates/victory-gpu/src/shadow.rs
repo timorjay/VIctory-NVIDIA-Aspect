@@ -1025,15 +1025,17 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
 /// steps of the same pull request: the hash passes over the ranges sent up
 /// do not work out the pieces again of a range that lies in the piece the
 /// last one did (`host::card_rec`), and `Batch::flush_one` with no refresh
-/// pending looks nothing up (`VICTORY_CARD_DIRTY_SHARED=1`, off by default;
-/// with `VICTORY_AB` naming it, on and off while the title runs). The same
-/// ranges, passes and refreshes either way (the tests in `card_rec`).
-/// trustno1-coder/VIctory-NVIDIA#1345 (qlfu), with the rest of it (in this
-/// tree as `VICTORY_DECLARE_ACROSS_LISTS`, `VICTORY_BATCH_DECLARED` and
-/// `VICTORY_SEND_ONE_PASS`): "copies in the card's memory" 11.7-12.6 ms to
-/// 8.7-11.4 ms, 1.6 % more frames.
+/// pending looks nothing up (`VICTORY_CARD_DIRTY_SHARED`, on by default,
+/// `=0` off; with `VICTORY_AB` naming it, on and off while the title runs).
+/// The same ranges, passes and refreshes either way (the tests in
+/// `card_rec`). trustno1-coder/VIctory-NVIDIA#1345 (qlfu), with the rest of
+/// it (in this tree as `VICTORY_DECLARE_ACROSS_LISTS`,
+/// `VICTORY_BATCH_DECLARED` and `VICTORY_SEND_ONE_PASS`): "copies in the
+/// card's memory" 11.7-12.6 ms to 8.7-11.4 ms, 1.6 % more frames. Here (RTX
+/// 5070, Series S 1080p, two 900 s in-run A/Bs): -1.08 +- 1.22 and -1.66 +-
+/// 1.19 ms of frame, preparing -1.47 +- 0.99 ms in the second.
 pub(crate) fn card_dirty_shared() -> bool {
-    crate::asked!("VICTORY_CARD_DIRTY_SHARED")
+    crate::toggled!("VICTORY_CARD_DIRTY_SHARED")
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
