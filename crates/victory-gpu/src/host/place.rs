@@ -132,12 +132,11 @@ pub(super) struct Snapshots {
 }
 
 impl Snapshots {
-    /// Emptied as a new one is, its list keeping room for `room` entries
+    /// Emptied as a new one is, its list keeping the room `room` says
     /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
-    pub(super) fn emptied(&mut self, room: usize) {
-        use super::room::Emptied as _;
+    pub(super) fn emptied(&mut self, room: &mut super::room::Emptier) {
         let Snapshots { written, buffer } = self;
-        written.emptied(room);
+        room.empty(written);
         *buffer = None;
     }
 

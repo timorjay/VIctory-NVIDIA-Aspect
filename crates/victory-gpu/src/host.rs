@@ -3048,6 +3048,9 @@ struct Deferred {
     direct: direct::Directs,
     /// Constant buffers the card may read in title memory (`VICTORY_UMA`).
     uma: uma::Slots,
+    /// What its tables needed in the last recordings
+    /// (`VICTORY_DEFERRED_ROOM=adapt`).
+    fits: room::Fits,
 }
 
 impl Deferred {
@@ -3068,12 +3071,12 @@ impl Deferred {
         self.filled.clear();
     }
 
-    /// Emptied as a new one is, each table keeping room for `room` entries
-    /// ([`room::deferred_room`]); what it held is let go in the fields'
+    /// Emptied as a new one is, each table keeping the room `keep` says
+    /// ([`room::deferred_keep`]); what it held is let go in the fields'
     /// order, as dropping it did. Every field is named, so that one added
-    /// later is emptied here too.
-    fn emptied(&mut self, room: usize) {
-        use room::Emptied as _;
+    /// later is emptied here too; with `adapt` each table is one place of
+    /// `fits`, in this order (the steps first: `room::Fits::steps_room`).
+    fn emptied(&mut self, keep: room::Keep) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         let Deferred {
@@ -3096,26 +3099,28 @@ impl Deferred {
             placed,
             direct,
             uma,
+            fits,
         } = self;
-        copies.emptied(room);
-        uploads.emptied(room);
+        let mut room = room::Emptier::new(keep, fits);
+        room.empty(copies);
+        room.empty(uploads);
         *upload_bytes = 0;
-        kept.emptied(room);
-        kept_by.emptied(room);
-        bound.emptied(room);
-        refreshed.emptied(room);
-        gpu_written.emptied(room);
-        filled.emptied(room);
-        textures.emptied(room);
-        writes.emptied(room);
-        backs.emptied(room);
-        back_wanted.emptied(room);
-        texture_backs.emptied(room);
+        room.empty(kept);
+        room.empty(kept_by);
+        room.empty(bound);
+        room.empty(refreshed);
+        room.empty(gpu_written);
+        room.empty(filled);
+        room.empty(textures);
+        room.empty(writes);
+        room.empty(backs);
+        room.empty(back_wanted);
+        room.empty(texture_backs);
         *budget_zeroed = false;
         *indirect_readable = 0;
-        placed.emptied(room);
-        direct.emptied(room);
-        uma.emptied(room);
+        placed.emptied(&mut room);
+        direct.emptied(&mut room);
+        uma.emptied(&mut room);
         room::reset_kept();
     }
 }
@@ -4708,6 +4713,7 @@ mod ring;
 pub(crate) mod room;
 mod send;
 pub(crate) mod sender;
+mod sweep_beside;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::sends_copied;
 pub(crate) use send::{fused as send_fused, fused_ever as send_fused_ever, fused_room as send_fused_room};
@@ -6681,6 +6687,10 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 && sweep_beside::ask() {
+            // (`VICTORY_SWEEP_BESIDE`: `victory-sweep` makes that moment,
+            // and this submission goes behind the flights.)
+            SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
@@ -7523,9 +7533,9 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // (`VICTORY_DEFERRED_ROOM`: emptied in place, keeping some room.)
-        match room::deferred_room() {
-            0 => *self.deferred() = Deferred::default(),
-            room => self.deferred().emptied(room),
+        match room::deferred_keep() {
+            room::Keep::Anew => *self.deferred() = Deferred::default(),
+            keep => self.deferred().emptied(keep),
         }
         // Emptied, keeping room for [`RESET_ROOM`] entries: a list that once
         // named thousands of textures kept a table that size through every
@@ -8294,6 +8304,18 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
+    /// The steps recorded so far (`VICTORY_DEFERRED_ROOM=adapt`: what a title
+    /// list's next host list should have room for).
+    pub(crate) fn steps(&self) -> usize {
+        self.deferred().copies.len()
+    }
+
+    /// The steps the list kept room for at its last reset with
+    /// `VICTORY_DEFERRED_ROOM=adapt` (0 without).
+    pub(crate) fn steps_room(&self) -> usize {
+        self.deferred().fits.steps_room()
+    }
+
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
@@ -9035,6 +9057,7 @@ fn split_line(frames: f64) {
     );
     send::log(frames);
     room::line(frames);
+    sweep_beside::frame_line(frames);
     one_join_line(frames);
     crate::shadow::checks::line(frames);
     crate::shadow::rebar::line(frames);

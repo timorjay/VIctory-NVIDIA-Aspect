@@ -181,12 +181,11 @@ pub(super) struct Directs {
 }
 
 impl Directs {
-    /// Emptied as a new one is, its list keeping room for `room` entries
+    /// Emptied as a new one is, its list keeping the room `room` says
     /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
-    pub(super) fn emptied(&mut self, room: usize) {
-        use super::room::Emptied as _;
+    pub(super) fn emptied(&mut self, room: &mut super::room::Emptier) {
         let Directs { all, decided } = self;
-        all.emptied(room);
+        room.empty(all);
         *decided = false;
     }
 

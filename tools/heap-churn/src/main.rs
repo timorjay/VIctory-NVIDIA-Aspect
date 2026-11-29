@@ -1,9 +1,9 @@
 //! Replays, without the title, the allocations of two hot paths of crates/victory-gpu: a host list's
 //! recording and reset (`Deferred`, `VICTORY_DEFERRED_ROOM`) and a submission's own lists (`Host::submit`,
-//! `bury`, `join_ranges`, `release_held`, a flush's asking ranges: `VICTORY_SUBMIT_ROOM`), made anew or
-//! kept, with the process heap or mimalloc (`VICTORY_ALLOCATOR=mimalloc`, as the runtime); then the case
+//! `bury`, `join_ranges`, `release_held`, a flush's asking ranges: `VICTORY_SUBMIT_ROOM`), made anew, kept, or kept as
+//! `VICTORY_DEFERRED_ROOM=adapt` does, with the process heap or mimalloc (`VICTORY_ALLOCATOR=mimalloc`, as the runtime); then the case
 //! that slowed a run in the title: about 4,400 blocks of about 52 KB freed once, and the rounds after it.
-//! `cargo run --release`: each of the four ways, three times, each in a process of its own.
+//! `cargo run --release`: each of the eight ways, three times, each in a process of its own (README.md).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,8 +14,9 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::Instant;
 
 static CHOICE: AtomicU8 = AtomicU8::new(0);
-/// Allocations and reallocations; then the nanoseconds recording, resetting and submitting took.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Allocations and reallocations; then the nanoseconds recording, resetting and submitting took; then the
+/// times the steps of the frame's big list (4,400 steps) grew while it recorded.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 unsafe extern "C" {
     fn getenv(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
@@ -63,6 +64,82 @@ impl Hasher for AddressHash {
 }
 type Set<K> = HashSet<K, BuildHasherDefault<AddressHash>>;
 
+/// How a reset keeps its tables' room: made anew; 1,024 entries a table (`VICTORY_DEFERRED_ROOM=1`); what the
+/// list's last four recordings needed (`=adapt`); and `adapt` with each title list given an idle list whose
+/// room fits its last recording (`crate::list` `fresh_list_for`, which the runtime does with `adapt`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Anew,
+    Room,
+    Adapt,
+    Fit,
+}
+
+/// A copy of room.rs `Fit::noted` / `Fit::left`, `grant` and `best_fit` (crates/victory-gpu/src/host/room.rs).
+#[derive(Clone, Copy, Default)]
+struct Fit {
+    needs: [u32; 4],
+    next: u8,
+    had: u32,
+}
+impl Fit {
+    fn noted(&mut self, entries: usize, room: usize) -> usize {
+        let grown = if room > self.had as usize { room / 2 + 1 } else { 0 };
+        self.needs[self.next as usize % 4] = entries.max(grown) as u32;
+        self.next = (self.next + 1) % 4;
+        let most = *self.needs.iter().max().unwrap() as usize;
+        most + most / 8
+    }
+}
+fn grant(want: usize, bytes: usize, list_left: &mut u64, all_left: u64) -> usize {
+    let bytes = bytes.max(1) as u64;
+    let keep = want.min((*list_left / bytes) as usize).min((all_left / bytes) as usize);
+    *list_left -= keep as u64 * bytes;
+    keep
+}
+fn best_fit(rooms: impl Iterator<Item = usize>, wanted: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (at, room) in rooms.enumerate() {
+        if room >= wanted && best.is_none_or(|(_, least)| room <= least) {
+            best = Some((at, room));
+        }
+    }
+    best.map(|(at, _)| at)
+}
+/// The runtime's budgets with `adapt`: 1 MiB a list, 64 MiB for all; and the bytes kept now against the second.
+const LIST_BUDGET: u64 = 1 << 20;
+const ALL_BUDGET: u64 = 64 << 20;
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A table emptied by a reset, as room.rs `Emptied`.
+trait Table {
+    fn empty(&mut self, room: usize);
+    fn entries(&self) -> usize;
+    fn room(&self) -> usize;
+    fn entry_bytes(&self) -> usize;
+}
+#[rustfmt::skip]
+impl<T> Table for Vec<T> {
+    fn empty(&mut self, room: usize) { self.clear(); self.shrink_to(room) }
+    fn entries(&self) -> usize { self.len() }
+    fn room(&self) -> usize { self.capacity() }
+    fn entry_bytes(&self) -> usize { size_of::<T>() }
+}
+#[rustfmt::skip]
+impl<K: Eq + std::hash::Hash> Table for Set<K> {
+    fn empty(&mut self, room: usize) { self.clear(); self.shrink_to(room) }
+    fn entries(&self) -> usize { self.len() }
+    fn room(&self) -> usize { self.capacity() }
+    fn entry_bytes(&self) -> usize { (size_of::<K>() + 1) * 8 / 7 }
+}
+#[rustfmt::skip]
+impl<K: Eq + std::hash::Hash, V> Table for HashMap<K, V, BuildHasherDefault<AddressHash>> {
+    fn empty(&mut self, room: usize) { self.clear(); self.shrink_to(room) }
+    fn entries(&self) -> usize { self.len() }
+    fn room(&self) -> usize { self.capacity() }
+    fn entry_bytes(&self) -> usize { (size_of::<(K, V)>() + 1) * 8 / 7 }
+}
+
 /// What a host list keeps for its submission: host.rs `Deferred`'s busiest tables (a step is 56 bytes).
 #[derive(Default)]
 struct Deferred {
@@ -73,13 +150,19 @@ struct Deferred {
     textures: Set<usize>,
     kept: Vec<usize>,
     kept_by: Set<usize>,
+    /// With `adapt`: each table's needs (room.rs `Fits`), and the bytes it holds against `ALL_BUDGET`.
+    fits: [Fit; 7],
+    charged: u64,
 }
 
 impl Deferred {
     /// A recording of `n` steps, on a thread of the title's (`defer_refresh` and its siblings).
     fn record(&mut self, n: usize, seed: usize) {
+        let mut grew = 0;
         for i in 0..n {
+            let room = self.copies.capacity();
             self.copies.push([i as u64; 7]);
+            grew += u64::from(self.copies.capacity() != room);
             self.refreshed.insert((seed, i << 6, 64));
             if i % 4 == 0 {
                 self.gpu_written.insert((seed, i << 8, 256));
@@ -91,14 +174,46 @@ impl Deferred {
                 self.kept_by.insert(i);
             }
         }
-    }
-    /// A reset, on the reaper thread: made anew, or emptied keeping room for 1,024 entries a table.
-    fn reset(&mut self, room: bool) {
-        if !room {
-            return *self = Deferred::default();
+        if n >= 4000 {
+            COUNTS[4].fetch_add(grew, Relaxed);
         }
-        macro_rules! empty { ($($t:ident),*) => { $( self.$t.clear(); self.$t.shrink_to(1024); )* } }
-        empty!(copies, refreshed, gpu_written, filled, textures, kept, kept_by);
+    }
+    /// A reset, on the reaper thread: made anew, emptied keeping room for 1,024 entries a table, or (`adapt`)
+    /// for what each table needed in the list's last four recordings, within the budgets.
+    fn reset(&mut self, mode: Mode) {
+        match mode {
+            Mode::Anew => return *self = Deferred::default(),
+            Mode::Room => {
+                macro_rules! empty { ($($t:ident),*) => { $( self.$t.clear(); self.$t.shrink_to(1024); )* } }
+                empty!(copies, refreshed, gpu_written, filled, textures, kept, kept_by);
+                return;
+            }
+            Mode::Adapt | Mode::Fit => {}
+        }
+        KEPT_BYTES.fetch_sub(std::mem::take(&mut self.charged), Relaxed);
+        let mut list_left = LIST_BUDGET;
+        let Deferred { copies, refreshed, gpu_written, filled, textures, kept, kept_by, fits, charged } = self;
+        let tables: [&mut dyn Table; 7] = [copies, refreshed, gpu_written, filled, textures, kept, kept_by];
+        for (table, fit) in tables.into_iter().zip(fits.iter_mut()) {
+            let want = fit.noted(table.entries(), table.room());
+            let all_left = ALL_BUDGET.saturating_sub(KEPT_BYTES.load(Relaxed));
+            table.empty(grant(want, table.entry_bytes(), &mut list_left, all_left));
+            fit.had = table.room() as u32;
+            let held = (table.room() * table.entry_bytes()) as u64;
+            *charged += held;
+            KEPT_BYTES.fetch_add(held, Relaxed);
+        }
+    }
+
+    /// The steps it kept room for (room.rs `Fits::steps_room`).
+    fn steps_room(&self) -> usize {
+        self.copies.capacity()
+    }
+
+    /// The bytes of room its tables hold.
+    fn room_bytes(&self) -> usize {
+        let tables: [&dyn Table; 7] = [&self.copies, &self.refreshed, &self.gpu_written, &self.filled, &self.textures, &self.kept, &self.kept_by];
+        tables.iter().map(|t| t.room() * t.entry_bytes()).sum()
     }
 }
 
@@ -167,11 +282,17 @@ fn timed(at: usize, work: impl FnOnce()) {
     COUNTS[at].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
 }
 
-fn run(room: bool) {
+fn run(mode: Mode) {
+    // The submissions' paths keep their room in every mode but `anew` (`VICTORY_SUBMIT_ROOM` beside it).
+    let room = mode != Mode::Anew;
+    // `HEAP_CHURN_POOL=lifo`: idle lists taken newest first, as crate::list's pool does; else oldest first.
+    let lifo = std::env::var("HEAP_CHURN_POOL").is_ok_and(|v| v == "lifo");
+    // `HEAP_CHURN_LOOK=<n>`: the idle lists `fit` looks at (crate::list `FIT_LOOK`, 128).
+    let fit_look: usize = std::env::var("HEAP_CHURN_LOOK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
     // Four of the title's recording threads and one reaper; lists pooled and taken in turn.
     let (back_tx, back_rx) = channel::<Deferred>();
     let (reaper, rx) = channel::<Deferred>();
-    std::thread::spawn(move || rx.into_iter().for_each(|mut d| (timed(2, || d.reset(room)), back_tx.send(d).unwrap()).1));
+    std::thread::spawn(move || rx.into_iter().for_each(|mut d| (timed(2, || d.reset(mode)), back_tx.send(d).unwrap()).1));
     let recorders: Vec<Sender<(Deferred, usize, usize)>> = (0..4)
         .map(|_| {
             let (tx, rx) = channel::<(Deferred, usize, usize)>();
@@ -188,13 +309,31 @@ fn run(room: bool) {
         let was: Vec<u64> = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
         for n in from..from + 200 {
             for (i, &size) in sizes.iter().enumerate() {
-                recorders[i % 4].send((pool.pop_front().unwrap(), size, i + n as usize)).unwrap();
+                // With `fit`: of the lists taken next, the least room that holds this title list's last
+                // recording (the same size each round), as crate::list `fresh_list_for`.
+                let look = pool.len().min(fit_look);
+                let from = if lifo { pool.len() - look } else { 0 };
+                let fit = (mode == Mode::Fit).then(|| best_fit(pool.range(from..from + look).map(Deferred::steps_room), size)).flatten();
+                let d = match fit {
+                    Some(at) => pool.remove(from + at),
+                    None if lifo => pool.pop_back(),
+                    None => pool.pop_front(),
+                };
+                recorders[i % 4].send((d.unwrap(), size, i + n as usize)).unwrap();
             }
             timed(3, || (0..28).for_each(|s| submit(room, &mut spare, &mut retired, n * 28 + s)));
             pool.extend(back_rx.iter().take(sizes.len()));
         }
         let d: Vec<f64> = COUNTS.iter().zip(was).map(|(c, w)| (c.load(Relaxed) - w) as f64 / 200.0).collect();
-        format!("{:5.0} allocations, record {:4.0} us, reset {:4.0} us, submit {:4.0} us", d[0], d[1] / 1e3, d[2] / 1e3, d[3] / 1e3)
+        let kept = pool.iter().map(Deferred::room_bytes).sum::<usize>() as f64 / (1 << 20) as f64;
+        format!(
+            "{:5.0} allocations, big list grew {:3.1}, record {:4.0} us, reset {:4.0} us, submit {:4.0} us, room {kept:5.1} MB",
+            d[0],
+            d[4],
+            d[1] / 1e3,
+            d[2] / 1e3,
+            d[3] / 1e3
+        )
     };
     phase(0); // warm: the pool's lists reach their sizes
     let before = phase(1000);
@@ -204,16 +343,24 @@ fn run(room: bool) {
     drop(big);
     let after = phase(2000);
     black_box(small);
-    let way = format!("{} {}", if mi() { "mimalloc" } else { "system  " }, if room { "room" } else { "anew" });
+    let name = match mode {
+        Mode::Anew => "anew ",
+        Mode::Room => "room ",
+        Mode::Adapt => "adapt",
+        Mode::Fit => "fit  ",
+    };
+    let way = format!("{} {name}", if mi() { "mimalloc" } else { "system  " });
     println!("{way} a round: {before} | after the free: {after}");
 }
 
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        Some(mode @ ("anew" | "room")) => run(mode == "room"),
+    let modes = [("anew", Mode::Anew), ("room", Mode::Room), ("adapt", Mode::Adapt), ("fit", Mode::Fit)];
+    match std::env::args().nth(1).and_then(|a| modes.iter().find(|m| m.0 == a)) {
+        Some(&(_, mode)) => run(mode),
         _ => {
             let me = std::env::current_exe().unwrap();
-            for (heap, mode, _) in ["system", "mimalloc"].iter().flat_map(|h| ["anew", "room"].map(|m| (h, m))).flat_map(|(h, m)| [(h, m, 0), (h, m, 1), (h, m, 2)]) {
+            let names = modes.map(|m| m.0);
+            for (heap, mode, _) in ["system", "mimalloc"].iter().flat_map(|h| names.map(|m| (h, m))).flat_map(|(h, m)| [(h, m, 0), (h, m, 1), (h, m, 2)]) {
                 assert!(std::process::Command::new(&me).arg(mode).env("VICTORY_ALLOCATOR", heap).status().unwrap().success());
             }
         }
