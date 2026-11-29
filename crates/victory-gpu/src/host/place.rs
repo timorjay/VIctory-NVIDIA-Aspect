@@ -333,7 +333,77 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
 }
 
+/// Whether [`HostList::read_back_stored`] is on: only with the structure
+/// builder (`VICTORY_BVH_BUILDER=1`, [`crate::pipeline::builder_allowed`]),
+/// and not with `VICTORY_STORED_READ_BACK=0`. Read once.
+fn stored_read_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::pipeline::builder_allowed() && std::env::var_os("VICTORY_STORED_READ_BACK").is_none_or(|v| v != "0")
+    })
+}
+
 impl HostList {
+    /// A copy of `len` bytes at `src` to `dst` that [`HostList::place_copy`]
+    /// did not do (the destination has no host copy), out of memory shaders
+    /// store into by address ([`crate::memory::stored_copy`]): done on the
+    /// card at this place of the list, out of the copy they store into, into
+    /// a read-back buffer that goes into title memory once the list has run
+    /// ([`HostList::defer_read_back`], as texture read-backs do). `false` if
+    /// it is not such a copy, or the switch is off: it is done at submission,
+    /// as before.
+    ///
+    /// Why: the structure builder stores a new structure's compacted size
+    /// into a slot of a small buffer by address; the title copies each slot
+    /// into a buffer of its own and reads that. Done at submission, the copy
+    /// read title memory before the builder had stored there: the title took
+    /// memory of another structure's size and copied the new one into it,
+    /// over its neighbours, and ray traversal walked broken structures to the
+    /// loop limit (a third of the copies in that fork's runs bvh-trace and
+    /// bvh-trace-norelay; in bvh-read-watch-3 all 2,000 copies out of the
+    /// slots' buffer, 8 bytes each, were done by the CPU at submission).
+    ///
+    /// Source: nightmarecatt/VIctory-NVIDIA 0dbb9054, a port of cgbj-fork
+    /// 09ea9ed6. Only with `VICTORY_BVH_BUILDER=1` ([`stored_read_back`]);
+    /// `VICTORY_STORED_READ_BACK=0` turns it off then. At most 64 KiB.
+    pub(crate) fn read_back_stored(&self, dst: usize, src: usize, len: usize) -> bool {
+        if !stored_read_back() || len > 64 << 10 {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        if crate::shadow::peek(dst as u64, len as u64).is_some_and(|s| !s.in_place()) {
+            return false;
+        }
+        let Some(from) = crate::memory::stored_copy(src as u64, len as u64) else {
+            return false;
+        };
+        let Some(buffer) = host.read_back_buffer(len as u64) else {
+            return false;
+        };
+        // SAFETY: an open list; the copy's buffer lives in `crate::memory`
+        // as long as the run, the read-back buffer as long as the list (it
+        // is kept with the read-back); ranges inside them.
+        unsafe {
+            wait_for_all(host, &self.list);
+            self.list.CopyBufferRegion(&buffer, 0, &from.buffer, from.offset(src as u64), len as u64);
+        }
+        self.defer_read_back(buffer, dst as *mut u8, [len, 1, len]);
+        static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = DONE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                dst = format_args!("{dst:#x}"),
+                src = format_args!("{src:#x}"),
+                len,
+                "a copy out of memory shaders store into by address is read back after its list (VICTORY_STORED_READ_BACK=0: at submission)"
+            );
+        }
+        true
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {

@@ -277,6 +277,20 @@ impl Memory {
         ((unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize).checked_sub(1)
     }
 
+    /// [`stored_copy`]: the copy of a title buffer (not an arena page) that
+    /// holds `[address, address + len)` whole, within one page, and that
+    /// shaders were declared to write.
+    fn stored(&self, address: u64, len: u64) -> Option<Arc<Shadow>> {
+        let page = address / PAGE;
+        let end = address.checked_add(len)?;
+        if len == 0 || (end - 1) / PAGE != page || self.pages.contains_key(&page) {
+            return None;
+        }
+        let copy = self.copies.get(self.copy_of(page)?)?;
+        let (start, bytes) = copy.span();
+        (address >= start && end <= start + bytes && copy.written() && !copy.in_place()).then(|| copy.clone())
+    }
+
     /// Whether `page` can be given a place: in the directory, not turned down
     /// this frame, and the title's GPU memory. (A shader's pointer, or a
     /// constant taken for an address, may be anything.)
@@ -826,6 +840,17 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
     threads == Some([1, 1, 1])
         && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
+}
+
+/// The copy that shaders store into by address and that holds `[address,
+/// address + len)` whole, if they were declared to write it (a small title
+/// buffer the structure builder stores into: [`Memory::small`]): what is
+/// there on the card is newer than title memory until the list has run.
+/// `None` before anything used title memory by address. For
+/// [`HostList::read_back_stored`] (nightmarecatt/VIctory-NVIDIA 0dbb9054,
+/// from cgbj-fork 09ea9ed6), which asks only with `VICTORY_BVH_BUILDER=1`.
+pub(crate) fn stored_copy(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.stored(address, len)
 }
 
 /// Whether one of `lists` asks for sizes.
