@@ -225,7 +225,7 @@ extern "system" fn create_queue(
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue::new(id)),
     )
 }
 
@@ -509,6 +509,38 @@ static STATUS_VTABLE: Methods<5> = Methods([
 /// A queue object: its lane in the scheduler.
 struct Queue {
     id: u64,
+    /// Commands enqueued without the scheduler's lock (`VICTORY_DSTORAGE_BATCH`,
+    /// [`batch`]), not yet in the lane: in order, ahead of every later one.
+    /// Behind a lock of the queue's own, which the title's threads take and
+    /// the workers never do; held across the scheduler's when the commands
+    /// go into the lane (this one first, never the other way).
+    staged: Mutex<Staged>,
+    /// Whether `staged` may hold commands or room: one load for the way
+    /// with the scheduler's lock each time, which puts them in first.
+    any_staged: AtomicBool,
+}
+
+/// What `Queue::staged` holds: the commands, and how many more fit in the
+/// lane with no look at it ([`room`] when the lane was last looked at, less
+/// those staged since). A lane only empties without an enqueue: its
+/// commands move on, finish and are written, never come in otherwise. So
+/// every command staged fits where the look under the lock would have let
+/// it in; the one after the last that fits takes the lock and looks again,
+/// and waits there, as before, while the lane is full.
+#[derive(Default)]
+struct Staged {
+    commands: Vec<Command>,
+    room: usize,
+}
+
+impl Queue {
+    fn new(id: u64) -> Queue {
+        Queue { id, staged: Mutex::new(Staged::default()), any_staged: AtomicBool::new(false) }
+    }
+
+    fn staged(&self) -> MutexGuard<'_, Staged> {
+        self.staged.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl Drop for Queue {
@@ -1384,19 +1416,106 @@ fn half_submits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_HALF").is_some_and(|v| v == "1"))
 }
 
+/// Whether the title's enqueues take the scheduler's lock only once in a
+/// while (`VICTORY_DSTORAGE_BATCH=1`; off unless set; diagnostics builds
+/// switch it while the title runs by `VICTORY_AB`). Tests choose per thread
+/// ([`BATCH_IN_TEST`]).
+///
+/// The title enqueues up to 4,095 requests a batch, one call each, on its
+/// own thread, and each took the scheduler's lock, which the storage
+/// workers take at every start and finish of a request (and hold while
+/// they choose the next among every lane, [`Lanes::start`]). A request
+/// enqueued is not the workers' before the queue is submitted (the title
+/// fills in its page lists in between, [`half_submits`]), so the lane only
+/// needs it by then: here it is staged in the queue ([`Staged`]) while the
+/// lane has room for it by the last look, and the staged commands go into
+/// the lane, in order and ahead of anything later, at the next look (the
+/// enqueue after the last that fits), at the submit, and at the close (which
+/// drops them, as it drops what is not submitted). With
+/// `VICTORY_DSTORAGE_HALF=1` every enqueue goes the locked way.
+fn batch() -> bool {
+    #[cfg(test)]
+    {
+        BATCH_IN_TEST.get().unwrap_or_else(|| crate::fast::asked!("VICTORY_DSTORAGE_BATCH"))
+    }
+    #[cfg(not(test))]
+    {
+        crate::fast::asked!("VICTORY_DSTORAGE_BATCH")
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`batch`], for this thread's calls: `None` follows the switch.
+    static BATCH_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// How many more commands a lane of `capacity` holding `entries` takes
+/// before an enqueue waits: one slot stays free, as in [`queue_locked`].
+fn room(capacity: usize, entries: usize) -> usize {
+    (capacity.max(2) - 1).saturating_sub(entries)
+}
+
+/// Puts the commands staged in a queue ([`Staged`]) at the end of its lane's
+/// enqueued ones, or drops them if it is closed (a status releases its
+/// array).
+fn put_staged(lanes: &mut Lanes, id: u64, commands: &mut Vec<Command>) {
+    if commands.is_empty() {
+        return;
+    }
+    match lanes.lanes.get_mut(&id).filter(|l| !l.closed) {
+        Some(lane) => lane.unsubmitted.append(commands),
+        None => commands.clear(),
+    }
+}
+
 /// Adds a command to the queue; blocks while the queue is full. A queue
 /// that is full of commands nobody submitted submits itself, since nothing
-/// else could make room.
+/// else could make room. With [`batch`], most take no scheduler's lock.
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
-    let id = unsafe { &*this }.state.id;
+    let queue = &unsafe { &*this }.state;
+    let id = queue.id;
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
+    if batch() && !half_submits() {
+        let mut staged = queue.staged();
+        if staged.room > 0 {
+            staged.room -= 1;
+            staged.commands.push(command);
+            crate::fast::dstorage(true);
+            return;
+        }
+        // The lane looked at again, with what was staged put in first (the
+        // queue's lock held: none of its commands comes in between).
+        crate::fast::dstorage(false);
+        let mut lanes = scheduler.lock();
+        put_staged(&mut lanes, id, &mut staged.commands);
+        let lanes = queue_locked(scheduler, lanes, id, command);
+        staged.room = lanes.lanes.get(&id).filter(|l| !l.closed).map_or(0, |l| room(l.capacity, l.entries()));
+        queue.any_staged.store(staged.room > 0, Ordering::Release);
+        return;
+    }
+    if queue.any_staged.load(Ordering::Acquire) {
+        // Staged while the switch was on: those first.
+        let mut staged = queue.staged();
+        let mut lanes = scheduler.lock();
+        put_staged(&mut lanes, id, &mut staged.commands);
+        staged.room = 0;
+        queue.any_staged.store(false, Ordering::Release);
+        drop(queue_locked(scheduler, lanes, id, command));
+        return;
+    }
+    drop(queue_locked(scheduler, scheduler.lock(), id, command));
+}
+
+/// [`queue`] with the scheduler's lock: the lock again, once the command is
+/// in (or dropped, the queue closed).
+fn queue_locked<'a>(scheduler: &'a Scheduler, mut lanes: MutexGuard<'a, Lanes>, id: u64, command: Command) -> MutexGuard<'a, Lanes> {
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            return lanes; // closed: dropped (a status releases its array)
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -1418,13 +1537,14 @@ fn queue(this: QueueRef, command: Command) {
             .unwrap_or_else(|e| e.into_inner());
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
-        return;
+        return lanes;
     };
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
         scheduler.work.notify_all();
     }
+    lanes
 }
 
 /// The title's submit, where its page lists become valid ([`half_submits`]):
@@ -1434,11 +1554,18 @@ extern "system" fn submit(this: QueueRef) {
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     crate::pad::here("DStorageSubmit");
     // SAFETY: as above.
-    let id = unsafe { &*this }.state.id;
+    let queue = &unsafe { &*this }.state;
+    let id = queue.id;
     let Some(scheduler) = scheduler() else {
         return;
     };
+    // What was staged ([`batch`]) is the batch's too: first, with the
+    // queue's lock held.
+    let mut staged = queue.any_staged.load(Ordering::Acquire).then(|| queue.staged());
     let mut lanes = scheduler.lock();
+    if let Some(staged) = staged.as_mut() {
+        put_staged(&mut lanes, id, &mut staged.commands);
+    }
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
@@ -1450,7 +1577,15 @@ extern "system" fn submit(this: QueueRef) {
 /// finished. The title calls this, not `Release`.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
-    close_lane(unsafe { &*this }.state.id);
+    let queue = &unsafe { &*this }.state;
+    if queue.any_staged.load(Ordering::Acquire) {
+        // Never started, as what is not submitted ([`batch`]).
+        let mut staged = queue.staged();
+        staged.commands.clear();
+        staged.room = 0;
+        queue.any_staged.store(false, Ordering::Release);
+    }
+    close_lane(queue.id);
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
@@ -2200,6 +2335,71 @@ mod tests {
         assert_eq!(wait(array, 0), S_OK);
         void(queue, 0x40);
         assert!(outs[..2].iter().all(|out| out[..] == pattern(64)[8..24]));
+    }
+
+    /// What a lane takes before an enqueue waits ([`room`]) is what the
+    /// look under the lock lets in, one at a time.
+    #[test]
+    fn room_is_what_the_look_lets_in() {
+        for capacity in 0..10 {
+            for entries in 0..12 {
+                let fits = (0..).take_while(|&k| entries + k + 1 < capacity.max(2)).count();
+                assert_eq!(room(capacity, entries), fits, "capacity {capacity}, {entries} held");
+            }
+        }
+        assert_eq!(room(4159, 4095), 63);
+    }
+
+    fn state<'a>(queue: *mut c_void) -> &'a Queue {
+        // SAFETY: a queue of `new_queue`'s, which the test holds.
+        unsafe { &(*queue.cast::<Instance<Queue>>()).state }
+    }
+
+    /// With `VICTORY_DSTORAGE_BATCH`, enqueues wait in the queue while the
+    /// lane has room by the last look, and go into it, in order, at the
+    /// submit; the close drops what is staged, as what is not submitted.
+    #[test]
+    fn batched_enqueues_wait_in_the_queue_until_the_submit() {
+        BATCH_IN_TEST.set(Some(true));
+        let contents = pattern(4096);
+        let (_dir, file) = file_with(&contents);
+        let (queue, array) = (new_queue(0), status_array(2));
+        let in_lane = || scheduler().unwrap().lock().lanes.get(&state(queue).id).map_or(0, |l| l.unsubmitted.len());
+        let mut outs = [[0u8; 16]; 10];
+        for (i, out) in outs.iter_mut().enumerate() {
+            enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 16 * i as u64, 16));
+        }
+        enqueue_status(queue, array, 0);
+        // The first looked at the lane (of 128: 126 more fit then).
+        assert_eq!(in_lane(), 1);
+        assert_eq!(state(queue).staged().commands.len(), 10);
+        assert_eq!(state(queue).staged().room, 126 - 10);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(result(array, 0), E_PENDING, "not submitted");
+        void(queue, 0x30);
+        assert_eq!(state(queue).staged().commands.len(), 0);
+        assert_eq!(wait(array, 0), S_OK);
+        for (i, out) in outs.iter().enumerate() {
+            assert_eq!(out[..], contents[16 * i..16 * (i + 1)]);
+        }
+        enqueue_status(queue, array, 1);
+        assert_eq!(state(queue).staged().commands.len(), 1);
+        void(queue, 0x40);
+        assert!(state(queue).staged().commands.is_empty() && !state(queue).any_staged.load(Ordering::Acquire));
+        assert_eq!(result(array, 1), E_PENDING, "never completes");
+        BATCH_IN_TEST.set(None);
+    }
+
+    /// The tests of whole batches with `VICTORY_DSTORAGE_BATCH`: each gives
+    /// what it gave (a full queue still submits itself).
+    #[test]
+    fn batched_enqueues_tell_the_same() {
+        BATCH_IN_TEST.set(Some(true));
+        raw_and_zlib_reads_from_a_file();
+        memory_sources_inflate_too();
+        statuses_complete_in_order_with_the_first_failure();
+        a_full_queue_submits_itself();
+        BATCH_IN_TEST.set(None);
     }
 
     #[test]

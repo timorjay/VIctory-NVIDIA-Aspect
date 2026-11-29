@@ -48,3 +48,14 @@ pub(crate) fn taken(kind: Fast) {
     #[cfg(not(all(windows, feature = "diagnostics")))]
     let _ = kind;
 }
+
+/// An enqueue of DirectStorage with `VICTORY_DSTORAGE_BATCH`: one that took
+/// no scheduler's lock (`avoided`), or one that took it to look at its lane
+/// again; for the frame-rate line, nothing without diagnostics.
+#[inline(always)]
+pub(crate) fn dstorage(avoided: bool) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    victory_gpu::titlecalls::dstorage(avoided);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = avoided;
+}
