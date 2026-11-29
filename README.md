@@ -30,8 +30,13 @@ Series X|S titles, from files you own, on a Windows PC. It implements the consol
 shader translation for titles in general; its few title-specific patches check the executable's bytes first and leave
 any other title alone. This build is tuned for NVIDIA cards: it draws everything on them and runs fastest there.
 
-- **It draws the whole picture on NVIDIA**, with menus, subtitles, moving faces and the intro video.
-- **It runs the title's Series S settings at 1080p by default**, about 17-19 fps on an RTX 5070 (as of November 28, 2026)
+> [!IMPORTANT]
+> Compatibility differs from title to title. Most testing, tuning and the measurements below so far come from one
+> title; others may not start, or may start with missing or wrong pictures. Reports of other titles are welcome.
+
+- **It draws the whole picture on NVIDIA**, with menus, subtitles, video and the second interface plane.
+- **It runs titles with their Series S settings at 1080p by default**: the most-tested title runs at about 19-22 fps
+  on an RTX 5070 (as of November 29, 2026)
 - **One script starts everything**, with simple options for quality, resolution and graphics card.
 - **It works on Windows 10 and 11.**
 
