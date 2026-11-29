@@ -9093,6 +9093,7 @@ fn split_line(frames: f64) {
         if sender::on() { "on" } else { "off" },
     );
     threads_line(frames);
+    crate::spins::line(frames);
     crate::titlecalls::line(frames);
     crate::titlecalls::io_line(frames);
     crate::mapcalls::line(frames);

@@ -3803,7 +3803,19 @@ fn guard_spin() -> u64 {
 
 /// The guards' lock after a first try failed: asked for awake for
 /// [`guard_spin`], then waited for asleep.
+///
+/// With `VICTORY_SPIN_LESS` (`crate::spins`): awake only as long as the
+/// spins before took to get it ([`crate::spins::Adapt`], at most
+/// [`guard_spin`] or `VICTORY_SPIN_US`). The spin is what paid here: most
+/// holds are a few microseconds, and a waiter woken from sleep on a busy
+/// machine runs milliseconds later, so the spin stays where it ends the
+/// wait. What it cuts is the whole 200 us spun for a holder that is not
+/// running (the 13 ms waits above), on the title's faulting threads among
+/// others.
 fn take_guards() -> std::sync::MutexGuard<'static, Guards> {
+    if crate::spins::less() {
+        return take_guards_learnt();
+    }
     let most = guard_spin();
     if most > 0 {
         let began = std::time::Instant::now();
@@ -3812,14 +3824,56 @@ fn take_guards() -> std::sync::MutexGuard<'static, Guards> {
                 std::hint::spin_loop();
             }
             if let Ok(g) = GUARDS.try_lock() {
+                #[cfg(feature = "diagnostics")]
+                crate::spins::spun(crate::spins::Site::Guards, began.elapsed().as_nanos() as u64, true);
                 return g;
             }
             if began.elapsed().as_micros() as u64 >= most {
                 break;
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::spins::spun(crate::spins::Site::Guards, began.elapsed().as_nanos() as u64, false);
     }
-    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(feature = "diagnostics")]
+    let asleep = std::time::Instant::now();
+    let g = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    crate::spins::parked(crate::spins::Site::Guards, asleep.elapsed().as_nanos() as u64);
+    g
+}
+
+/// [`take_guards`] with `VICTORY_SPIN_LESS`.
+fn take_guards_learnt() -> std::sync::MutexGuard<'static, Guards> {
+    use crate::spins::{Adapt, Site};
+    static LEARNT: Adapt = Adapt::new();
+    let most = LEARNT.limit_us(crate::spins::most_us(guard_spin()));
+    if most > 0 {
+        let began = std::time::Instant::now();
+        loop {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            if let Ok(g) = GUARDS.try_lock() {
+                let ns = began.elapsed().as_nanos() as u64;
+                LEARNT.spun(ns, true);
+                crate::spins::spun(Site::Guards, ns, true);
+                return g;
+            }
+            if began.elapsed().as_micros() as u64 >= most {
+                break;
+            }
+        }
+        let ns = began.elapsed().as_nanos() as u64;
+        LEARNT.spun(ns, false);
+        crate::spins::spun(Site::Guards, ns, false);
+    }
+    #[cfg(feature = "diagnostics")]
+    let asleep = std::time::Instant::now();
+    let g = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    crate::spins::parked(Site::Guards, asleep.elapsed().as_nanos() as u64);
+    g
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -5183,12 +5237,66 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // (`VICTORY_SPIN_LESS`: those asleep for its end, [`change_parked`].)
+        if CHANGE_PARKED.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            crate::spins::wake_all(&CHANGES);
+            crate::spins::woke(crate::spins::Site::Change);
+        }
     }
 }
 
 /// How often the runtime began or ended a change of what title memory
 /// shows: odd while one is under way.
 static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Threads asleep on [`CHANGES`] for a change's end ([`change_parked`]).
+static CHANGE_PARKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What the waits for a change's end have taken to end awake
+/// (`VICTORY_SPIN_LESS`).
+static CHANGE_LEARNT: crate::spins::Adapt = crate::spins::Adapt::new();
+
+/// The most a wait for a change's end spins with `VICTORY_SPIN_LESS`, us: a
+/// change unmaps and maps again (about 93 and 45 us, `docs/hle-hot-calls.md`),
+/// so most end within a spin this long.
+const CHANGE_SPIN_US: u64 = 150;
+
+/// With `VICTORY_SPIN_LESS`: waits until no change is under way, or `most`
+/// has passed since `began`; awake as long as [`CHANGE_LEARNT`] says, then
+/// asleep on [`CHANGES`] until the change's end wakes it (`WaitOnAddress`),
+/// in place of `change_over`'s 2 ms awake and `change_done`'s rounds of
+/// `Sleep(0)` and `Sleep(1)`. The latency it adds is the wake's: on a busy
+/// machine it can be milliseconds, as `Sleep(1)`'s is. [`changes`], at the end.
+fn change_parked(began: std::time::Instant, most: std::time::Duration) -> u64 {
+    use crate::spins::Site;
+    use std::sync::atomic::Ordering::SeqCst;
+    let now = changes();
+    if now.is_multiple_of(2) {
+        return now;
+    }
+    let spin = CHANGE_LEARNT.limit_us(crate::spins::most_us(CHANGE_SPIN_US)).min(most.as_micros() as u64);
+    let (got, ns) = crate::spins::spin_until(spin, || changes() != now);
+    CHANGE_LEARNT.spun(ns, got);
+    crate::spins::spun(Site::Change, ns, got);
+    if got {
+        return changes();
+    }
+    #[cfg(feature = "diagnostics")]
+    let asleep = std::time::Instant::now();
+    CHANGE_PARKED.fetch_add(1, SeqCst);
+    loop {
+        let now = changes();
+        let left = most.saturating_sub(began.elapsed());
+        if now.is_multiple_of(2) || left.is_zero() {
+            CHANGE_PARKED.fetch_sub(1, SeqCst);
+            #[cfg(feature = "diagnostics")]
+            crate::spins::parked(Site::Change, asleep.elapsed().as_nanos() as u64);
+            return now;
+        }
+        // (At least a millisecond: the wait's unit. The change's end wakes it.)
+        crate::spins::park(&CHANGES, now, left.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32);
+    }
+}
 
 thread_local! {
     /// This thread holds [`Remapping`]; and put blocks in
@@ -5229,34 +5337,62 @@ pub(crate) fn change_over() {
         return;
     }
     let started = std::time::Instant::now();
+    if crate::spins::less() {
+        change_parked(started, std::time::Duration::from_millis(2));
+        return;
+    }
     while changes() == now && started.elapsed().as_millis() < 2 {
         for _ in 0..50 {
             std::hint::spin_loop();
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::spins::spun(crate::spins::Site::Change, started.elapsed().as_nanos() as u64, changes() != now);
 }
 
 /// [`changes`], when no change is under way (or one has been for a second).
 fn change_done() -> u64 {
     let mut tries = 0;
     let mut started = None;
+    // (For the frame line: the wait, polls and sleeps of 1 ms among it.)
+    #[cfg(feature = "diagnostics")]
+    let mut first: Option<std::time::Instant> = None;
+    #[cfg(feature = "diagnostics")]
+    let counted = |first: Option<std::time::Instant>, got: bool| {
+        if let Some(first) = first {
+            crate::spins::spun(crate::spins::Site::Change, first.elapsed().as_nanos() as u64, got);
+        }
+    };
     loop {
         let now = changes();
         if now.is_multiple_of(2) {
+            #[cfg(feature = "diagnostics")]
+            counted(first, true);
             return now;
         }
+        if tries == 0 && crate::spins::less() {
+            return change_parked(std::time::Instant::now(), std::time::Duration::from_secs(1));
+        }
+        #[cfg(feature = "diagnostics")]
+        first.get_or_insert_with(std::time::Instant::now);
         tries += 1;
         if tries < 100 {
             std::hint::spin_loop();
             continue;
         }
         if started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() >= 1 {
+            #[cfg(feature = "diagnostics")]
+            counted(first, false);
             return now;
         }
         // SAFETY: gives the processor to another thread.
         unsafe { windows_sys::Win32::System::Threading::Sleep(u32::from(tries > 200)) };
     }
 }
+
+/// What a title write fault's wait for another thread's open of its block
+/// (`VICTORY_FAULT_UNLOCKED`) has taken to end awake (`VICTORY_SPIN_LESS`).
+static OPEN_LEARNT: crate::spins::Adapt = crate::spins::Adapt::new();
 
 /// Faults of title threads that met a change of mapping and went on after
 /// it ([`came_back`]).
@@ -5738,10 +5874,20 @@ pub(crate) fn install() {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // Another thread is opening it so: writable in a few
-            // microseconds, with no lock waited for.
+            // microseconds, with no lock waited for. (`VICTORY_SPIN_LESS`:
+            // awake as long as such waits took lately, [`OPEN_LEARNT`]; an
+            // opener that is not running is then waited for through the
+            // lock, which it does not hold.)
+            let learnt = crate::spins::less();
+            let most = if learnt { OPEN_LEARNT.limit_us(crate::spins::most_us(100)) } else { 100 };
             let began = std::time::Instant::now();
-            while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
+            while OPENING.any(block, block + 1) && (began.elapsed().as_micros() as u64) < most {
                 if writable(at) {
+                    let ns = began.elapsed().as_nanos() as u64;
+                    if learnt {
+                        OPEN_LEARNT.spun(ns, true);
+                    }
+                    crate::spins::spun(crate::spins::Site::Open, ns, true);
                     #[cfg(feature = "diagnostics")]
                     crate::faultbook::note(crate::faultbook::What::Open, block, began.elapsed().as_nanos() as usize, 0);
                     return EXCEPTION_CONTINUE_EXECUTION;
@@ -5750,6 +5896,12 @@ pub(crate) fn install() {
                     std::hint::spin_loop();
                 }
             }
+            // (Its opener done meanwhile: what was waited for came.)
+            let (ns, ended) = (began.elapsed().as_nanos() as u64, !OPENING.any(block, block + 1));
+            if learnt {
+                OPEN_LEARNT.spun(ns, ended);
+            }
+            crate::spins::spun(crate::spins::Site::Open, ns, ended);
             #[cfg(feature = "diagnostics")]
             FAULTS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

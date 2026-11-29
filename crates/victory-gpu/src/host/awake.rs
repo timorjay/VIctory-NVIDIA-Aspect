@@ -37,6 +37,20 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Quiet this long after the last submission.
 const QUIET_MS: u64 = 250;
 
+/// Dispatches one after another in a list sent with [`fewer_sends`].
+const LONG: u32 = 4;
+
+/// `VICTORY_SPIN_LESS` (`crate::spins`): each send is a list of [`LONG`]
+/// dispatches one after another (about 8 ms at full clocks), not one (about
+/// 2 ms). The thread is woken and sends about 125 times a second, not 500:
+/// an `ExecuteCommandLists`, a `Signal`, a `SetEventOnCompletion` and a wake
+/// each, on a machine where every processor is busy. The card is kept as
+/// busy: one group at a time, on a compute queue, never idle while wanted.
+/// What changes is that a stop takes up to 8 ms more to reach the card.
+fn fewer_sends() -> bool {
+    crate::spins::less()
+}
+
 fn now_ms() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
@@ -180,13 +194,26 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
         )?;
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+        // Two of one dispatch, then two of [`LONG`] ([`fewer_sends`]).
         let mut lists = Vec::new();
-        for _ in 0..2 {
+        for i in 0..4 {
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
             list.SetComputeRootSignature(&root);
             list.SetComputeRootUnorderedAccessView(0, sum.GetGPUVirtualAddress());
-            list.Dispatch(1, 1, 1);
+            for n in 0..if i < 2 { 1 } else { LONG } {
+                if n > 0 {
+                    // One after another (all UAV writes), not side by side.
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                        },
+                    }]);
+                }
+                list.Dispatch(1, 1, 1);
+            }
             list.Close()?;
             lists.push(Some(list.cast::<ID3D12CommandList>()?));
         }
@@ -208,7 +235,9 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 }
                 continue;
             }
-            queue.ExecuteCommandLists(&lists[(value % 2) as usize..][..1]);
+            let long = fewer_sends();
+            queue.ExecuteCommandLists(&lists[(value % 2) as usize + if long { 2 } else { 0 }..][..1]);
+            crate::spins::awake_sent(if long { LONG as u64 } else { 1 });
             value += 1;
             result = queue.Signal(&fence, value);
         }
