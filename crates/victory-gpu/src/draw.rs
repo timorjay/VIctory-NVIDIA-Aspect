@@ -448,6 +448,20 @@ pub(crate) struct State {
     /// What the host list holds of each root parameter, graphics and
     /// compute ([`bind_dirty`]).
     set_roots: [roots::Roots; 2],
+    /// Room `bind` fills for every draw that reads title memory by
+    /// address, and `tables` for every table made afresh with views picked
+    /// by index ([`bind_scratch`]): root view addresses, written addresses,
+    /// root constants; selected slots.
+    scratch: Scratch,
+}
+
+/// Vectors a bind fills and empties again ([`bind_scratch`]).
+#[derive(Default)]
+struct Scratch {
+    addresses: Vec<u64>,
+    written: Vec<u64>,
+    constants: Vec<u32>,
+    selected: Vec<u32>,
 }
 
 /// Whether a draw sets only the root arguments its host list does not hold
@@ -463,18 +477,34 @@ fn bind_dirty() -> bool {
     crate::asked!("VICTORY_BIND_DIRTY")
 }
 
-/// Root arguments set by `bind` since the last frame line, and those left
-/// out as the list held them ([`bind_dirty`]).
-static BOUND: [crate::striped::Striped; 2] = [const { crate::striped::Striped::new() }; 2];
+/// Whether the vectors a bind fills for a draw that reads title memory by
+/// address (`memory_ready`: root view addresses, written addresses, root
+/// constants) and for a table made afresh with views picked by index
+/// (`tables`: the slots selected) are the list state's, emptied and filled
+/// again, instead of new ones each draw (`VICTORY_BIND_SCRATCH=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+/// They hold the same values in the same order either way. Counted on the
+/// frame line ([`bind_line`]).
+fn bind_scratch() -> bool {
+    crate::asked!("VICTORY_BIND_SCRATCH")
+}
 
-/// For the frame-rate line (`split_line`), with the switch on.
+/// Root arguments set by `bind` since the last frame line, and those left
+/// out as the list held them ([`bind_dirty`]); vectors filled in the list
+/// state's room ([`bind_scratch`]).
+static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::new() }; 3];
+
+/// For the frame-rate line (`split_line`), with either switch on.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn bind_line(frames: f64) {
-    let [set, skipped] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
-    if !bind_dirty() && set + skipped == 0.0 {
+    let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
+    if !bind_dirty() && !bind_scratch() && set + skipped + scratch == 0.0 {
         return;
     }
-    tracing::info!("root arguments per frame: {set:.0} set, {skipped:.0} left as the list held them (VICTORY_BIND_DIRTY)");
+    tracing::info!(
+        "root arguments per frame: {set:.0} set, {skipped:.0} left as the list held them (VICTORY_BIND_DIRTY); \
+         {scratch:.0} vectors filled in the list's room (VICTORY_BIND_SCRATCH)"
+    );
 }
 
 impl Drop for State {
@@ -1515,22 +1545,27 @@ impl State {
         t: &crate::pipeline::Translated,
         compute: bool,
         use_: crate::memory::Use,
+        room: &mut Scratch,
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        // (Empty, or emptied here: `bind_scratch`.)
+        let Scratch { addresses, written, constants, .. } = room;
+        addresses.clear();
+        written.clear();
+        constants.clear();
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
+        written.extend(
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+                .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => None,
+                }),
+        );
         for root in self.roots_ref(compute) {
             match root {
                 // (Of a program that only walks structures, the structures'
@@ -1545,7 +1580,7 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        crate::memory::ready(list, heap, addresses, written, constants, use_, t.threads)
     }
 
     /// The bound heap holding `handle`.
@@ -1764,7 +1799,16 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                // The list state's room, or new vectors as before.
+                let kept = bind_scratch();
+                let mut room = if kept { std::mem::take(&mut self.scratch) } else { Scratch::default() };
+                let ready = self.memory_ready(list, &t, compute, use_, &mut room);
+                if kept {
+                    let filled = [!room.addresses.is_empty(), !room.written.is_empty(), !room.constants.is_empty()];
+                    BOUND[2].add(filled.iter().filter(|&&f| f).count() as u64);
+                    self.scratch = room;
+                }
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -3628,6 +3672,10 @@ impl State {
             }
         }
         let mut made = Few::default();
+        // The slots selected of each table below (`bind_scratch`: the list
+        // state's room, else a new vector for each as before).
+        let kept = bind_scratch();
+        let mut selected: Vec<u32> = if kept { std::mem::take(&mut self.scratch.selected) } else { Vec::new() };
         for &slot in fresh.iter() {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
@@ -3647,20 +3695,16 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = indexed
-                .iter()
-                .filter(|index| index.table_slot == slot)
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            if kept {
+                selected.clear();
+            } else {
+                selected = Vec::new();
+            }
+            selected.extend(indexed.iter().filter(|index| index.table_slot == slot).map(|index| {
+                let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                // The shader adds i32 byte offsets and shifts by 5.
+                index.byte_offset.wrapping_add(constant << index.shift) / 32
+            }));
             // The descriptors the shader moves halves through are made too,
             // and the table reaches them: they may lie past the range starts
             // the entries give (a range of several views names only its
@@ -3672,6 +3716,9 @@ impl State {
             );
             selected.sort_unstable();
             selected.dedup();
+            if kept && !selected.is_empty() {
+                BOUND[2].add(1);
+            }
             let n = entries()
                 .map(|u| u.table_offset_dwords / 8)
                 .chain(selected.last().copied())
@@ -3725,7 +3772,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in &selected {
                     if entries().any(|u| u.table_offset_dwords / 8 == k) {
                         continue;
                     }
@@ -3885,6 +3932,9 @@ impl State {
                 }
             }
             made.push((slot, first * 32));
+        }
+        if kept {
+            self.scratch.selected = selected;
         }
         made
     }
