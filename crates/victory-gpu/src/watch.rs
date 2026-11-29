@@ -1788,7 +1788,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 }
 
 /// Whether [`with_writes`] answers into a buffer of the thread's, kept from
-/// one refresh to the next (`VICTORY_REFRESH_SCRATCH=1`; off by default;
+/// one refresh to the next (on by default, `VICTORY_REFRESH_SCRATCH=0` off;
 /// with `VICTORY_AB` naming it, on and off while the title runs); and whether
 /// a submission's flushes leave the ranges for [`ask_ahead`] ungathered while
 /// the submission's one asking stands ([`asking_stands`]), as they did only
@@ -1803,7 +1803,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// counted without a list.) The same answers: the pages and numbers are
 /// those [`writes`] gives.
 pub(crate) fn refresh_scratch() -> bool {
-    crate::asked!("VICTORY_REFRESH_SCRATCH")
+    crate::toggled!("VICTORY_REFRESH_SCRATCH")
 }
 
 /// [`writes`] of `[start, end)` handed to `use_pages`, with [`refresh_scratch`]
