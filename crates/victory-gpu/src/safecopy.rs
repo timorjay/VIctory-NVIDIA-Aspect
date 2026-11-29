@@ -39,6 +39,38 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_copy_avx2",
+    ".globl victory_safe_copy_avx2_at",
+    ".globl victory_safe_copy_avx2_after",
+    ".globl victory_safe_copy_avx2_failed",
+    // rcx destination, rdx source, r8 bytes, at least 32; eax: whether all
+    // were copied ([`copy_avx2`]). 32 bytes a step from the start, then the
+    // last 32 (over some of the step before, unless the length is a multiple
+    // of 32). A leaf that touches neither the stack nor a register it must
+    // give back. Both exits clear the upper halves (`vzeroupper`); a fault
+    // anywhere between `_at` and `_after` goes to the failing one.
+    "victory_safe_copy_avx2:",
+    "lea r9, [r8 - 32]",
+    "xor eax, eax",
+    "victory_safe_copy_avx2_at:",
+    "2:",
+    "cmp rax, r9",
+    "jae 3f",
+    "vmovdqu ymm0, ymmword ptr [rdx + rax]",
+    "vmovdqu ymmword ptr [rcx + rax], ymm0",
+    "add rax, 32",
+    "jmp 2b",
+    "3:",
+    "vmovdqu ymm0, ymmword ptr [rdx + r9]",
+    "vmovdqu ymmword ptr [rcx + r9], ymm0",
+    "victory_safe_copy_avx2_after:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_copy_avx2_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -178,6 +210,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_copy_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy_avx2_at();
+    fn victory_safe_copy_avx2_after();
+    fn victory_safe_copy_avx2_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -396,9 +432,59 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: the caller's.
+    unsafe { copy_by(avx2_copy(), dst, src, len) }
+}
+
+/// Whether [`copy`] moves 32 to 1,024 bytes 32 at a time in AVX registers
+/// ([`copy_avx2`]) instead of with `rep movsb`, whose start costs about as
+/// much as a short copy itself; shorter and longer copies, and processors
+/// without AVX2, stay with `rep movsb`. Off by default,
+/// `VICTORY_SAFE_COPY_AVX2=1` on; also by `VICTORY_AB` (the switch is read
+/// at every copy: a load of the switch's word). From upstream #1298
+/// (NexiaMoe, open), measured there with `copy_costs` on a Ryzen 7 5800X3D:
+/// pieces of 256 bytes 13.9 -> 23.0 GB/s into upload memory, 13.3 -> 22.6
+/// GB/s into plain memory. Not measured here, nor in the title.
+fn avx2_copy() -> bool {
+    crate::asked!("VICTORY_SAFE_COPY_AVX2") && has_avx2()
+}
+
+/// Whether the processor has AVX2, asked once.
+fn has_avx2() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+/// The lengths [`copy_avx2`] takes ([`avx2_copy`]).
+const AVX2_LENGTHS: std::ops::RangeInclusive<usize> = 32..=1024;
+
+/// [`copy`], by [`copy_avx2`] where `avx2` says so and the length is one of
+/// [`AVX2_LENGTHS`], else by `rep movsb`.
+///
+/// # Safety
+/// [`copy`]'s; with `avx2`, the processor has AVX2 ([`has_avx2`]).
+unsafe fn copy_by(avx2: bool, dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if avx2 && AVX2_LENGTHS.contains(&len) {
+        // SAFETY: the caller's; at least 32 bytes.
+        return unsafe { copy_avx2(dst, src, len) };
+    }
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_copy(dst, src, len) != 0 }
+}
+
+/// [`copy`] of `len` bytes, at least 32, 32 at a time in an AVX register.
+/// The last 32 end at the end, so the bytes of a length that is no multiple
+/// of 32 are written twice before the end (the same bytes, read again).
+///
+/// # Safety
+/// [`copy`]'s; `len >= 32`; the processor has AVX2.
+unsafe fn copy_avx2(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    debug_assert!(len >= 32);
+    // SAFETY: a fault on either side leaves through its failing exit
+    // ([`failing_exit`]), which clears the upper halves as the other exit
+    // does; the rest is the caller's.
+    unsafe { victory_safe_copy_avx2(dst, src, len) != 0 }
 }
 
 /// Whether copies into write-combined memory (the submissions' send memory,
@@ -541,6 +627,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
     }
+    let (from, to) = (victory_safe_copy_avx2_at as *const () as usize, victory_safe_copy_avx2_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_avx2_failed as *const () as usize);
+    }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_put_failed as *const () as usize);
@@ -627,6 +717,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The copy by AVX registers ([`avx2_copy`]) writes what `rep movsb`
+    /// writes, every byte and no other, for every length up to past its
+    /// steps' and the ends of its lengths, at every start of either side.
+    #[test]
+    fn avx2_copies_as_rep_movsb_does() {
+        assert!(on());
+        if !has_avx2() {
+            return;
+        }
+        let (a, b, c) = (Pages::new(1 << 13), Pages::new(1 << 13), Pages::new(1 << 13));
+        a.fill();
+        let lens = (0..=300).chain([511, 512, 513, 1023, 1024, 1025, 4096]);
+        for len in lens {
+            for da in [0usize, 1, 2, 7, 16, 31, 32, 33] {
+                for sa in [0usize, 1, 3, 5, 16, 31] {
+                    // SAFETY: inside the three allocations.
+                    unsafe {
+                        std::ptr::write_bytes(b.0, 0xEE, b.1);
+                        std::ptr::write_bytes(c.0, 0xEE, c.1);
+                        assert!(copy_by(true, b.0.add(da), a.0.add(sa), len));
+                        assert!(copy_by(false, c.0.add(da), a.0.add(sa), len));
+                        let (by_avx, by_rep) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(c.0, c.1));
+                        assert_eq!(by_avx, by_rep, "len {len}, at {da}, from {sa}");
+                        let from = std::slice::from_raw_parts(a.0, a.1);
+                        assert_eq!(by_avx[da..da + len], from[sa..sa + len], "len {len}, at {da}, from {sa}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The copy by AVX registers fails as `rep movsb` does at a page that
+    /// cannot be read or written, at its first step, a middle one and its
+    /// last, and the thread goes on (with AVX code after it, as after its
+    /// failing exit's `vzeroupper`).
+    #[test]
+    fn avx2_faults_are_failures() {
+        assert!(on());
+        if !has_avx2() {
+            return;
+        }
+        let (a, b) = (Pages::new(3 << 12), Pages::new(3 << 12));
+        a.fill();
+        let mut old = 0;
+        // SAFETY: pages of our allocations.
+        unsafe {
+            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            // The source's page is not there from the first byte, the
+            // middle of a step, the last 32 only.
+            for (from, len) in [(4096usize, 32usize), (4096, 1024), (4096 - 100, 300), (4096 - 40, 41), (4096 - 31, 32)] {
+                assert!(!copy_avx2(b.0, a.0.add(from), len), "from {from}, {len}");
+            }
+            // Up to the page: done.
+            assert!(copy_avx2(b.0, a.0.add(4096 - 1024), 1024));
+            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+            VirtualFree(a.0.add(8192).cast(), 4096, MEM_DECOMMIT);
+            assert!(!copy_avx2(b.0, a.0.add(8192 - 64), 65));
+            // The destination's page cannot be written.
+            VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old);
+            assert!(!copy_avx2(b.0.add(4096 - 500), a.0, 1000));
+            assert!(!copy_avx2(b.0.add(4096 - 1), a.0, 32));
+            assert!(copy_avx2(b.0.add(4096 - 32), a.0, 32));
+            assert!(!copy_avx2(std::ptr::without_provenance_mut(0x40), a.0, 64));
+            VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+            // What comes after a failure still runs AVX code right.
+            assert!(!differ(a.0, a.0, 4096));
+        }
+        // Many faults, on several threads at once.
+        let at = a.0 as usize;
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(move || {
+                    let mut to = [0u8; 256];
+                    for _ in 0..500 {
+                        // SAFETY: a decommitted page and our own buffer.
+                        assert!(!unsafe { copy_avx2(to.as_mut_ptr(), (at + 8192) as *const u8, 256) });
+                    }
+                });
+            }
+        });
     }
 
     /// The records that differ get their bits and go over those last seen;
