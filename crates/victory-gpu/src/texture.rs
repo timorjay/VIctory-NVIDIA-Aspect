@@ -2931,17 +2931,22 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
     // One made with `VICTORY_CARD_DETILE` the other way is made again (by
     // `VICTORY_AB`); levels on demand are detiled on the PC either way.
     let card_asked = card::on();
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
-        && (s.card_asked == card_asked || on_demand)
+    let fits = |s: &Arc<Staging>| {
+        s.first <= first.max(copy.base) && s.serial == copy.serial && (s.card_asked == card_asked || on_demand)
+    };
+    // The table is looked at, and let go while the staging is made (its
+    // upload memory may take long to come: one thread making it held every
+    // other that wanted staging, cxchhh, run tz3),
+    // then taken again to note it; one another thread noted meanwhile is
+    // taken instead.
     {
-        return Some(s.clone());
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get_or_insert_with(HashMap::new).get(&(resource as usize)).filter(|s| fits(s)) {
+            return Some(s.clone());
+        }
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
@@ -3053,6 +3058,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         card,
         card_asked,
     });
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if let Some(other) = map.get(&(resource as usize)).filter(|o| fits(o)) {
+        return Some(other.clone());
+    }
     map.insert(resource as usize, s.clone());
     Some(s)
 }
