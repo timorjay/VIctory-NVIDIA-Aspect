@@ -4410,6 +4410,7 @@ mod traffic;
 pub(crate) mod upcheck;
 mod uma;
 pub(crate) mod warm;
+mod wc_back;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -6292,6 +6293,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
+        // Steps that read what shaders left on the card (`crate::wc`).
+        waited_for_flights |= self.wc_reads(&mut submitted, runs);
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted. Begun after the
         // submission's one write-watch asking when that is made
@@ -7833,6 +7836,22 @@ impl HostList {
         }
     }
 
+    /// What shaders of the list write at `[address, address + len)` of a
+    /// buffer's host copy stays on the card (`crate::wc`,
+    /// `VICTORY_WC_NO_BACK`): booked when the list is submitted, in the
+    /// order of its steps, for the reads that land on it
+    /// (`VICTORY_WC_READS`, `VICTORY_WC_BACK_ON_READ`). Once until the list
+    /// next writes title memory, as [`HostList::defer_gpu_write`].
+    pub(crate) fn defer_left(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let mut deferred = self.deferred();
+        // (Apart from the declared writes' keys: a copy is at least 8-aligned.)
+        let key = (std::sync::Arc::as_ptr(shadow) as usize | 1, address, len);
+        if deferred.gpu_written.insert(key) {
+            let shadow = shadow.clone();
+            deferred.copies.push(Step::Host(Box::new(move || crate::wc::left_written(&shadow, address, len)), (0, 0)));
+        }
+    }
+
     /// A read back: once the list has run, `rows` rows of `row` bytes go
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
@@ -8518,6 +8537,7 @@ impl Split {
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
     crate::wc::line(frames);
+    crate::wc::reads_line(frames);
     beside::line(frames);
     crate::texture::line(frames);
     crate::texture::exact_line(frames);
