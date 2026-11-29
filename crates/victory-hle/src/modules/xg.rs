@@ -220,7 +220,9 @@ const _: () = assert!(size_of::<PlaneOut>() == 0x6c8);
 const _: () = assert!(size_of::<LayoutOut>() == 0x1b40);
 
 /// The mode a tail mip is reported in: the 256-byte one of its kind (3 for
-/// the render kind, which GFX10 lacks), the depth mode itself.
+/// the render kind, which GFX10 lacks), the depth mode itself. Only with
+/// `VICTORY_XG_TAIL_SURFACE=0`: by default a tail mip reports the surface's
+/// own mode ([`tail_surface`]).
 fn tail_swizzle(swizzle: Swizzle) -> u32 {
     match swizzle.0 {
         2 | 6 | 10 | 18 | 22 | 26 => Swizzle::SW_256B_D.0,
@@ -228,6 +230,19 @@ fn tail_swizzle(swizzle: Swizzle) -> u32 {
         24 => swizzle.0,
         _ => Swizzle::SW_256B_S.0,
     }
+}
+
+/// Whether a tail mip reports the surface's own mode (on by default;
+/// `VICTORY_XG_TAIL_SURFACE=0`: the 256-byte mode, as before). The tail lies
+/// inside one block of that mode, and [`Layout::offset`] addresses it with
+/// that pattern, as AMD's address library does. Reported in a 256-byte mode,
+/// a caller that computes texel addresses from the mip's mode used another
+/// pattern than the data's: the smallest mips, which far objects sample,
+/// came out scrambled. From MystifiedSky/VIctory-NVIDIA-Improved 77e3e6b,
+/// through cxchhh.
+fn tail_surface() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XG_TAIL_SURFACE").is_none_or(|v| v != "0"))
 }
 
 fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
@@ -260,7 +275,15 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         Some(t) => {
             out.in_tail = 1;
             out.alignment = 256;
-            out.swizzle = tail_swizzle(l.desc.swizzle);
+            out.swizzle = if tail_surface() { l.desc.swizzle.0 } else { tail_swizzle(l.desc.swizzle) };
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    surface_mode = l.desc.swizzle.0,
+                    reported = out.swizzle,
+                    "XG: the title asked the layout of a texture with mips in its tail (first time; VICTORY_XG_TAIL_SURFACE)"
+                );
+            });
             if l.thick {
                 // A 3D tail mip is placed by position, not by offset.
                 out.slice_size = l.alignment / u64::from(l.block[2]);
