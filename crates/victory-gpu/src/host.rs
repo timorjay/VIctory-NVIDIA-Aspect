@@ -3059,14 +3059,15 @@ impl Drop for Deferred {
 
 /// Whether a list's reset hands its emptied steps, sets and maps to a pool
 /// and takes a set from it, instead of starting the next recording from
-/// empty ones (`VICTORY_DEFERRED_POOL=1`; off by default; also by
-/// `VICTORY_AB`). The title's recording threads, which the frame waits on
+/// empty ones (on by default, `VICTORY_DEFERRED_POOL=0` off; also by
+/// `VICTORY_AB`). On an RTX 5070 with a Ryzen 7 7700 the frame was 0.29 and
+/// 0.45 ms shorter with it in two runs (about 0.34 ms together). The title's recording threads, which the frame waits on
 /// (`VICTORY_PAD_CLOSE_US`: about all of a delay there showed in the frame),
 /// grew them anew in every recording: `defer_refresh` and the tables'
 /// inserts reallocating and rehashing, on a process heap that churn makes
 /// slower for everything after (the RAM branch's shader packing, -1.1 fps).
 fn deferred_pool() -> bool {
-    crate::asked!("VICTORY_DEFERRED_POOL")
+    crate::toggled!("VICTORY_DEFERRED_POOL")
 }
 
 /// Entries each pooled collection keeps room for: more than most
