@@ -165,6 +165,69 @@ pub(crate) fn io_line(frames: f64) {
     );
 }
 
+/// Since the last line: the task queues' and async calls' paths taken
+/// (victory-hle `modules::xasync`), by [`Task`].
+static TASKS: [AtomicU64; TASK_KINDS] = [const { AtomicU64::new(0) }; TASK_KINDS];
+
+/// A path of the task queues and async calls (victory-hle), each but
+/// [`Task::Threaded`] behind its own switch.
+#[derive(Clone, Copy, Debug)]
+pub enum Task {
+    /// A look, filing or removal of an async call in its block's shard, not
+    /// in the one map every call shares (`VICTORY_XASYNC_SHARDS`).
+    Shard,
+    /// An `XAsyncBegin` that filed its call under one lock, not two.
+    ShardBegin,
+    /// A delayed callback timed by the one timer thread (`VICTORY_XTASK_TIMER`).
+    Timed,
+    /// A delayed callback given a thread of its own (the switch off).
+    Threaded,
+    /// A submit that took the queue's monitors as a shared list, not a copy
+    /// (`VICTORY_XTASK_MONITORS_ARC`).
+    MonitorsShared,
+    /// A submit to a queue with no monitors, which took no lock for them
+    /// (the same switch).
+    MonitorsNone,
+    /// The process queue taken without its lock (`VICTORY_XTASK_LEAN`).
+    ProcessQueue,
+    /// A wait on an async block already finished, answered from the block
+    /// without a look for its call (the same switch).
+    StatusDone,
+}
+
+const TASK_KINDS: usize = 8;
+
+/// victory-hle: counts a task-queue path taken.
+pub fn task(kind: Task) {
+    TASKS[kind as usize].fetch_add(1, Relaxed);
+}
+
+/// The frame-rate line's part about the title's task queues and async calls
+/// (victory-hle): the cheaper paths taken, and the delayed callbacks given a
+/// thread each (what `VICTORY_XTASK_TIMER` saves), per frame; nothing while
+/// none was counted.
+pub(crate) fn task_line(frames: f64) {
+    let t: Vec<u64> = TASKS.iter().map(|n| n.swap(0, Relaxed)).collect();
+    if t.iter().all(|&n| n == 0) {
+        return;
+    }
+    let frames = frames.max(1e-9);
+    tracing::info!(
+        "the title's task queues per frame: {:.1} async-call looks in a shard, {:.1} begins under one lock (VICTORY_XASYNC_SHARDS); \
+         {:.1} delayed callbacks timed by one thread (VICTORY_XTASK_TIMER), {:.1} given a thread each; {:.1} submits with the \
+         monitors shared, {:.1} with none to call (VICTORY_XTASK_MONITORS_ARC); {:.1} process queues without its lock, {:.1} waits \
+         on finished blocks answered at once (VICTORY_XTASK_LEAN)",
+        t[0] as f64 / frames,
+        t[1] as f64 / frames,
+        t[2] as f64 / frames,
+        t[3] as f64 / frames,
+        t[4] as f64 / frames,
+        t[5] as f64 / frames,
+        t[6] as f64 / frames,
+        t[7] as f64 / frames,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

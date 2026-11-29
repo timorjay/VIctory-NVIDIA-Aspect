@@ -9095,6 +9095,7 @@ fn split_line(frames: f64) {
     threads_line(frames);
     crate::titlecalls::line(frames);
     crate::titlecalls::io_line(frames);
+    crate::titlecalls::task_line(frames);
     crate::mapcalls::line(frames);
     crate::heap_marks::line(frames);
     tracing::info!(
