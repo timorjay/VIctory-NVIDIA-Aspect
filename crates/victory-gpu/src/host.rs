@@ -8810,13 +8810,12 @@ impl HostList {
                     work();
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
+                    // (And every submission's mark, `VICTORY_ASK_SHARED`,
+                    // unless the step told where: then the floors there;
+                    // with `VICTORY_WATCH_RUN_TOLD` what it told is noted and
+                    // the asking stands.)
                     if matches!(step, Step::Run(_)) {
-                        crate::watch::ask_once_end();
-                        // (And every submission's mark, `VICTORY_ASK_SHARED`,
-                        // unless the step told where: then the floors there.)
-                        if !crate::watch::run_ends() {
-                            crate::watch::wrote_unnoted();
-                        }
+                        crate::watch::run_done();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9064,6 +9063,8 @@ fn split_line(frames: f64) {
     crate::watch::hot_log(frames);
     crate::watch::fault_line(frames);
     crate::watch::reservation_line(frames);
+    crate::shadow::lookup_line(frames);
+    crate::watch::sites_line(frames);
     warming::line(frames);
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
