@@ -99,6 +99,9 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+// Our threads' spinning and polling, cut and counted (VICTORY_SPIN_LESS, docs/spin-audit.md).
+#[cfg(windows)]
+pub mod spins;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
