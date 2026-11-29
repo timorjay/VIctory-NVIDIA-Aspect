@@ -4271,6 +4271,25 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+    if stale_linear() {
+        return stale_pages_linear(base, copied, a, e, written);
+    }
+    stale_pages_searched(base, copied, a, e, written)
+}
+
+/// Whether [`stale_pages_in`] walks `written` once beside the pages
+/// ([`stale_pages_linear`]; `VICTORY_STALE_LINEAR=1`, off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs). Off: a binary
+/// search of `written` for each page of the range ([`stale_pages_searched`]).
+/// The same pages either way (the tests in `stale_tests`).
+/// trustno1-coder/VIctory-NVIDIA#1637 (Bazovsky), part of 2.6 ms less a
+/// frame on the submitting thread with the PR's other two changes.
+fn stale_linear() -> bool {
+    crate::asked!("VICTORY_STALE_LINEAR")
+}
+
+/// [`stale_pages_in`], one binary search of `written` a page.
+fn stale_pages_searched(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
         .filter(|&page| match copied.get(page - base) {
@@ -4281,6 +4300,32 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
                 .is_ok_and(|i| written[i].1 > at),
         })
         .collect()
+}
+
+/// [`stale_pages_in`], with `written` (by page in order, each once) walked
+/// once beside the pages of the range, from the first at or after its own.
+fn stale_pages_linear(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+    let lo = (a / PAGE).max(base);
+    let hi = e.div_ceil(PAGE).min(base + copied.len());
+    if lo >= hi {
+        return Vec::new();
+    }
+    let mut wi = written.partition_point(|&(p, _)| p < lo);
+    let mut out = Vec::new();
+    for page in lo..hi {
+        let at = copied[page - base];
+        if at == 0 {
+            out.push(page);
+            continue;
+        }
+        while wi < written.len() && written[wi].0 < page {
+            wi += 1;
+        }
+        if wi < written.len() && written[wi].0 == page && written[wi].1 > at {
+            out.push(page);
+        }
+    }
+    out
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -4402,6 +4447,48 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+        for find in [stale_pages_searched, stale_pages_linear] {
+            assert_eq!(find(base, &copied, at(0x100), at(0x104), &written), [0x101, 0x102]);
+            assert_eq!(find(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
+            assert!(find(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+            // Pages written before the copy's first, between those of the
+            // range, and after its last.
+            let copied = [5, 5, 0, 5, 5, 5];
+            let sparse = [(0x0f0, 9), (0x0ff, 9), (0x100, 4), (0x103, 9), (0x105, 7), (0x110, 9)];
+            assert_eq!(find(base, &copied, at(0x100), at(0x106), &sparse), [0x102, 0x103, 0x105]);
+        }
+    }
+
+    /// The walk finds the pages one search a page did, on random copies,
+    /// ranges and writes, ranges that begin before the copy or end after it
+    /// among them.
+    #[test]
+    fn the_walk_finds_the_pages_the_searches_did() {
+        let mut seed = 23u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for round in 0..2000 {
+            let base = 0x100 + random() % 8;
+            let mut copied = Vec::new();
+            for _ in 0..random() % 40 {
+                copied.push(if random() % 5 == 0 { 0 } else { 1 + (random() % 9) as u64 });
+            }
+            let mut written: Vec<(usize, u64)> = Vec::new();
+            for page in 0x0f8..0x140 {
+                if round % 7 != 0 && random() % 3 == 0 {
+                    written.push((page, (random() % 11) as u64));
+                }
+            }
+            let a = 0x0f8 * PAGE + random() % (0x40 * PAGE);
+            let e = a + 1 + random() % (0x30 * PAGE);
+            assert_eq!(
+                stale_pages_linear(base, &copied, a, e, &written),
+                stale_pages_searched(base, &copied, a, e, &written),
+                "round {round}"
+            );
+        }
     }
 }
 
