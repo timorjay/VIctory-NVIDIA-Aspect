@@ -800,8 +800,41 @@ extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
+/// Diagnostics: microseconds the title's recording thread spends doing
+/// nothing in each `Close` of a command list (`VICTORY_PAD_CLOSE_US=<us>`; 0,
+/// the default; with `VICTORY_AB` naming it, 20 or the variable's value, and
+/// 0). As `VICTORY_PAD_US` for the submitting thread: if the frame grows by
+/// about what one recording thread was delayed, the title's recording is the
+/// limit. The figure is on the frame line beside `VICTORY_PAD_US`'s
+/// ([`PADDED_CLOSE`], all threads). Never for play.
+#[cfg(feature = "diagnostics")]
+fn pad_close() {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("VICTORY_PAD_CLOSE_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    let us = match crate::ab::pick("VICTORY_PAD_CLOSE_US") {
+        Some(true) if us == 0 => 20,
+        Some(true) => us,
+        Some(false) => 0,
+        None => us,
+    };
+    if us == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    while (began.elapsed().as_micros() as u64) < us {
+        std::hint::spin_loop();
+    }
+    PADDED_CLOSE.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Since the last frame-rate line: nanoseconds of [`pad_close`], all threads.
+#[cfg(feature = "diagnostics")]
+pub(crate) static PADDED_CLOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
+    #[cfg(feature = "diagnostics")]
+    pad_close();
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();

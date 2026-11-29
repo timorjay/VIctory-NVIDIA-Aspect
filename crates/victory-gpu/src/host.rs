@@ -8899,7 +8899,7 @@ fn split_line(frames: f64) {
         "the submitting thread's work spread over helpers per frame: {:.1} calls, {:.2} ms waiting for helpers after its own part \
          (longest wait {} us since the last line, {:.1} waits over 100 us), {:.1} other threads' jobs run by it, {:.1} calls done \
          alone (VICTORY_WIDE_OWN is {}, VICTORY_WIDE_TWO_ENDS {}, VICTORY_WIDE_PROBE_US {}, VICTORY_WIDE_WAIT_SPIN {}, \
-         VICTORY_HELPER_PRIORITY {}); {:.2} ms a frame of delay asked for (VICTORY_PAD_US); submissions sent by the send thread \
+         VICTORY_HELPER_PRIORITY {}); {:.2} ms a frame of delay asked for (VICTORY_PAD_US), {:.2} ms in the title's list closes, all          threads (VICTORY_PAD_CLOSE_US); submissions sent by the send thread \
          {:.1}, by the submitting thread {:.1}, {:.1} waits for the send thread, {:.2} ms (VICTORY_SEND_THREAD is {})",
         w[0] as f64 / frames,
         w[1] as f64 / 1e6 / frames,
@@ -8913,6 +8913,7 @@ fn split_line(frames: f64) {
         wide.3,
         crate::cores::helper_level_now(),
         PADDED.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames,
+        crate::list::PADDED_CLOSE.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames,
         sends[0] as f64 / frames,
         sends[1] as f64 / frames,
         sends[2] as f64 / frames,
