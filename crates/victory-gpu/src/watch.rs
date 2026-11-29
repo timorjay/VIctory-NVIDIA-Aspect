@@ -1102,6 +1102,10 @@ fn ask_wanted_thread() {
             }
         }
         if !ask_wanted_on() || !ask_shared() {
+            // Switched off (`VICTORY_AB`): the pieces wanted age out unasked,
+            // so the thread waits again instead of waking every 2 ms for
+            // nothing.
+            let _ = WANTED.lock().unwrap_or_else(|e| e.into_inner()).round(AHEAD_GAP / EARLY_PIECE, AHEAD_MAX / EARLY_PIECE);
             continue;
         }
         ask_wanted();
