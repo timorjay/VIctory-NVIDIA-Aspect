@@ -4708,6 +4708,7 @@ mod ring;
 pub(crate) mod room;
 mod send;
 pub(crate) mod sender;
+mod sweep_beside;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::sends_copied;
 pub(crate) use send::{fused as send_fused, fused_ever as send_fused_ever, fused_room as send_fused_room};
@@ -6680,6 +6681,10 @@ impl Host {
                 upcheck::at_rest(self);
             }
             sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 && sweep_beside::ask() {
+            // (`VICTORY_SWEEP_BESIDE`: `victory-sweep` makes that moment,
+            // and this submission goes behind the flights.)
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
@@ -9035,6 +9040,7 @@ fn split_line(frames: f64) {
     );
     send::log(frames);
     room::line(frames);
+    sweep_beside::frame_line(frames);
     one_join_line(frames);
     crate::shadow::checks::line(frames);
     crate::shadow::rebar::line(frames);
