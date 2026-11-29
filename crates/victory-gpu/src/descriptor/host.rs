@@ -14,6 +14,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 mod keep;
+mod stamped;
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
@@ -1571,7 +1572,12 @@ fn view_home(
     if !off_elements(offset, stride, raw, element) {
         return shadow;
     }
-    crate::shadow::exact(start, len).unwrap_or(shadow)
+    crate::shadow::exact(start, len).unwrap_or_else(|| {
+        // Made on its buffer's copy, where a later make may find one of
+        // its own: not kept across recordings ([`make_stamped`]).
+        NOT_EXACT.set(true);
+        shadow
+    })
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -3321,7 +3327,7 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let (kept, _copied) = make_stamped(&view, words, views.slot(at), views.slot(at + 1))?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3330,7 +3336,9 @@ impl HostHeap {
                 };
                 views.made.insert(words, ListView { view, at, twin, kept, listed });
                 #[cfg(feature = "diagnostics")]
-                listed_made(words);
+                if !_copied {
+                    listed_made(words);
+                }
             }
             #[cfg(feature = "diagnostics")]
             LISTED[1].add(1);
@@ -4363,6 +4371,51 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+/// The host copy a buffer view is found on, and the one it is made on.
+type Copies = (std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<crate::shadow::Shadow>);
+
+/// The host copy [`buffer_srv`] finds for the view `desc` of title memory
+/// at `address` (`len` bytes), and the one it makes the view on
+/// ([`view_home`]); their ids are noted in [`MADE_ON`].
+fn srv_copies(address: u64, len: u64, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<Copies> {
+    let shadow = crate::shadow::find(address, len)?;
+    let unit = element_size(desc);
+    // SAFETY: a buffer view's union member.
+    let own = unsafe { desc.Anonymous.Buffer };
+    let start = address + own.FirstElement * unit;
+    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    MADE_ON.set(Some((shadow.id(), home.id())));
+    Some((shadow, home))
+}
+
+/// The bytes of an element of the unordered buffer view `desc` as
+/// [`buffer_uav`] counts its first one (0: not known).
+fn uav_unit(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    if b.StructureByteStride > 0 {
+        u64::from(b.StructureByteStride)
+    } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+        4
+    } else {
+        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+    }
+}
+
+/// [`srv_copies`] for [`buffer_uav`].
+fn uav_copies(address: u64, len: u64, desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<Copies> {
+    let shadow = crate::shadow::find(address, len)?;
+    let unit = uav_unit(desc);
+    // SAFETY: a buffer view's union member.
+    let own = unsafe { desc.Anonymous.Buffer };
+    let start = address + own.FirstElement * unit;
+    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    MADE_ON.set(Some((shadow.id(), home.id())));
+    Some((shadow, home))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -4370,14 +4423,10 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let (mut shadow, home) = srv_copies(address, len, &desc)?;
     let mut offset = shadow.offset(address);
-    let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
-    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4477,23 +4526,11 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let unit = {
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { desc.Anonymous.Buffer };
-        if b.StructureByteStride > 0 {
-            u64::from(b.StructureByteStride)
-        } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-            4
-        } else {
-            crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-        }
-    };
+    let (mut shadow, home) = uav_copies(address, len, &desc)?;
+    let unit = uav_unit(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
-    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -7059,4 +7096,338 @@ pub(crate) fn listed_line(frames: f64) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Whether a thread keeps the views it made for lists' tables from one
+/// recording to the next, each with a stamp of what it was made from, and
+/// copies one again only while that stamp holds (`VICTORY_VIEW_STAMPS=1`;
+/// off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs: switched off, a thread lets its views go at its next view).
+///
+/// `VICTORY_LISTED_KEEP` keeps a recording's own views; a view a thread
+/// made for one recording was made again for the next (a buffer view: its
+/// host copy found, its home looked up, two views created; `buffer_srv` and
+/// `make_listed` were 14 % of the title's recording threads' samples,
+/// CHANGES.md "CPU list, first round"), and the frame line counts how many
+/// it had made in an earlier recording of the same frame. Such a view is
+/// not the same for every recording as it stands (docs/bind-audit.md, "A
+/// cache of views across recordings"): it is made from the host copy
+/// `shadow::find` gives for its range and the copy of its own bytes it may
+/// have (`view_home`), or from a texture's host copy, its base level and
+/// the first level of it with memory (`first_shown`), and any of these may
+/// change in between.
+///
+/// So each view kept has a [`Stamp`] of exactly those, and is copied only
+/// while the stamp holds; else it is made as before and kept anew:
+/// - buffer views (of resources, and of memory): [`crate::shadow::views_moved`],
+///   which every change of the tables `find` and `exact` answer from moves,
+///   while it holds; when it moved, the two copies are looked up again
+///   (with the code `buffer_srv` and `buffer_uav` look them up with) and
+///   the view is the same if they are the same copies (by id: a copy let go
+///   and another made never share one). A view is the same function of its
+///   record and those two copies wherever it is made;
+/// - texture views (of resources, and of textures placed in memory): the
+///   host copy's serial (a copy let go, grown, evicted or made again is
+///   another one; its base level and colour twin are its own) and, for a
+///   copy made level by level, how often the first level a view may show
+///   changed ([`crate::tiles::Tiled::shown_moves`]). Looked up as the old
+///   path does: `made_copy` notes the use as `host_copy` does, and for a
+///   placed texture `placed_texture` tells the texture the level the view
+///   starts at before the copy is looked at.
+///
+/// A view of a resource the title released is not handed out: the record's
+/// generation goes with the resource, so `view_at` finds no view for it and
+/// nothing is looked up. The host resource a kept view names is held by the
+/// entry (`Kept`), as `ListViews` holds it, so it lives while the
+/// descriptor is kept; the slots a view is copied into take their own
+/// reference (`keep_ref`). Every stamp is read before the view is made; the
+/// tables' counts move under the writer's lock of the table (which the
+/// lookups take) and the first level's after its change, so a change made
+/// while a view is made moves the stamp it is kept with. A buffer view's
+/// copies are the ones its make noted ([`MADE_ON`]), not looked up apart.
+///
+/// Left on the old path (made, not kept): a view whose texture had no host
+/// copy yet before it was made (the make makes one: the next recording
+/// keeps it), a buffer view whose own-bytes copy could not be had
+/// (`view_home` then makes it on its buffer's copy), and every kind the
+/// make path does not make (constant buffers, samplers: as before).
+///
+/// What it holds: per recording thread a heap the card does not see, of
+/// [`StampedViews::MOST`] views and their raw twins (8,192 descriptors,
+/// 256 KiB at 32 bytes each), and its table (some 100 bytes a view): no
+/// slot of the heaps the card sees. Views no recording of the thread used
+/// for [`stamped::AGE`] frames are let go, and when the heap is full the
+/// ones of earlier frames; the resources they hold live that much longer
+/// (a window or a texture is let go as idle only once nothing holds it).
+/// Saves on the title's recording threads, inside its list calls.
+fn view_stamps() -> bool {
+    crate::asked!("VICTORY_VIEW_STAMPS")
+}
+
+/// What a view kept across recordings was made from ([`view_stamps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stamp {
+    /// A buffer view: [`crate::shadow::views_moved`] when its copies were
+    /// last found, and the copy found for its range and the one it is made
+    /// on ([`Copies`]), by [`crate::shadow::Shadow::id`].
+    Buffer { moved: u64, found: u64, home: u64 },
+    /// A texture view: the title texture, its host copy's serial, and for
+    /// a copy made level by level [`crate::tiles::Tiled::shown_moves`].
+    Texture { resource: usize, serial: u64, shown: u64 },
+}
+
+thread_local! {
+    /// The copies ([`crate::shadow::Shadow::id`]) the last buffer view this
+    /// thread made was found on and made on ([`srv_copies`]).
+    static MADE_ON: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    /// Set when a view this thread made since it was cleared lies on a copy
+    /// a later make may not choose ([`view_home`]).
+    static NOT_EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The stamp of `view` before it is made: of a buffer view the count only
+/// (its copies are known once made); `None` if it is not kept.
+fn stamp_before(view: &View) -> Option<Stamp> {
+    const BUFFER: u32 = 1;
+    let buffer = || Stamp::Buffer { moved: crate::shadow::views_moved(), found: 0, home: 0 };
+    match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            let this = *r as crate::object::This;
+            if crate::resource::buffer_bytes(this).is_some() {
+                Some(buffer())
+            } else {
+                texture_stamp(this)
+            }
+        }
+        View::Placed(_, resource, _) if resource[0] == BUFFER => Some(buffer()),
+        View::Placed(false, ..) => match placed_texture(view)? {
+            View::Shader(texture, _) => texture_stamp(texture as crate::object::This),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// [`Stamp::Texture`] of title texture `this`, if it has a host copy.
+fn texture_stamp(this: crate::object::This) -> Option<Stamp> {
+    let copy = crate::resource::made_copy(this)?;
+    let shown = copy.tiled.as_ref().map_or(0, crate::tiles::Tiled::shown_moves);
+    Some(Stamp::Texture { resource: this as usize, serial: copy.serial, shown })
+}
+
+/// The ids of the copies a buffer view `view` is found on and made on now
+/// (as [`make_twinned`] finds them).
+fn buffer_copies(view: &View) -> Option<(u64, u64)> {
+    const BUFFER: u32 = 1;
+    let (found, home) = match view {
+        View::Shader(r, Some(desc)) => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            srv_copies(data as u64, len, &srv_desc(desc))?
+        }
+        View::Unordered(r, _, Some(desc)) => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            uav_copies(data as u64, len, &uav_desc(desc))?
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == BUFFER => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            if len == 0 {
+                return None;
+            }
+            if *unordered {
+                uav_copies(address, len, &uav_desc(words))?
+            } else {
+                srv_copies(address, len, &srv_desc(words))?
+            }
+        }
+        _ => return None,
+    };
+    Some((found.id(), home.id()))
+}
+
+/// Whether the view `view` kept with `stamp` is the one the make path
+/// makes now; a buffer view's stamp is renewed when its copies are found
+/// the same again.
+fn stamp_holds(view: &View, stamp: &mut Stamp, held: &mut stamped::Held) -> bool {
+    use stamped::Held;
+    match *stamp {
+        Stamp::Buffer { moved, found, home } => {
+            NOT_EXACT.set(false);
+            let (holds, now) = stamped::copies_hold(moved, crate::shadow::views_moved(), (found, home), || {
+                buffer_copies(view).filter(|_| !NOT_EXACT.get())
+            });
+            *held = holds;
+            *stamp = Stamp::Buffer { moved: now, found, home };
+            holds != Held::BufferMoved
+        }
+        Stamp::Texture { .. } => {
+            let same = stamp_before(view) == Some(*stamp);
+            if !same {
+                *held = Held::TextureMoved;
+            }
+            same
+        }
+    }
+}
+
+/// A thread's views kept across recordings ([`view_stamps`]), in a heap
+/// the card does not see: entry `i` at slots `2i` (the view) and `2i + 1`
+/// (its raw twin, if it has one).
+struct StampedViews {
+    cache: stamped::Cache<[u32; 3], Stamp, (bool, Kept), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    heap: ID3D12DescriptorHeap,
+    step: usize,
+    start: usize,
+}
+
+impl StampedViews {
+    /// The views a thread keeps.
+    const MOST: u32 = 4096;
+
+    fn new() -> Option<StampedViews> {
+        let host = host()?;
+        // SAFETY: plain object creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2 * Self::MOST,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(StampedViews { cache: stamped::Cache::new(Self::MOST), heap, step, start })
+        }
+    }
+
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(i < 2 * Self::MOST && !windows::core::Interface::as_raw(&self.heap).is_null());
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for StampedViews {
+    fn drop(&mut self) {
+        STAMPED_HELD.fetch_sub(self.cache.len() as i64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// This thread's views kept across recordings, once made.
+    static STAMPED_VIEWS: std::cell::RefCell<Option<StampedViews>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One descriptor from `from` to `to`, both in heaps the card does not see.
+fn copy_one(to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    // SAFETY: slots of this thread's heaps.
+    unsafe { host.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+}
+
+/// [`make_twinned`] of `view`, the view the record `words` names, at `at`
+/// with its raw twin at `twin` (a thread's slots for a recording,
+/// [`ListViews`]); with [`view_stamps`], copied from the view this thread
+/// kept of the record while its stamp holds, else made and kept. Whether it
+/// was copied so.
+fn make_stamped(view: &View, words: [u32; 3], at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, bool)> {
+    if !view_stamps() {
+        // Switched off: what was kept goes.
+        STAMPED_VIEWS.with(|cell| {
+            if cell.borrow().is_some() {
+                cell.borrow_mut().take();
+            }
+        });
+        return make_twinned(view, at, Some(twin)).map(|kept| (kept, false));
+    }
+    STAMPED_VIEWS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = StampedViews::new();
+        }
+        let Some(views) = cell.as_mut() else {
+            return make_twinned(view, at, Some(twin)).map(|kept| (kept, false));
+        };
+        #[cfg(feature = "diagnostics")]
+        let had = views.cache.len() as i64;
+        let frame = crate::frame::current();
+        let mut held = stamped::Held::Same;
+        let looked = views
+            .cache
+            .look(&words, frame, |stamp| stamp_holds(view, stamp, &mut held))
+            .map(|(place, (twinned, kept))| (place, *twinned, kept.clone()));
+        #[cfg(feature = "diagnostics")]
+        STAMPED[stamped::counted(looked.as_ref().map(|_| ()).map_err(|&m| m), held)].add(1);
+        if let Ok((place, twinned, kept)) = looked {
+            copy_one(at, views.slot(2 * place));
+            if twinned {
+                copy_one(twin, views.slot(2 * place + 1));
+            }
+            #[cfg(feature = "diagnostics")]
+            STAMPED_HELD.fetch_add(views.cache.len() as i64 - had, std::sync::atomic::Ordering::Relaxed);
+            return Some((kept, true));
+        }
+        MADE_ON.set(None);
+        NOT_EXACT.set(false);
+        let before = stamp_before(view);
+        let kept = make_twinned(view, at, Some(twin));
+        let stamp = match before {
+            Some(Stamp::Buffer { moved, .. }) => MADE_ON.take().map(|(found, home)| Stamp::Buffer { moved, found, home }),
+            other => other,
+        };
+        let stamp = stamp.filter(|_| !NOT_EXACT.get());
+        if let Some(made) = &kept {
+            let twinned = twinned(view);
+            let place = stamp.map(|stamp| views.cache.store(words, stamp, (twinned, made.clone()), frame));
+            if let Some(Some(place)) = place {
+                copy_one(views.slot(2 * place), at);
+                if twinned {
+                    copy_one(views.slot(2 * place + 1), twin);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            match place {
+                None => STAMPED[6].add(1),
+                Some(None) => STAMPED[7].add(1),
+                Some(Some(_)) => {}
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        STAMPED_HELD.fetch_add(views.cache.len() as i64 - had, std::sync::atomic::Ordering::Relaxed);
+        kept.map(|kept| (kept, false))
+    })
+}
+
+/// Since the last frame line ([`view_stamps`], [`stamped::counted`]):
+/// views copied with their stamp the same, copied after their copies were
+/// found the same again; made because a buffer view's copies changed,
+/// because a texture view's host copy or first level changed, because none
+/// was kept, because the one kept was let go for room or age; made and not
+/// kept (no host copy before, or on a copy another make may not choose),
+/// not kept for want of room.
+#[cfg(feature = "diagnostics")]
+static STAMPED: [crate::striped::Striped; 8] = [const { crate::striped::Striped::new() }; 8];
+
+/// Views kept by all threads now.
+#[cfg(feature = "diagnostics")]
+static STAMPED_HELD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// For the frame-rate line (`split_line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamped_line(frames: f64) {
+    let [same, renewed, buffer, texture, missing, evicted, unkept, full] = std::array::from_fn(|i| STAMPED[i].take() as f64 / frames);
+    if same + renewed + buffer + texture + missing + evicted == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "views kept across recordings per frame (VICTORY_VIEW_STAMPS {}): {same:.0} copied, {renewed:.0} copied after their copies \
+         were found the same; made: {buffer:.0} for a buffer view's copies changed, {texture:.0} for a texture's host copy or first \
+         level changed, {missing:.0} none kept, {evicted:.0} let go for room or age; {unkept:.0} made and not kept, {full:.0} not kept \
+         for room; {} kept now",
+        if view_stamps() { "on" } else { "off" },
+        STAMPED_HELD.load(std::sync::atomic::Ordering::Relaxed)
+    );
 }

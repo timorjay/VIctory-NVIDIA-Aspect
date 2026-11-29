@@ -4180,7 +4180,11 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        if !gone.is_empty() {
+            LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -6804,7 +6808,11 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        let before = gone.len();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if gone.len() != before {
+            LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -7246,6 +7254,30 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Counted up, under [`LOOSE`]'s writer's lock, whenever a window is put in
+/// it or taken out ([`views_moved`]).
+static LOOSE_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// Counted up, under [`EXACT`]'s lock, whenever copies are taken out of it
+/// ([`views_moved`]).
+static EXACT_GONE: AtomicU64 = AtomicU64::new(0);
+
+/// A count that moves whenever the copy [`find`] gives for some range, or
+/// the copy of a view's own bytes [`exact`] gives, may have changed: a
+/// buffer registered, released, given its copy or let go ([`BUFFERS`]), a
+/// window of memory outside buffers made or let go ([`LOOSE`]), copies of
+/// views' own bytes let go ([`EXACT`]). Each is counted while the table's
+/// writer's lock is held, so whoever reads the count and then looks a copy
+/// up finds what the table held at the count or later. A copy found for a
+/// range while the count stays the same is the one found now
+/// (`descriptor/host.rs` `view_stamps`). Copies of views' own bytes put in
+/// [`EXACT`] change no answer given before (each is the answer for its own
+/// range alone, and was none before).
+pub(crate) fn views_moved() -> u64 {
+    // (Each only grows: the sum is the same only if each is.)
+    BUFFERS_CHANGED.load(Ordering::SeqCst) + LOOSE_MOVED.load(Ordering::SeqCst) + EXACT_GONE.load(Ordering::SeqCst)
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -7305,6 +7337,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -7318,6 +7351,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // Two sides, the card's in card memory the CPU maps, if asked for
@@ -7330,6 +7364,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         card_joins(&shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -7369,6 +7404,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
     Some(shadow)
 }
 
@@ -7419,9 +7455,13 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if map.len() >= MANY {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
+        let before = map.len();
         map.retain(|_, (shadow, used)| {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
+        if map.len() != before {
+            EXACT_GONE.fetch_add(1, Ordering::SeqCst);
+        }
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));

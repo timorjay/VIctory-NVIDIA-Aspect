@@ -9140,6 +9140,7 @@ fn split_line(frames: f64) {
     crate::launch::line(frames);
     crate::draw::bind_line(frames);
     crate::descriptor::host::listed_line(frames);
+    crate::descriptor::host::stamped_line(frames);
     crate::texture::card::line(frames);
     merge::line(frames);
     crate::inplace::pool::line(frames);
