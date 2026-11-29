@@ -5251,6 +5251,27 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty, sent_as) } else { None };
         taking.end();
+        // Without the sends' own memory what goes up is copied out of the CPU
+        // sides, which thin copies have not (`crate::shadow::card_thin_on`):
+        // they get theirs, and all of each goes up with the next submission.
+        // This one's shaders read what the card held before.
+        if own.is_none() && crate::shadow::card_thin_on() {
+            let thin: Vec<&Arc<crate::shadow::Shadow>> = dirty.iter().map(|(s, _)| s).filter(|s| s.card_thin()).collect();
+            if !thin.is_empty() {
+                let still = thin.iter().filter(|s| s.card_thin_unsent()).count();
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(
+                        copies = thin.len(),
+                        still_thin = still,
+                        so_far = n,
+                        "the sends of a submission could not be made: its thin copies in the card's memory get their CPU sides, \
+                         and go up whole with the next one (VICTORY_CARD_THIN)"
+                    );
+                }
+            }
+        }
         // The lists recorded by the send thread (`card_rec`), or here.
         let handed = card_rec::handed(self);
         let synced: Vec<Arc<crate::shadow::Shadow>> = dirty.iter().map(|(shadow, _)| shadow.clone()).collect();

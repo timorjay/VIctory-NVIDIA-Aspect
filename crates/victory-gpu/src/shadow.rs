@@ -6171,6 +6171,10 @@ impl Shadow {
         }
         if card.thin.load(Ordering::Acquire) {
             self.card_side_made(card);
+            if card.thin.load(Ordering::Acquire) {
+                // No memory for its side: asked again at the next declaration.
+                return;
+            }
         }
         if !card.declared.swap(true, Ordering::AcqRel)
             && let Some(base) = card.counted
@@ -6218,16 +6222,37 @@ impl Shadow {
         // mark as cleared finds both.
         let _ = card.staging.set(staging);
         self.data.store(data, Ordering::Release);
-        card.thin.store(false, Ordering::Release);
+        // The arena's notes hold title memory of an earlier moment: all of it
+        // goes up out of the side instead. Marked before the mark is cleared:
+        // a declaration that finds it cleared returns at once, and its
+        // submission's sends must take all of it.
+        self.card_fused_drop(0, self.len as usize);
+        self.card_changed(0, self.len as usize);
         if let Some(base) = card.counted {
             CARD_SIDES[base + 2].fetch_sub(card.size, Ordering::Relaxed);
             CARD_SIDES[base].fetch_add(card.size, Ordering::Relaxed);
         }
         THIN[2].fetch_add(1, Ordering::Relaxed);
-        // The arena's notes hold title memory of an earlier moment: all of it
-        // goes up out of the side instead.
-        self.card_fused_drop(0, self.len as usize);
-        self.card_changed(0, self.len as usize);
+        card.thin.store(false, Ordering::Release);
+    }
+
+    /// Of a thin copy whose runs a submission's sends took and could not send
+    /// (`crate::host::send::take` gave nothing: no memory for them, or its
+    /// pass could not be made; what sends instead copies out of CPU sides):
+    /// it gets its side now and all of it goes up with the next submission,
+    /// and from then on it is sent as any copy. Returns whether it is still
+    /// thin (no memory for a side either).
+    pub(crate) fn card_thin_unsent(&self) -> bool {
+        let Some(card) = self.card.as_ref().filter(|c| c.thin.load(Ordering::Acquire)) else {
+            return false;
+        };
+        self.card_side_made(card);
+        if card.thin.load(Ordering::Acquire) {
+            // (Up again with the next submission, out of title memory.)
+            self.card_changed(0, self.len as usize);
+            return true;
+        }
+        false
     }
 
     /// [`Shadow::copy`] of a thin copy ([`card_thin_on`]), the caller holding
