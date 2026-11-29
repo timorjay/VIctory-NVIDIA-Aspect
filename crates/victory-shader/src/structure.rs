@@ -647,7 +647,16 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            // The lanes past a dispatch's count of threads start without
+            // their EXEC bit (`Program::partial_lanes`, only with
+            // `VICTORY_BVH_BUILDER=1`): the bit is the entry EXEC's own,
+            // which the lowering gives per lane.
+            let mask = if p.partial_lanes {
+                self.b.atom(Atom::Lane(lo), 0)
+            } else {
+                Bool::TRUE
+            };
+            self.masks.insert((lo, hi), mask);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =

@@ -699,6 +699,102 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
     eprintln!("ran on the hardware device: the inner test's SCC for every lane once some lane is inside");
 }
 
+/// [`native`] with a spilled user-data table (an entry at index 16, past the
+/// 5 user SGPRs): a program of the structure builder ([`crate::spill::is_spilled`]).
+fn of_builder(body: &[u32]) -> NativeProgram {
+    let mut native = native(body);
+    native.layout.push(RootParam {
+        root: RootType::Constants,
+        table_offset_dwords: 0,
+        sgprs: 2,
+        base_register: 1,
+        user_data: 16,
+        slot: 2,
+    });
+    assert!(crate::spill::is_spilled(&native));
+    native
+}
+
+/// A builder program of one console wave64 on a host of 32-lane waves is
+/// lowered with its tail lanes masked ([`lower::partial_lanes`], after
+/// nightmarecatt/VIctory-NVIDIA a40f280f) only with `VICTORY_BVH_BUILDER=1`;
+/// on a 64-lane host its tail lanes leave at once instead, and a program
+/// that is not the builder's is never masked.
+#[test]
+fn tail_lanes_are_masked_only_for_the_builder() {
+    let body = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7e04_0281, // v_mov_b32 v2, 1
+        0xe0c8_1000, 0x8002_0201, // buffer_atomic_add v2, v1, s[8:11], 0 offen
+    ];
+    let (builder, plain) = (of_builder(&body), native(&body));
+    let p = ir::build(&builder.code, builder.wave64, builder.vgprs).unwrap();
+    let wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let switch = super::TEST_BVH_BUILDER.replace(Some(false));
+    assert!(!lower::partial_lanes(&builder, &p), "without the builder");
+    super::TEST_BVH_BUILDER.set(Some(true));
+    assert!(lower::partial_lanes(&builder, &p));
+    assert!(!lower::partial_lanes(&plain, &p), "not the builder's");
+    lower::TEST_HOST_WAVE.set(Some(64));
+    assert!(!lower::partial_lanes(&builder, &p), "leaves at once on 64 lanes");
+    lower::TEST_HOST_WAVE.set(wave);
+    super::TEST_BVH_BUILDER.set(switch);
+}
+
+/// With [`ir::Program::partial_lanes`] the entry EXEC is each lane's own bit
+/// (not every lane), and the lowering reads the dispatch's count of threads
+/// for it: of the last group only the lanes below the count store, here on a
+/// host of 32-lane waves where they cannot leave at once. Without it the
+/// program is as before: no count read.
+#[test]
+fn partial_lanes_start_without_their_exec_bit() {
+    // Each lane that runs adds 1 to counter[local x].
+    let native = native(&[
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7e04_0281, // v_mov_b32 v2, 1
+        0xe0c8_1000, 0x8002_0201, // buffer_atomic_add v2, v1, s[8:11], 0 offen
+    ]);
+    let mut p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let count_of = |shader: &HostShader| {
+        shader.user_data.iter().find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X)).cloned()
+    };
+    let before = lowered(&native, &p, &HashSet::new()).unwrap();
+    assert!(count_of(&before).is_none());
+    let exec = p.inputs.iter().find(|i| i.0 == ir::Reg::S(ir::EXEC)).map(|i| i.1).unwrap();
+    let st = structure::structure(&p).unwrap();
+    assert!(st.masks.iter().any(|(&m, &b)| m == exec && b == structure::Bool::TRUE));
+    p.partial_lanes = true;
+    let st = structure::structure(&p).unwrap();
+    assert!(st.masks.iter().any(|(&m, &b)| m == exec && b != structure::Bool::TRUE));
+    let shader = lowered(&native, &p, &HashSet::new()).unwrap();
+    let limit = count_of(&shader).expect("the count of threads is read");
+    assert_eq!((limit.slot, limit.dword), (0, 64));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    for count in [0u32, 1, 31, 33, 63, 64, 65, 97, 127, 128] {
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[limit.index as usize] = count;
+        let result = host
+            .dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(constants))],
+                views: &[View::RawUav(68)],
+                samplers: &[],
+                groups: [2, 1, 1],
+            })
+            .unwrap();
+        let active = if count == 0 { 128 } else { count };
+        for (i, &word) in result[0].iter().enumerate().take(64) {
+            let i = i as u32;
+            assert_eq!(word, u32::from(i < active) + u32::from(i + 64 < active), "count {count}, word {i}");
+        }
+    }
+}
+
 /// A dispatch counted in threads: of the last group only the lanes below the
 /// count store (after DexNom/VIctory bc3cd4b0).
 #[test]

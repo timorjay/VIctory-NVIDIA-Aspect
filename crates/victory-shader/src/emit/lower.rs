@@ -133,14 +133,49 @@ fn nan_scrub_mode() -> u8 {
 }
 
 fn counted_in_threads(parts: &Parts) -> bool {
-    let crate::native::StageIo::Cs(cs) = &parts.native.io else {
+    by_threads(parts.native) && leave_at_once(parts.native, parts.p)
+}
+
+/// Whether the title may dispatch `native` by a count of threads whose last
+/// group is partial: the structure builder's compute programs of one
+/// dimension (a spilled user-data table, [`crate::spill::is_spilled`]).
+fn by_threads(native: &NativeProgram) -> bool {
+    let crate::native::StageIo::Cs(cs) = &native.io else {
         return false;
     };
-    cs.threads[0] > 1
-        && cs.threads[1..] == [1, 1]
-        && crate::spill::is_spilled(parts.native)
-        && (!parts.native.wave64 || host_max_wave() >= 64)
-        && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+    cs.threads[0] > 1 && cs.threads[1..] == [1, 1] && crate::spill::is_spilled(native)
+}
+
+/// Whether the lanes past the count may leave at once ([`counted_in_threads`]):
+/// no two host waves of 32 stand for a console wave, and no group barrier.
+fn leave_at_once(native: &NativeProgram, p: &Program) -> bool {
+    (!native.wave64 || host_max_wave() >= 64)
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+}
+
+/// Whether `p` is lowered with [`Program::partial_lanes`]: dispatched by a
+/// count of threads ([`by_threads`]) where its lanes past the count cannot
+/// leave at once (two host waves of 32 stand for a console wave64 and
+/// exchange, or a group barrier waits for every lane). They stay to the end
+/// with their EXEC bit clear from the start ([`Lower::partial_lane`]), so
+/// that they store nothing.
+///
+/// Why: before, such lanes ran as if counted. On a host of 32-lane waves the
+/// structure builder's stages stored past the structures they were given,
+/// and the title crashed within a second of the builder's start (cgbj-fork's
+/// run cgbj-builder, 2026-11-26; there stages 28918b7150a7aad5 and
+/// caa78b8ca62bc3d6 each crashed it alone).
+///
+/// Source: nightmarecatt/VIctory-NVIDIA a40f280f, a port of cgbj-fork
+/// 3a95566c. Only with `VICTORY_BVH_BUILDER=1` ([`super::bvh_builder`]):
+/// without it every program translates as before. `VICTORY_PARTIAL_LANES=0`
+/// turns it off with the builder. Both are in the shader cache's key.
+pub(crate) fn partial_lanes(native: &NativeProgram, p: &Program) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::bvh_builder()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_LANES").is_none_or(|v| v != "0"))
+        && by_threads(native)
+        && !leave_at_once(native, p)
 }
 
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
@@ -2806,10 +2841,41 @@ impl<'a> Lower<'a> {
             .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
     }
 
+    /// Whether this lane is within the dispatch's count of threads
+    /// ([`partial_lanes`]): the host word is the count, 0 for all of every
+    /// group (`draw.rs` sets it at a dispatch counted in threads). The same
+    /// test as [`Lower::run`]'s for a counted program, as a lane bit instead
+    /// of a branch past the program. nightmarecatt/VIctory-NVIDIA a40f280f
+    /// (cgbj-fork 3a95566c); only with `VICTORY_BVH_BUILDER=1`.
+    fn partial_lane(&mut self) -> V {
+        let entry = self.s.entry;
+        let width = self.s.threads.expect("partial lanes need compute")[0];
+        let limit = self.host_word(RootType::Other(super::shader::USER_DISPATCH_THREADS_X), 0, width);
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!("compute IDs are integers")
+        };
+        let Val::I32(thread) = self.thread_id(0) else {
+            unreachable!("compute IDs are integers")
+        };
+        let width = self.s.m.i32(width);
+        let first = self.s.m.bin(entry, Bin::Mul, group, width);
+        let x = self.s.m.bin(entry, Bin::Add, first, thread);
+        let zero = self.s.m.i32(0);
+        let all = self.s.m.cmp(entry, pred::EQ, limit, zero);
+        let inside = self.s.m.cmp(entry, pred::IULT, x, limit);
+        self.s.m.bin(entry, Bin::Or, all, inside)
+    }
+
     /// Values of the program's input registers.
     fn inputs(&mut self) -> Result<(), Stop> {
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
         for &(reg, v) in &self.x.p.inputs {
+            // The entry EXEC's lane bit (`structure.rs` asks for it as
+            // `Atom::Lane`): clear past the dispatch's count of threads.
+            if self.x.p.partial_lanes && reg == Reg::S(EXEC) {
+                let bit = self.partial_lane();
+                self.lane_bits.insert(v, bit);
+            }
             let val = match reg {
                 Reg::S(_) if self.params.contains_key(&v) => continue, // loaded on first use
                 // Most programs only interpolate with them: loaded on first
