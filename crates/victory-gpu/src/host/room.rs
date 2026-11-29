@@ -2,13 +2,18 @@
 //! grown from nothing, and let go of again, every recording or submission.
 //!
 //! Two switches, both off by default and both flippable by `VICTORY_AB`:
-//! - `VICTORY_DEFERRED_ROOM` ([`deferred_room`]): a host list's reset
+//! - `VICTORY_DEFERRED_ROOM` ([`deferred_keep`]): a host list's reset
 //!   ([`super::HostList::reset`]) empties what it did at submission
 //!   ([`super::Deferred`]) in place, keeping room for [`DEFERRED_ROOM`]
 //!   entries a table, instead of making it anew. `defer_refresh`, on the
 //!   title's recording threads, spent about 23% of its samples in
 //!   `RawVec::grow_one` (the user's profile of CPU-WORK, round 5): the steps
 //!   of every recording grew from nothing.
+//!   `VICTORY_DEFERRED_ROOM=adapt` ([`Keep::Adapt`], [`Fit`]): each table
+//!   keeps room for what that list's last [`FIT_LAST`] recordings needed of
+//!   it, within a budget a list ([`list_budget`]) and one for all lists
+//!   ([`all_budget`]); with it a title list is given, at its reset, an idle
+//!   host list whose kept room fits its last recording (`crate::list`).
 //! - `VICTORY_SUBMIT_ROOM` ([`submit_room`]): a submission's own lists
 //!   ([`super::Host::submit`]), the snapshot of waiting queues
 //!   (`crate::queue::release_held`), what [`super::bury`] drains, the ranges
@@ -50,26 +55,217 @@ pub(super) const DEFERRED_ROOM: usize = 1024;
 /// The entries a spare of [`Spare`] keeps; one grown past it is let go.
 const SPARE_ROOM: usize = 4096;
 
-/// The entries a table of [`super::Deferred`] keeps over a reset, 0: none,
-/// made anew as before (`VICTORY_DEFERRED_ROOM`, off; `1`: [`DEFERRED_ROOM`],
-/// another number that many). With `VICTORY_AB` naming it, on and off while
-/// the title runs (on: the number given, or [`DEFERRED_ROOM`]); a list reset
-/// while it is off is made anew, one reset while it is on keeps its room.
-pub(super) fn deferred_room() -> usize {
-    static ROOM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let room = *ROOM.get_or_init(|| match std::env::var("VICTORY_DEFERRED_ROOM").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        Some(1) => DEFERRED_ROOM,
-        Some(n) => n,
-        None => 0,
-    });
+/// What a reset of [`super::Deferred`] keeps of its tables' room.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Keep {
+    /// Nothing: made anew, as before.
+    Anew,
+    /// Room for that many entries a table.
+    Fixed(usize),
+    /// Room for what the list's last recordings needed ([`Fit`]).
+    Adapt,
+}
+
+/// `VICTORY_DEFERRED_ROOM` as given: unset, `0` or not understood
+/// [`Keep::Anew`]; `1` [`DEFERRED_ROOM`]; `adapt`; another number that many.
+fn keep_given(value: Option<&str>) -> Keep {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("adapt") => Keep::Adapt,
+        Some(v) => match v.parse::<usize>() {
+            Ok(0) | Err(_) => Keep::Anew,
+            Ok(1) => Keep::Fixed(DEFERRED_ROOM),
+            Ok(n) => Keep::Fixed(n),
+        },
+        None => Keep::Anew,
+    }
+}
+
+/// What a table of [`super::Deferred`] keeps over a reset
+/// (`VICTORY_DEFERRED_ROOM`, off: [`Keep::Anew`]; [`keep_given`]). With
+/// `VICTORY_AB` naming it, on and off while the title runs (on: what was
+/// given, or [`DEFERRED_ROOM`]); a list reset while it is off is made anew,
+/// one reset while it is on keeps its room.
+pub(crate) fn deferred_keep() -> Keep {
+    static KEEP: std::sync::OnceLock<Keep> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| keep_given(std::env::var("VICTORY_DEFERRED_ROOM").ok().as_deref()));
     #[cfg(feature = "diagnostics")]
-    let room = match crate::ab::pick("VICTORY_DEFERRED_ROOM") {
-        Some(true) if room == 0 => DEFERRED_ROOM,
-        Some(true) => room,
-        Some(false) => 0,
-        None => room,
+    let keep = match crate::ab::pick("VICTORY_DEFERRED_ROOM") {
+        Some(true) if keep == Keep::Anew => Keep::Fixed(DEFERRED_ROOM),
+        Some(true) => keep,
+        Some(false) => Keep::Anew,
+        None => keep,
     };
-    room
+    keep
+}
+
+/// The recordings of a list whose needs [`Fit`] keeps room for: the largest
+/// of the last four, so that a list the title records big every other time,
+/// or every fourth, keeps the big one's room.
+pub(super) const FIT_LAST: usize = 4;
+
+/// The bytes of kept room one list's tables may hold with [`Keep::Adapt`]
+/// (`VICTORY_DEFERRED_ROOM_LIST_KB`, 1,024; read once). A list of about
+/// 4,400 steps (the heap's buffer views) keeps about 600 KB.
+fn list_budget() -> u64 {
+    static KB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KB.get_or_init(|| std::env::var("VICTORY_DEFERRED_ROOM_LIST_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)) << 10
+}
+
+/// The bytes of kept room all lists' tables may hold together with
+/// [`Keep::Adapt`] (`VICTORY_DEFERRED_ROOM_MB`, 64; read once). Past it a
+/// reset keeps what is left, and its other tables are made anew.
+fn all_budget() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| std::env::var("VICTORY_DEFERRED_ROOM_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64)) << 20
+}
+
+/// The bytes of room every list's tables keep now with [`Keep::Adapt`]
+/// (counted against [`all_budget`]; on the frame line).
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// What one table of a list needed in its last recordings.
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct Fit {
+    /// Entries needed, the newest at `next - 1`.
+    needs: [u32; FIT_LAST],
+    next: u8,
+    /// The room it was left with at the last reset.
+    had: u32,
+}
+
+impl Fit {
+    /// A recording ended with `entries` in a table with room for `room`:
+    /// noted. Returns the entries to keep room for: the largest need of the
+    /// last [`FIT_LAST`], and an eighth more. A table that grew past the room
+    /// it was left with needed more than half of what it grew to (lists and
+    /// hash tables double). Some tables are emptied while they record
+    /// (`Deferred::title_written`), so `entries` alone would say too little.
+    pub(super) fn noted(&mut self, entries: usize, room: usize) -> usize {
+        let grown = if room > self.had as usize { room / 2 + 1 } else { 0 };
+        let need = entries.max(grown).min(u32::MAX as usize) as u32;
+        self.needs[self.next as usize % FIT_LAST] = need;
+        self.next = ((self.next as usize + 1) % FIT_LAST) as u8;
+        let most = *self.needs.iter().max().unwrap_or(&0) as usize;
+        most + most / 8
+    }
+
+    /// The table was left with room for `room` entries.
+    pub(super) fn left(&mut self, room: usize) {
+        self.had = room.min(u32::MAX as usize) as u32;
+    }
+}
+
+/// Of `want` entries of `bytes` each, those a table keeps: no more than the
+/// list's budget has left (`list_left`, lowered by what is kept) and the
+/// budget of all lists has (`all_left`). Then which cut it, if one did: 1
+/// the list's, 2 that of all lists.
+pub(super) fn grant(want: usize, bytes: usize, list_left: &mut u64, all_left: u64) -> (usize, u8) {
+    let bytes = bytes.max(1) as u64;
+    let by_list = (*list_left / bytes).min(usize::MAX as u64) as usize;
+    let by_all = (all_left / bytes).min(usize::MAX as u64) as usize;
+    let keep = want.min(by_list).min(by_all);
+    *list_left -= keep as u64 * bytes;
+    let cut = if keep == want {
+        0
+    } else if keep == by_list {
+        1
+    } else {
+        2
+    };
+    (keep, cut)
+}
+
+/// Of idle lists that kept room for `rooms` steps each (the next to be
+/// taken last), the place of the one to give a title list whose last
+/// recording had `wanted` steps: the least room that holds them, the later
+/// of equals; none if none holds them (the next is taken, as before). A
+/// small recording so takes a small list and leaves the big ones' room to
+/// the big recordings.
+pub(crate) fn best_fit(rooms: impl Iterator<Item = usize>, wanted: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (at, room) in rooms.enumerate() {
+        if room >= wanted && best.is_none_or(|(_, least)| room <= least) {
+            best = Some((at, room));
+        }
+    }
+    best.map(|(at, _)| at)
+}
+
+/// A list's [`Fit`] for each of its tables, in the order [`Emptier`] meets
+/// them, and the bytes of room it holds against [`all_budget`].
+#[derive(Default)]
+pub(super) struct Fits {
+    tables: Vec<Fit>,
+    charged: u64,
+}
+
+impl Fits {
+    fn release(&mut self) {
+        KEPT_BYTES.fetch_sub(std::mem::take(&mut self.charged), Relaxed);
+    }
+
+    /// The entries the list's first table (its steps) kept room for at the
+    /// last reset with [`Keep::Adapt`]; 0 without.
+    pub(super) fn steps_room(&self) -> usize {
+        if self.charged == 0 {
+            return 0;
+        }
+        self.tables.first().map_or(0, |f| f.had as usize)
+    }
+}
+
+impl Drop for Fits {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Empties a [`super::Deferred`]'s tables, one after the other, keeping the
+/// room [`Keep`] says.
+pub(super) enum Emptier<'a> {
+    Fixed(usize),
+    Adapt { fits: &'a mut Fits, at: usize, list_left: u64 },
+}
+
+impl<'a> Emptier<'a> {
+    /// For a reset with `keep` ([`Keep::Anew`] keeps nothing), of a list
+    /// whose needs are `fits`.
+    pub(super) fn new(keep: Keep, fits: &'a mut Fits) -> Emptier<'a> {
+        // What it held goes back; with [`Keep::Adapt`] its tables are
+        // counted again as they are emptied.
+        fits.release();
+        match keep {
+            Keep::Adapt => Emptier::Adapt { fits, at: 0, list_left: list_budget() },
+            Keep::Fixed(room) => Emptier::Fixed(room),
+            Keep::Anew => Emptier::Fixed(0),
+        }
+    }
+
+    /// `table` emptied in place, keeping room ([`Emptied::emptied`]).
+    pub(super) fn empty(&mut self, table: &mut dyn Emptied) {
+        let (fits, at, list_left) = match self {
+            Emptier::Fixed(room) => return table.emptied(*room),
+            Emptier::Adapt { fits, at, list_left } => (fits, at, list_left),
+        };
+        if fits.tables.len() <= *at {
+            fits.tables.resize(*at + 1, Fit::default());
+        }
+        let fit = &mut fits.tables[*at];
+        *at += 1;
+        let want = fit.noted(table.entries(), table.room());
+        let bytes = table.entry_bytes();
+        let all_left = all_budget().saturating_sub(KEPT_BYTES.load(Relaxed));
+        let (keep, cut) = grant(want, bytes, list_left, all_left);
+        if cut > 0 {
+            COUNTS[if cut == 1 { CUT_LIST } else { CUT_ALL }].fetch_add(1, Relaxed);
+        }
+        table.emptied(keep);
+        let room = table.room();
+        fit.left(room);
+        let held = room as u64 * bytes as u64;
+        fits.charged += held;
+        KEPT_BYTES.fetch_add(held, Relaxed);
+    }
 }
 
 /// Whether a submission's own lists and tables keep their room
@@ -84,11 +280,23 @@ pub(crate) fn submit_room() -> bool {
 /// the table), tables grown past the room that gave the rest back; then
 /// lists [`Spare`] and the in-place paths reused with room enough (an
 /// allocation not made each).
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Then, with [`Keep::Adapt`]: tables kept smaller than they needed by the
+/// list's budget, and by that of all lists; title lists given an idle host
+/// list that fits their last recording ([`fitted`]).
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const RESETS: usize = 0;
 const KEPT: usize = 1;
 const SHRUNK: usize = 2;
 const REUSED: usize = 3;
+const CUT_LIST: usize = 4;
+const CUT_ALL: usize = 5;
+const FITTED: usize = 6;
+
+/// A title list was given an idle host list whose kept room fits its last
+/// recording (`crate::list`, [`Keep::Adapt`]).
+pub(crate) fn fitted() {
+    COUNTS[FITTED].fetch_add(1, Relaxed);
+}
 
 /// Allocations not made by the `VICTORY_SUBMIT_ROOM` paths: `n` more.
 pub(crate) fn reused(n: u64) {
@@ -104,6 +312,18 @@ pub(super) fn reset_kept() {
 pub(super) trait Emptied {
     /// Emptied in place, its room kept up to `room` entries; counted.
     fn emptied(&mut self, room: usize);
+    /// The entries in it.
+    fn entries(&self) -> usize;
+    /// The entries it has room for.
+    fn room(&self) -> usize;
+    /// About the bytes of room an entry takes: in a hash table its slot and
+    /// control byte, at seven slots used in eight.
+    fn entry_bytes(&self) -> usize;
+}
+
+/// [`Emptied::entry_bytes`] of a hash table of entries of `size` bytes.
+const fn hashed_bytes(size: usize) -> usize {
+    (size + 1) * 8 / 7
 }
 
 fn counted(had: usize, room: usize) {
@@ -121,6 +341,15 @@ impl<T> Emptied for Vec<T> {
         // (A list with less room is left as it is.)
         self.shrink_to(room);
     }
+    fn entries(&self) -> usize {
+        self.len()
+    }
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+    fn entry_bytes(&self) -> usize {
+        size_of::<T>()
+    }
 }
 
 impl<K: Eq + std::hash::Hash, S: std::hash::BuildHasher> Emptied for std::collections::HashSet<K, S> {
@@ -129,6 +358,15 @@ impl<K: Eq + std::hash::Hash, S: std::hash::BuildHasher> Emptied for std::collec
         self.clear();
         self.shrink_to(room);
     }
+    fn entries(&self) -> usize {
+        self.len()
+    }
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+    fn entry_bytes(&self) -> usize {
+        hashed_bytes(size_of::<K>())
+    }
 }
 
 impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Emptied for std::collections::HashMap<K, V, S> {
@@ -136,6 +374,15 @@ impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Emptied for std::col
         counted(self.capacity(), room);
         self.clear();
         self.shrink_to(room);
+    }
+    fn entries(&self) -> usize {
+        self.len()
+    }
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+    fn entry_bytes(&self) -> usize {
+        hashed_bytes(size_of::<(K, V)>())
     }
 }
 
@@ -248,22 +495,134 @@ pub(super) fn join_sorted_in_place(ranges: &mut Vec<(usize, usize)>) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn line(frames: f64) {
     let c: Vec<f64> = COUNTS.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
-    let room = deferred_room();
+    let keep = deferred_keep();
+    let room = match keep {
+        Keep::Anew => "off".to_string(),
+        Keep::Fixed(n) => format!("{n} entries"),
+        Keep::Adapt => "adapt".to_string(),
+    };
     tracing::info!(
         "room kept per frame: {:.1} host list resets kept their tables' room ({:.1} tables with room, {:.1} grown past it gave the \
          rest back; VICTORY_DEFERRED_ROOM is {}), {:.1} allocations not made by a submission's paths (VICTORY_SUBMIT_ROOM is {})",
         c[RESETS],
         c[KEPT],
         c[SHRUNK],
-        if room == 0 { "off".to_string() } else { format!("{room} entries") },
+        room,
         c[REUSED],
         if submit_room() { "on" } else { "off" },
+    );
+    if keep == Keep::Adapt || KEPT_BYTES.load(Relaxed) > 0 {
+        adapt_line(c[CUT_LIST], c[CUT_ALL], c[FITTED]);
+    }
+}
+
+/// With [`Keep::Adapt`] (diagnostics): the room kept now, against the budget
+/// of all lists (the RAM it holds), and per frame the tables the budgets
+/// kept smaller than their need and the title lists given a list that fits.
+#[cfg(feature = "diagnostics")]
+fn adapt_line(cut_list: f64, cut_all: f64, fitted: f64) {
+    tracing::info!(
+        "room kept by idle and recording host lists (VICTORY_DEFERRED_ROOM=adapt): {:.1} MB of {} MB (VICTORY_DEFERRED_ROOM_MB), \
+         at most {} KB a list (VICTORY_DEFERRED_ROOM_LIST_KB); per frame {cut_list:.1} tables kept smaller by a list's budget, \
+         {cut_all:.1} by all lists' budget, {fitted:.1} title lists given an idle list whose room fits their last recording",
+        KEPT_BYTES.load(Relaxed) as f64 / (1u64 << 20) as f64,
+        all_budget() >> 20,
+        list_budget() >> 10,
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::join_sorted_in_place;
+    use super::{DEFERRED_ROOM, Emptied, Emptier, FIT_LAST, Fit, Fits, Keep, best_fit, grant, keep_given};
+
+    #[test]
+    fn the_switch_reads_as_before_and_adapt() {
+        assert_eq!(keep_given(None), Keep::Anew);
+        assert_eq!(keep_given(Some("0")), Keep::Anew);
+        assert_eq!(keep_given(Some("x")), Keep::Anew);
+        assert_eq!(keep_given(Some("1")), Keep::Fixed(DEFERRED_ROOM));
+        assert_eq!(keep_given(Some(" 4096 ")), Keep::Fixed(4096));
+        assert_eq!(keep_given(Some("adapt")), Keep::Adapt);
+        assert_eq!(keep_given(Some("Adapt ")), Keep::Adapt);
+    }
+
+    #[test]
+    fn a_fit_keeps_the_largest_of_the_last_recordings() {
+        let mut fit = Fit::default();
+        // A big recording, then small ones: its room stays for FIT_LAST.
+        assert_eq!(fit.noted(4400, 8192), 4400 + 4400 / 8);
+        fit.left(4950);
+        for _ in 1..FIT_LAST {
+            assert_eq!(fit.noted(40, 4950), 4950);
+            fit.left(4950);
+        }
+        // The big one is the fifth recording back: gone.
+        assert_eq!(fit.noted(40, 4950), 45);
+        fit.left(45);
+        // Grown past the room it was left with: at least half of what it
+        // grew to, though it holds fewer now (emptied while it recorded).
+        assert_eq!(fit.noted(10, 1024), 513 + 513 / 8);
+    }
+
+    #[test]
+    fn budgets_cut_what_a_table_keeps() {
+        let mut left = 1000;
+        // Fits: kept whole.
+        assert_eq!(grant(10, 56, &mut left, u64::MAX), (10, 0));
+        assert_eq!(left, 440);
+        // The list's budget cuts it.
+        assert_eq!(grant(10, 56, &mut left, u64::MAX), (7, 1));
+        assert_eq!(left, 48);
+        // That of all lists cuts it.
+        let mut left = 1000;
+        assert_eq!(grant(10, 50, &mut left, 120), (2, 2));
+        assert_eq!(left, 900);
+        // Nothing left.
+        assert_eq!(grant(10, 50, &mut 0, 1 << 20), (0, 1));
+        // Zero-sized entries.
+        assert_eq!(grant(10, 0, &mut 5, 5), (5, 1));
+    }
+
+    #[test]
+    fn the_least_room_that_holds_the_recording_is_taken() {
+        assert_eq!(best_fit([].into_iter(), 10), None);
+        assert_eq!(best_fit([5, 8, 9].into_iter(), 10), None);
+        assert_eq!(best_fit([5000, 45, 4950, 60].into_iter(), 40), Some(1));
+        assert_eq!(best_fit([5000, 45, 4950, 60].into_iter(), 4400), Some(2));
+        // Of equals the later: the one taken next, as before.
+        assert_eq!(best_fit([60, 60, 10].into_iter(), 50), Some(1));
+    }
+
+    #[test]
+    fn adapt_keeps_a_big_tables_room_and_counts_it() {
+        let mut fits = Fits::default();
+        let mut steps: Vec<[u64; 7]> = Vec::new();
+        let mut small: Vec<u32> = Vec::new();
+        steps.extend((0..4400).map(|i| [i; 7]));
+        small.extend(0..10);
+        {
+            let mut room = Emptier::new(Keep::Adapt, &mut fits);
+            room.empty(&mut steps);
+            room.empty(&mut small);
+        }
+        assert!(steps.is_empty() && small.is_empty());
+        assert!(steps.capacity() >= 4400, "{}", steps.capacity());
+        assert_eq!(fits.steps_room(), steps.capacity());
+        assert_eq!(fits.charged, (steps.capacity() * 56 + small.capacity() * 4) as u64);
+        // The next recording of 4,400 steps grows nothing.
+        let had = steps.capacity();
+        steps.extend((0..4400).map(|i| [i; 7]));
+        assert_eq!(steps.capacity(), had);
+        // Fixed gives back what it held against all lists' budget.
+        let _ = Emptier::new(Keep::Fixed(16), &mut fits);
+        assert_eq!(fits.charged, 0);
+        assert_eq!(fits.steps_room(), 0);
+        let mut room = Emptier::new(Keep::Fixed(16), &mut fits);
+        room.empty(&mut steps);
+        assert_eq!(steps.capacity(), 16);
+        assert_eq!(steps.entries(), 0);
+    }
 
     /// As [`super::super::join_ranges`] did it, with a new list.
     fn joined_anew(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {

@@ -68,14 +68,13 @@ pub(super) struct Slots {
 }
 
 impl Slots {
-    /// Emptied as a new one is, its tables keeping room for `room` entries
+    /// Emptied as a new one is, its tables keeping the room `room` says
     /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
-    pub(super) fn emptied(&mut self, room: usize) {
-        use super::room::Emptied as _;
+    pub(super) fn emptied(&mut self, room: &mut super::room::Emptier) {
         let Slots { scratch, bound, kept } = self;
-        scratch.emptied(room);
-        bound.emptied(room);
-        kept.emptied(room);
+        room.empty(scratch);
+        room.empty(bound);
+        room.empty(kept);
     }
 
     /// The fill into `dst` has its own slot, which shows `scratch` (buffer,

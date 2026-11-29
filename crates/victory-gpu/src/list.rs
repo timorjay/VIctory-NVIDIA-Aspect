@@ -134,6 +134,11 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// The steps of the recording last submitted, with
+    /// `VICTORY_DEFERRED_ROOM=adapt` (else 0): its next host list is one
+    /// with room for them, if an idle one has it ([`fresh_list_for`]).
+    #[cfg(windows)]
+    wanted: usize,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -206,9 +211,10 @@ impl Detached {
 }
 
 /// A host list that has run and waits to be used again, the bytes of
-/// upload memory it keeps, and since when it waits (ms).
+/// upload memory it keeps, since when it waits (ms), and the steps it kept
+/// room for (`VICTORY_DEFERRED_ROOM=adapt`; else 0).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64, u64);
+struct Idle(crate::host::HostList, u64, u64, usize);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -305,10 +311,49 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    fresh_list_for(0)
+}
+
+/// What a title list's next host list should have room for, once `host`
+/// is submitted: its steps, with `VICTORY_DEFERRED_ROOM=adapt` (else 0).
+#[cfg(windows)]
+fn wanted(host: &crate::host::HostList) -> usize {
+    if crate::host::room::deferred_keep() == crate::host::room::Keep::Adapt { host.steps() } else { 0 }
+}
+
+/// The idle lists nearest the top that [`fresh_list_for`] looks at for one
+/// whose room fits: more than a frame's lists (about 103 in gameplay), so the
+/// one the big recording left is among them. tools/heap-churn, lists taken
+/// newest first: the big list's steps grew 2.7 times a round looking at 16,
+/// 1.2 at 32, 0.5 at 64 and never at 128 (its whole pool). About 13,000
+/// looks a frame, under the pool's lock.
+#[cfg(windows)]
+const FIT_LOOK: usize = 128;
+
+/// [`fresh_list`] for a title list whose last recording had `wanted` steps:
+/// with `VICTORY_DEFERRED_ROOM=adapt`, of the [`FIT_LOOK`] idle lists taken
+/// next, the one with the least room for steps that still holds them
+/// (`crate::host::room::best_fit`); else, or if none does, the next, as
+/// before. Lists are taken newest first and record whatever title list
+/// resets next, so without it the room a list kept for a big recording
+/// went, most times, to a small one, and the big one grew again.
+#[cfg(windows)]
+fn fresh_list_for(wanted: usize) -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
-        if let Some(Idle(_, bytes, _)) = &taken {
+        let len = idle.0.len();
+        let from = len.saturating_sub(FIT_LOOK);
+        let fit = (wanted > 0 && crate::host::room::deferred_keep() == crate::host::room::Keep::Adapt)
+            .then(|| crate::host::room::best_fit(idle.0[from..].iter().map(|i| i.3), wanted))
+            .flatten();
+        let taken = match fit {
+            Some(at) => {
+                crate::host::room::fitted();
+                Some(idle.0.remove(from + at))
+            }
+            None => idle.0.pop(),
+        };
+        if let Some(Idle(_, bytes, ..)) = &taken {
             idle.1 -= bytes;
         }
         taken
@@ -339,7 +384,14 @@ fn host_at_reset() -> bool {
 /// then has nothing to do), unless `VICTORY_PRISTINE_LISTS=0`.
 #[cfg(windows)]
 fn next_host() -> Option<crate::host::HostList> {
-    let fresh = fresh_list()?;
+    next_host_for(0)
+}
+
+/// [`next_host`] for a title list whose last recording had `wanted` steps
+/// ([`fresh_list_for`]).
+#[cfg(windows)]
+fn next_host_for(wanted: usize) -> Option<crate::host::HostList> {
+    let fresh = fresh_list_for(wanted)?;
     if pristine_lists() {
         fresh.leave_pristine();
     } else {
@@ -390,9 +442,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        let steps = host.steps_room();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
+            idle.0.push(Idle(host, bytes, crate::host::now_ms(), steps));
             idle.1 += bytes;
         }
     }
@@ -563,6 +616,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         };
         resubmitted(&host);
+        list.wanted = wanted(&host);
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -635,6 +689,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 continue;
             };
             resubmitted(&host);
+            (*list).wanted = wanted(&host);
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
@@ -772,6 +827,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        wanted: 0,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -834,7 +891,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // Its submission took its host list and left none
         // ([`host_at_reset`]): the one it records into from here.
         if list.host.is_none() && host_at_reset() && crate::host::host().is_some() {
-            list.host = next_host();
+            list.host = next_host_for(list.wanted);
         }
     }
     #[cfg(windows)]
