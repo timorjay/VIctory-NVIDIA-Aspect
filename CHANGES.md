@@ -59,8 +59,8 @@ PCs. No errors, device losses or warnings that only one build logs.
 - the title's page pool in committed slabs opened for the card (UMA).
 
 Every new switch is off by default. They are listed with their sources and in-game checks in
-[docs/cpu-switches.md](docs/cpu-switches.md) (sections 9 and 10). The steps for testing them are in
-[docs/CPU-WORK-HANDOFF.md](docs/CPU-WORK-HANDOFF.md).
+[docs/cpu-switches.md](docs/cpu-switches.md) (sections 9 and 10). How each was measured here, and which became
+defaults: "CPU-WORK, measured and merged" above.
 
 Two changes act without a switch being set:
 - `VICTORY_PLACED_WAITS` is on: with card steps, a copy at its place that waits for flights refuses the plan. `=0`
