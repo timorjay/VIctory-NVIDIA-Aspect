@@ -310,7 +310,7 @@ flipped by `VICTORY_AB`. Nothing here has run in the title.
 |---|---|---|---|---|---|
 | `VICTORY_DYN_BLOCKS` | off | yes | A recording thread takes 512 dynamic descriptor slots at once and hands its tables out of them; the heap's lock is taken once a block | the title's recording threads | line "dynamic descriptor slots per frame": "before a refusal" stays 0; no "no free slots" warning |
 | `VICTORY_REFRESH_MEMO` | off | yes | A thread remembers its last 64 refreshed ranges with the list's generation; a repeat skips the list's deferred lock | the title's recording threads | line "refreshes of host copies per frame" (its second count shows the most it could save, switch off too) |
-| `VICTORY_TABLE_COPY_ONE` | off | yes | A fresh table's descriptors written with one `CopyDescriptors`, same slots | the title's recording threads | `VICTORY_D3D12_DEBUG=1`: no new messages; captures |
+| `VICTORY_TABLE_COPY_ONE` | **on** (2026-11-29) | yes | A fresh table's descriptors written with one `CopyDescriptors`, same slots | the title's recording threads | `VICTORY_D3D12_DEBUG=1`: no new messages; captures |
 | `VICTORY_VIEW_STAMPS` | off | yes | Each recording thread keeps up to 4,096 views across recordings, copied only while their stamps hold | the title's recording threads | line "views kept across recordings per frame"; captures; RAM and VRAM flat over a long run |
 | `VICTORY_SHADOW_MEMO` | off | yes | A thread remembers 8 lookup answers by the range they serve, windows too; a hit takes no lock | the title's recording threads | line "host copies looked up per frame"; `VICTORY_REFRESH_CHECK=1` |
 | `VICTORY_SHADOW_RING` | off | yes | The last 64 changes to the buffers' map kept, so a remembered answer outlives changes that cannot alter it | same | same |
@@ -328,6 +328,35 @@ flipped by `VICTORY_AB`. Nothing here has run in the title.
 
 **New pages:** [spin-audit.md](spin-audit.md) (where our threads spin or poll, and the estimates);
 [lookup-watch-audit.md](lookup-watch-audit.md) (shadow lookups and write-watch askings by site).
+
+## 14. Measured on the PC: the sweep's first batch (2026-11-29)
+
+RTX 5070, Ryzen 7 7700, 31 GB, Windows 10 19044, Series S 1080p, warm cache, from a copy of the same save.
+`VICTORY_AB=23,...`, fitted against draws a frame from phase 8 on (phases over 115 % of the run's median frame left
+out). Values are ms of frame with the switch on. The plan and its log: [PERF-SWEEP-PLAN.md](PERF-SWEEP-PLAN.md).
+
+| Switch | Runs | Frame, ms | Outcome |
+|---|---|---|---|
+| `VICTORY_TABLE_COPY_ONE` | 600 s with `DYN_BLOCKS`, `REFRESH_MEMO`; 600 s with `REFRESH_MEMO` | -2.61 +- 0.53; -1.79 +- 1.22; CPU lower in both | **On by default** (`e28ff43`) |
+| `VICTORY_REFRESH_MEMO` | the same two; 900 s with `HEAP_LOOK_QUIET` | -2.62 +- 0.50; -0.01 +- 1.36; +1.00 +- 1.03 | Off: no consistent gain |
+| `VICTORY_DYN_BLOCKS` | 600 s, three switches | +1.06 +- 0.50 | Off |
+| `VICTORY_VIEW_STAMPS` | 600 s with `LIST_HOLDS`, `LISTED_KEEP` | +1.07 +- 0.61 | Off |
+| `VICTORY_LISTED_KEEP` | the same | +0.33 +- 0.66 | Off |
+| `VICTORY_LIST_HOLDS` | the same; two 900 s runs before the merge | +0.09 +- 0.61; -0.53 +- 0.44, -0.34 +- 0.54 | Off |
+| `VICTORY_BIND_DIRTY` | 600 s with `BIND_SCRATCH`, `SHADOW_MEMO` | +2.19 +- 0.81 | Off |
+| `VICTORY_BIND_SCRATCH` | the same | -3.45 +- 1.42 | Off: one run, entangled with the other two; re-run alone |
+| `VICTORY_SHADOW_MEMO` | the same | +3.24 +- 1.31 | Off |
+| `VICTORY_SHADOW_RING` | 600 s with `WATCH_RUN_TOLD`, `SPIN_LESS` | -2.41 +- 1.82 | Off: one run, wide |
+| `VICTORY_WATCH_RUN_TOLD` | the same | +2.62 +- 1.68 | Off |
+| `VICTORY_SPIN_LESS` | the same | **+13.72 +- 2.05** (the run's frame 57 ms against about 47) | Off: slows the frame heavily; find why before any work on it |
+| `VICTORY_HEAP_LOOK_QUIET` (new) | 600 s with `TEXTURE_HASH_EVERY`; 900 s with `REFRESH_MEMO` | -1.69 +- 0.94 (CPU -27 ms a frame); -0.42 +- 1.00 (CPU -11) | Off: leans faster, not clear |
+| `VICTORY_TEXTURE_HASH_EVERY` (64 against 8) | 600 s with `HEAP_LOOK_QUIET` | +0.86 +- 0.70 (CPU +38 +- 18 ms a frame) | 8 stays |
+
+Read once at start, compared by `ab.ps1` (300 s runs):
+- `VICTORY_CODE_TABLE_AFTER=1` (new, the constant table after the instructions, upstream #1880): -0.9 fps (-2.8 to
+  1.1, both pairs lower), the card's memory in use 8.8-9.2 GB against 8.35. Off.
+- The merge of `CPU-WORK-2` and `RAM-WORK` at their defaults (with `VICTORY_POOL_FULLEST` off) against `main` before
+  them: -0.3 fps (-1.7 to 1.1, 4 pairs), private memory -25 MB (-309 to 260), no new warning.
 
 ## Not done, or partial
 

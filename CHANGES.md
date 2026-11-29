@@ -8,6 +8,44 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## Performance sweep, first batch (2026-11-29)
+
+The first batch of the plan in [docs/PERF-SWEEP-PLAN.md](docs/PERF-SWEEP-PLAN.md), which takes the scored list of
+changes from upstream and five other forks in an order fitted to this PC. RTX 5070, Ryzen 7 7700, 31 GB, Windows 10
+19044, Series S 1080p, warm cache, from a copy of the same save. Every in-run figure: `VICTORY_AB=23`, fitted against
+draws a frame; all of them in [docs/cpu-switches.md](docs/cpu-switches.md) section 14.
+
+| Commit | Change | Measured here |
+|---|---|---|
+| `d530c6e`, `876693e` | Branches `CPU-WORK-2` and `RAM-WORK` merged, all their new switches off | Against `main` before them: -0.3 fps (-1.7 to 1.1), 4 pairs of 300 s |
+| `1574b73` | `VICTORY_POOL_FULLEST` off by default | `RAM-WORK` at its defaults held +287 MB (+111 to +462) at the start |
+| `e28ff43` | `VICTORY_TABLE_COPY_ONE` on: a fresh table's descriptors in one call | -2.61 +- 0.53 and -1.79 +- 1.22 ms of frame |
+| `5a79e11` | `v_mad_f32`/`v_mac_f32` round their product before the add (kais7654, fxceless #1920; via cxchhh) | Correctness; translator tests |
+| `41776b7` | LDS accesses past a program's allocation read 0 and drop writes (cxchhh) | Correctness; its test |
+| `e3112ab` | An empty or NaN ray-tracing box is a miss (fxceless/victory-fork #814; via edsuuu, cxchhh) | Correctness; BVH tests |
+| `c730a21` | `VICTORY_CODE_TABLE_AFTER=1`: constant table after the instructions (upstream #1880, #550), off | -0.9 fps, the card's memory 0.4-0.8 GB higher: off |
+| `f1f39cc` | `VICTORY_HEAP_LOOK_QUIET=1`: the heap buffer pass's own look leaves slots unwritten (upstream efc721780), off | -1.69 +- 0.94 and -0.42 +- 1.00 ms: leans faster, not clear |
+| `9b1fdd1` | `VICTORY_LISTED_AGAIN`: a diagnostic set on the recording threads only when asked | It cost the merge 0.5 fps at its defaults |
+
+- **Not taken:** `VICTORY_TEXTURE_HASH_EVERY=64` (+0.86 ms of frame, +38 ms of CPU a frame), `REFRESH_MEMO` (-2.62,
+  -0.01, +1.00 ms in three runs), and the other `CPU-WORK-2` switches measured (section 14).
+  - **`VICTORY_SPIN_LESS` slows the frame by 13.7 ms.** Find why before any work on it.
+- **Deferred:** item #43 (pipelines left out; picture risk, card time only), #25 (helps while driving; the test save
+  bakes 8 times a run), P1 (acts with the card full; this scene peaks at 8.6 of 11.2 GB).
+- **Does not apply here:** P8 and #27/#65 (no Streamline or Reflex in this tree).
+- **Where the frame is set now** (delays, 600 s):
+  - In the title's list closes (`VICTORY_PAD_CLOSE_US`): -0.45 +- 1.35 ms of frame. Before the batch the same delay
+    reached the frame 1:1.
+  - On the submitting thread (`VICTORY_PAD_US`): +3.72 ms of preparing gave +0.99 +- 1.14 ms of frame, about 27 %
+    (5 % before).
+
+  With the recording threads shorter, no one chain sets the frame.
+- **To check:** cxchhh keeps `VICTORY_WC_NO_BACK` off. With it on, far vehicles' and boats' paint, read
+  through the title's tint records, came out flat lime green. It is on here (CPU-WORK), and this test scene shows no
+  far traffic: look at a street or harbour with it on and off.
+- **Licences:** all eight repositories read are GPL-3.0, this one included. XCL went from GPL-2.0-only to
+  GPL-3.0-or-later on 2026-11-27 (06f90c1), so XCL code from then on may be taken, with credit.
+
 ## CPU-WORK-2, third round: recording threads, task queues, lookups, spinning (2026-11-29)
 
 Five packages (`Merge cpu7/CA` to `Merge cpu7/CE`):

@@ -380,9 +380,21 @@ Also in, off by default:
   `VICTORY_QUEUE_DUE_KNOWN`, `VICTORY_REFRESH_SCRATCH`, `VICTORY_TEXTURE_IN_PLACE_READ`,
   `VICTORY_RESET_ASIDE` (each `=0` turns it off) and `VICTORY_HELPER_CPUS=auto` (`=0`: off). The rest are
   off by default. Every switch, what it measured here and what each needs checked: [cpu-switches.md](cpu-switches.md).
+- Branches `CPU-WORK-2` and `RAM-WORK` (merged 2026-11-29) add about 60 more, all off by default but
+  `VICTORY_TABLE_COPY_ONE` (on since the first batch of the performance sweep: a fresh table's descriptors in one
+  call, -1.8 to -2.6 ms of frame here). `RAM-WORK`'s `VICTORY_POOL_FULLEST` is off here (`=1` turns it on): at
+  its defaults the branch held 287 MB more at the start. Measured here: [cpu-switches.md](cpu-switches.md) section 14.
+- `VICTORY_CODE_TABLE_AFTER=1`: a program's constant table starts after its instructions (upstream #1880, #550;
+  in the shader cache's key). Off: here it cost 0.9 fps and the card held more memory.
+- `VICTORY_HEAP_LOOK_QUIET=1`: the heap's buffer-view pass does not mark the slots its own look made again as
+  written (upstream efc721780). Leans faster here, not clear.
+- `VICTORY_LIST_HOLDS=1`: the host list holds what its tables' listed views show, not their slots.
+  `VICTORY_LISTED_AGAIN=1` (diagnostics): counts views a thread made again in a frame (costly).
+  `VICTORY_DEFERRED_POOL` (on; `=0` off): a reset host list's emptied sets go to a pool for the next recording.
 - `VICTORY_PAD_US=<us>` (diagnostics builds): a deliberate delay at the end of
   each submission's preparing, to measure how much of the submitting thread's
-  time reaches the frame. Never for play.
+  time reaches the frame. `VICTORY_PAD_CLOSE_US=<us>` does the same in the
+  title's list closes (its recording threads). Never for play.
 - `VICTORY_MEMORY_COPY_STEP=1`: `CopyMemoryToMemoryX` is deferred as a buffer
   copy. Within the noise here.
 - `VICTORY_NAN_SCRUB=3`: as 1, but an infinity becomes the largest finite
