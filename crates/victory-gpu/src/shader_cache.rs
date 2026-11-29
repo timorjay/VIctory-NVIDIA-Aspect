@@ -227,7 +227,9 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+    // The key's input is the build, then the container: hashed in two
+    // parts, put together only if it has to be translated.
+    let input: [&[u8]; 2] = [&build[..], container];
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
@@ -239,7 +241,7 @@ fn cached(
         // and every draw with it was dropped for the whole run. It is
         // translated without the cache then (a translation that fails fails
         // the same way again, and that error is the shader's).
-        let path = match cache.get_or_convert(&converter, &input) {
+        let path = match cache.get_or_convert_parts(&converter, &input) {
             Ok(path) => path,
             Err(e) => {
                 let translated = (converter.translate)(container);
