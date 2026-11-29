@@ -3637,6 +3637,101 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Whether [`Shadow::take`] compares title memory with the CPU's side and
+/// writes what differs in one pass, 32 bytes at a time
+/// ([`word_runs_and_update`]; `VICTORY_SHADOW_FUSED_UPDATE=1`, off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+/// Off: [`dword_runs`] finds the runs byte by byte and each is copied after
+/// it. The same runs and the same bytes either way (the test in
+/// `merge_tests`). trustno1-coder/VIctory-NVIDIA#1637 (Bazovsky): about
+/// 80,000 runs and as many small copies a frame gone, part of 2.6 ms less on
+/// the submitting thread with the PR's other two changes.
+fn shadow_fused_update() -> bool {
+    crate::asked!("VICTORY_SHADOW_FUSED_UPDATE")
+}
+
+/// [`dword_runs`] (no gap) of `held` against `title`, with each run written
+/// from `title` into `held` as it is found: one pass over both, no copy a
+/// run. `before` is called once, before the first byte is written, if
+/// anything is (so that what has to go before a write, goes before it).
+/// The runs are those of `dword_runs(at, held, title, 0)` and `held` ends
+/// as `title`'s bytes in them, whichever way it is done.
+fn word_runs_and_update(at: usize, held: &mut [u8], title: &[u8], before: impl FnMut()) -> Vec<(usize, usize)> {
+    let mut before = before;
+    #[cfg(target_arch = "x86_64")]
+    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_and_update_avx2(held, title, &mut before) };
+    }
+    let runs = dword_runs(at, held, title, 0);
+    if !runs.is_empty() {
+        before();
+    }
+    for &(a, len) in &runs {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+    }
+    runs
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_and_update_avx2(held: &mut [u8], title: &[u8], before: &mut impl FnMut()) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    };
+    let mut first_write = true;
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let (tv, hv) = unsafe {
+                (_mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast()), _mm256_loadu_si256(held.as_ptr().add(i + 32 * k).cast()))
+            };
+            let m = !_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(tv, hv))) as u8;
+            if m != 0 {
+                if first_write {
+                    first_write = false;
+                    before();
+                }
+                // The dwords that are the same in both are stored as they
+                // are: all 32 bytes go, in one store.
+                // SAFETY: as above; `held` is the caller's alone.
+                unsafe { _mm256_storeu_si256(held.as_mut_ptr().add(i + 32 * k).cast(), tv) };
+            }
+            differ |= u64::from(m) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            if first_write {
+                first_write = false;
+                before();
+            }
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -3726,7 +3821,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_and_update};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -3919,6 +4014,69 @@ mod merge_tests {
                 }
             }
             assert_eq!(word_runs(0x1000, &now, &was), dword_runs(0x1000, &now, &was, 0), "round {round}");
+        }
+    }
+
+    /// One pass that compares and writes finds the runs of `dword_runs` and
+    /// leaves the bytes of copying each, with `before` called once before
+    /// any write and not at all when nothing differs: by 256 bytes and in
+    /// the tail after them, at a start that is not whole words, and over
+    /// lengths that are not.
+    #[test]
+    fn word_runs_and_update_are_dword_runs_and_their_copies() {
+        let mut seed = 19u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let check = |at: usize, held: &[u8], title: &[u8], what: &str| {
+            let runs = dword_runs(at, held, title, 0);
+            let mut copied = held.to_vec();
+            for &(a, len) in &runs {
+                copied[a..a + len].copy_from_slice(&title[a..a + len]);
+            }
+            let mut got = held.to_vec();
+            let mut calls = 0;
+            let got_runs = word_runs_and_update(at, &mut got, title, || calls += 1);
+            assert_eq!(got_runs, runs, "runs ({what})");
+            assert_eq!(got, copied, "bytes ({what})");
+            assert_eq!(got, title, "all of it ({what})");
+            assert_eq!(calls, usize::from(!runs.is_empty()), "before ({what})");
+        };
+        for round in 0..300 {
+            let n = 4 * (random() as usize % 1100);
+            let held: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut title = held.clone();
+            for _ in 0..random() % 200 {
+                if n == 0 {
+                    break;
+                }
+                let at = random() as usize % n;
+                let len = (random() as usize % 40).min(n - at);
+                for b in &mut title[at..at + len] {
+                    *b = random() as u8;
+                }
+            }
+            check(0x1000, &held, &title, &format!("round {round}"));
+            // Only the tail after the last 256 bytes differs.
+            let mut tail = held.clone();
+            if n % 256 != 0 {
+                tail[n - 1] ^= 0x80;
+            }
+            check(0x1000, &held, &tail, &format!("tail of round {round}"));
+        }
+        // The other way: a start or a length that is not whole words.
+        for &(at, n) in &[(0x1001, 0), (0x1001, 1), (0x1001, 19), (0x1003, 275), (0x1000, 37), (0x1002, 1030)] {
+            let held: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let title: Vec<u8> = held.iter().enumerate().map(|(i, &b)| if i % 3 == 0 { b ^ 0x5a } else { b }).collect();
+            check(at, &held, &title, &format!("at {at:#x}, {n} bytes"));
+        }
+        // All 64 words of a block differ (the loop's last run), and none.
+        for n in [0usize, 4, 252, 256, 512, 772, 4096] {
+            let held: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let all: Vec<u8> = held.iter().map(|&b| b ^ 0xff).collect();
+            check(0x1000, &held, &all, &format!("all of {n}"));
+            check(0x1000, &held, &held, &format!("none of {n}"));
         }
     }
 
@@ -5908,6 +6066,7 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let fused_update = shadow_fused_update();
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -5922,14 +6081,25 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                if !runs.is_empty() {
-                    self.card_fused_drop(at - start, at - start + n);
-                }
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
-                }
+                let runs = if whole || !fused_update {
+                    let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                    if !runs.is_empty() {
+                        self.card_fused_drop(at - start, at - start + n);
+                    }
+                    for &(a, len) in &runs {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    runs
+                } else {
+                    // (The notes over the page go before its first byte is
+                    // written, as above.)
+                    let runs = word_runs_and_update(at, held, title, || self.card_fused_drop(at - start, at - start + n));
+                    for &(a, len) in &runs {
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    runs
+                };
                 // (Not of a copy whose card side the CPU writes, [`rebar`]: its
                 // runs mostly do not go up.)
                 if !runs.is_empty() && crate::host::send_fused() && self.bar.is_null() {
