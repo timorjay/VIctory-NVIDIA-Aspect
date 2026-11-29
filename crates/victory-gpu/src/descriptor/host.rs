@@ -3315,9 +3315,29 @@ impl HostHeap {
             let views = views.as_mut()?;
             if views.recording != recording {
                 views.recording = recording;
+                // (Every view the thread made lately, not just its last
+                // recording's: a thread records several lists a frame. Costly
+                // on the threads the frame waits for: only when asked.)
+                #[cfg(feature = "diagnostics")]
+                if listed_repeats() {
+                    let made = std::mem::take(&mut views.made);
+                    if views.last.len() > 200_000 {
+                        views.last.clear();
+                    }
+                    views.last.extend(made.into_iter().map(|(w, m)| {
+                        let shown = m.kept.as_ref().map_or(0, |k| windows::core::Interface::as_raw(k) as usize);
+                        (w, (m.view, shown))
+                    }));
+                }
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            #[cfg(feature = "diagnostics")]
+            LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if views.made.contains_key(&words) {
+                LISTED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
@@ -3327,6 +3347,20 @@ impl HostHeap {
                 }
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                #[cfg(feature = "diagnostics")]
+                {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    LISTED[2].fetch_add(1, Relaxed);
+                    if listed_repeats()
+                        && let Some((was, shown)) = views.last.get(&words)
+                        && *was == view
+                    {
+                        LISTED[3].fetch_add(1, Relaxed);
+                        if *shown == kept.as_ref().map_or(0, |k| windows::core::Interface::as_raw(k) as usize) {
+                            LISTED[4].fetch_add(1, Relaxed);
+                        }
+                    }
+                }
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -6886,7 +6920,28 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Diagnostics: what the thread's last recording made, by record: the
+    /// view and the host resource it showed ([`LISTED`]'s repeats).
+    #[cfg(feature = "diagnostics")]
+    last: std::collections::HashMap<[u32; 3], (View, usize), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
+
+/// Diagnostics: whether [`LISTED`] counts the views a thread made again as it
+/// made them before (`VICTORY_LISTED_REPEATS=1`; it keeps a map of every view
+/// the thread made lately, which costs the recording threads time).
+#[cfg(feature = "diagnostics")]
+fn listed_repeats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LISTED_REPEATS"))
+}
+
+/// Diagnostics, since the last frame line: [`HostHeap::make_listed`]'s
+/// looks, those answered by the recording's own view, views made, and of
+/// those the ones the thread's last recording made from the same record as
+/// the same view, and of those showing the same host resource (what a cache
+/// across recordings could keep).
+#[cfg(feature = "diagnostics")]
+pub(crate) static LISTED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 impl ListViews {
     const SLOTS: u32 = 8192;
@@ -6905,7 +6960,15 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                heap,
+                step,
+                start,
+                made: Default::default(),
+                #[cfg(feature = "diagnostics")]
+                last: Default::default(),
+            })
         }
     }
 

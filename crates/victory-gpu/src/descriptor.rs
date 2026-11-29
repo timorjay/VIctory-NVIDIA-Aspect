@@ -768,6 +768,20 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    #[cfg(feature = "diagnostics")]
+    {
+        let l = [0, 1, 2, 3, 4].map(|i| host::LISTED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+        if l[0] > 0.0 {
+            tracing::info!(
+                "views of lists' tables per frame: {:.0} looks, {:.0} answered within the recording, {:.0} made; of those {:.0} the                  thread's last recording made from the same record as the same view, {:.0} of them showing the same host resource",
+                l[0],
+                l[1],
+                l[2],
+                l[3],
+                l[4]
+            );
+        }
+    }
     if twins > 0 {
         tracing::info!(
             "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
