@@ -8,6 +8,23 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## CPU-WORK-2, third round: recording threads, task queues, lookups, spinning (2026-11-29)
+
+Five packages (`Merge cpu7/CA` to `Merge cpu7/CE`):
+- **Recording threads:** dynamic descriptor slots in blocks a thread (`DYN_BLOCKS`), repeated refreshes skipped by a
+  memo exact to the list's generation (`REFRESH_MEMO`), a fresh table written in one call (`TABLE_COPY_ONE`), and
+  views kept across recordings while their stamps hold (`VIEW_STAMPS`).
+- **Lookups and the write watch:** lookups remembered by the range they serve (`SHADOW_MEMO`, `SHADOW_RING`); our own
+  copy steps no longer end the submission's asking (`WATCH_RUN_TOLD`). Audit: `docs/lookup-watch-audit.md`.
+- **Task queues:** async calls sharded (`XASYNC_SHARDS`), one timer thread for delayed callbacks (`XTASK_TIMER`),
+  monitors shared (`XTASK_MONITORS_ARC`), the process queue without its lock (`XTASK_LEAN`).
+- **Our threads' spinning:** learnt spins then parks, fewer card-awake sends (`SPIN_LESS`, `SPIN_US`), and GameInput's
+  poll interval (`INPUT_POLL_MS`). Audit: `docs/spin-audit.md`.
+- **A fix:** the `ASK_WANTED` thread stops waking every 2 ms once `VICTORY_AB` switches it off.
+
+Every switch is off and can be flipped by `VICTORY_AB`; each has a frame line. **None was run in the title.**
+Warnings and clippy keep `main`'s counts. Switches are in `docs/cpu-switches.md` section 13.
+
 ## CPU-WORK-2, second round: the calls the title's threads make (2026-11-29)
 
 Five packages (`Merge cpu6/BA` to `Merge cpu6/BE`) that cut what the title's own threads pay inside our calls:

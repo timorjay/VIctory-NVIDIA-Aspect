@@ -8,9 +8,9 @@ saving there reaches the frame; the title's own threads are nearly as long. So t
 - letting the two chains overlap.
 
 **State:** `CPU-WORK-2` is `CPU-WORK` (504d059), plus six packages (AA to AF), plus `main` at 5ce2ca0 (the measured
-merge), plus a second round of five packages (BA to BE) aimed at the calls the title's threads make. `main`'s eight
-defaults are in force here. Everything new is off by default. [cpu-switches.md](cpu-switches.md) sections 11 and 12
-list every switch.
+merge), plus a second round of five packages (BA to BE) aimed at the calls the title's threads make, plus a third (CA to
+CE) on the recording threads, task queues, lookups and our own spinning. `main`'s eight defaults are in force here.
+Everything new is off by default. [cpu-switches.md](cpu-switches.md) sections 11 to 13 list every switch.
 
 **Checked here, not in the title:**
 - the Windows-target type-check, with and without diagnostics and tests: warnings 14 / 7 / 8, as before;
@@ -77,6 +77,45 @@ into the batched re-guard. Warnings 14 / 7 / 8, clippy 25 (one needless borrow f
 Linux tests pass. Each package also ran its pure logic on Linux: BA's slot handshake (200,000 rounds), BB's
 placeholder book (199 random sequences, never more calls), BD's bit protocol (1,000,000 interleavings).
 
+## Third round: recording threads, task queues, lookups, spinning
+
+Five packages (`Merge cpu7/CA` to `Merge cpu7/CE`).
+
+| Package | Switches | What it cuts | Thread |
+|---|---|---|---|
+| CA | `DYN_BLOCKS`, `REFRESH_MEMO`, `TABLE_COPY_ONE` | The heap's lock for each fresh table; the deferred lock for a range already refreshed; one or two driver calls a slot | the title's recording threads |
+| CB | `VIEW_STAMPS` | Views made again when a thread comes back to a recording (`buffer_srv`, `make_listed`: 14 % of those threads' samples) | the title's recording threads |
+| CC | `XASYNC_SHARDS`, `XTASK_TIMER`, `XTASK_MONITORS_ARC`, `XTASK_LEAN` | The process-wide async lock; a thread started per delayed callback; the monitor list copied per submit; the process queue's lock | the title's threads |
+| CD | `SPIN_LESS`, `SPIN_US`, `INPUT_POLL_MS` | Our threads' spins and polls: the guards' lock, mapping-change waits, card-awake sends, GameInput's poll | total CPU |
+| CE | `SHADOW_MEMO`, `SHADOW_RING`, `WATCH_RUN_TOLD` | Lookups the old memo missed (ring-advancing views, asks outside buffers); kernel askings repeated after one of our own copy steps | the title's recording and submitting threads |
+
+**Findings of this round:**
+- **Our threads mostly sleep** ([spin-audit.md](spin-audit.md)). The real spinners are the guards' lock (spins up to
+  200 µs, estimated 1-5 ms a frame), mapping-change waits, the card-awake thread (about 500 sends a second) and
+  GameInput's poll (about 244 key reads, 125 times a second). The XMA decoder's 2 ms wake is left: a longer park risks
+  gaps in the sound.
+- **The old lookup memo** matched only the exact address and length, and every thread's was wiped whenever any
+  buffer was made or released. Asks outside buffers were never remembered: two shared locks and a 64-entry walk that
+  finds nothing, each time ([lookup-watch-audit.md](lookup-watch-audit.md)).
+- **Much of the write-watch cost was already cut** by earlier rounds (`ASK_ONCE`, `PLACEHOLDER_LIST`, `WATCH_HOT`,
+  `WATCH_RESERVATION`, `ASK_SHARED`). What was left exact is our own `CopyMemoryToMemoryX` fallback step ending the
+  submission's asking, 49-50 times a frame in VIctory-lap's count.
+- **A view kept across recordings is exact** only with a stamp every change of its sources moves: a copy replaced,
+  grown, evicted or remade (its serial), a window made or let go, copies of views' own bytes let go, and the first
+  level a texture view may show. CB adds the missing counters; a texture with no host copy before its make stays on
+  the old path.
+
+**Checked here:** two conflicts, both resolved by keeping both sides. CB against CE in `shadow.rs`: both added
+change counters to the map of windows, and every place that adds or removes a window moves both. CA against CB in
+`split_line`; in `make_listed` CB writes the thread's own slots and CA gathers from them into the table, so they
+compose. Warnings 14 / 7 / 8, clippy 25, the policy pass. The agents' Linux scratch runs:
+- CA: 8 threads with the switch flipped while running, no slot handed out twice, about 66,000 refusals each with no
+  run left;
+- CB: a model of the stamp protocol;
+- CC: the task-queue tests 40 of 40 with all switches on and off;
+- CD: 200,000 learnt waits and the parking protocol with no lost wake;
+- CE: random nested buffer maps, every remembered answer equal to a fresh walk.
+
 ## Suggested order in the title
 
 Use the baseline of [testing.md](testing.md), 600 s runs, three switches at most per `VICTORY_AB`, fitted against
@@ -113,7 +152,18 @@ draws a frame.
      loads, then `VICTORY_MAP_LOOKUPS` with `VICTORY_SOFT_VIEWS=copies`.
 
    Check the debug output for access violations nobody handled, and that no file read is cut short.
-9. **The flaky test:** the watch module's tests 100 times on Windows. The fix should bring failures to 0.
+9. **The third round:**
+   - first read the new lines with everything off: if a line's counts are near 0, its switches cannot matter here;
+   - `VICTORY_AB=23,VICTORY_DYN_BLOCKS,VICTORY_REFRESH_MEMO,VICTORY_TABLE_COPY_ONE` with captures, then once with
+     `VICTORY_D3D12_DEBUG=1`;
+   - `VICTORY_AB=23,VICTORY_VIEW_STAMPS`, and once with `VICTORY_LEVELS_ON_DEMAND=1`;
+   - `VICTORY_AB=23,VICTORY_SHADOW_MEMO,VICTORY_SHADOW_RING`, then `VICTORY_AB=23,VICTORY_WATCH_RUN_TOLD`, both with
+     `VICTORY_REFRESH_CHECK=1`;
+   - `VICTORY_AB=23,VICTORY_XASYNC_SHARDS,VICTORY_XTASK_TIMER,VICTORY_XTASK_MONITORS_ARC`, then `VICTORY_XTASK_LEAN`;
+     saves, sign-in and exit must still work;
+   - `VICTORY_AB=23,VICTORY_SPIN_LESS`, then with `VICTORY_SPIN_LESS=1` `VICTORY_AB=23,VICTORY_SPIN_LESS,VICTORY_SPIN_US`:
+     total CPU should fall and frame time must not rise.
+10. **The flaky test:** the watch module's tests 100 times on Windows. The fix should bring failures to 0.
 
 ## Profiler unwind: what the fix in `stacks.rs` must guarantee
 
@@ -147,14 +197,16 @@ This review was written against the description, since the fix was not on GitHub
 ## Merging
 
 `CPU-WORK-2` contains `main` at 5ce2ca0, so it merges into `main` as a fast-forward if `main` has not moved. Each
-package is a merge commit (`Merge cpu5/AA` to `Merge cpu5/AF`, `Merge cpu6/BA` to `Merge cpu6/BE`) with its own
-commits under it, so one can be taken alone with `git cherry-pick -m 1 <merge>`. BD's merge holds the resolution
-against BA in `watch.rs`: take BA before BD.
+package is a merge commit (`Merge cpu5/AA` to `Merge cpu5/AF`, `Merge cpu6/BA` to `Merge cpu6/BE`, `Merge cpu7/CA` to
+`Merge cpu7/CE`) with its own commits under it, so one can be taken alone with `git cherry-pick -m 1 <merge>`. BD's merge holds the resolution
+against BA in `watch.rs`: take BA before BD. Likewise take CE before CB (`shadow.rs`).
 
 ## Credit
 
 - **Direction 1:** VIctory-lap (ReZOnGithub, commits c403372 and 3dc581c) for `ask_wanted` and the warming thread.
 - **Second round:** Xenia's `shared_memory.cc` (`MemoryInvalidationCallback`) for opening neighbours at a write
   fault; DXVK's dirty flags and vkd3d-proton's per-bind-point root parameter tracking for `BIND_DIRTY`.
+- **Third round:** glibc's adaptive mutex for `SPIN_LESS`'s learnt spin; VIctory-lap's count of
+  `CopyMemoryToMemoryX` fallback steps for `WATCH_RUN_TOLD`.
 - **Direction 2:** the RAM pass's capped texture tables (979b7be) for `DEFERRED_ROOM`'s pattern.
 - **The directions themselves** come from the results page above.
