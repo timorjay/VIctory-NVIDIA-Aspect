@@ -365,6 +365,11 @@ pub fn XTaskQueueCloseHandle(handle: *const Queue) {
 /// or none can come: the queue was terminated (which ends a wait under way,
 /// as a dispatcher thread's loop expects).
 pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> bool {
+    crate::pad::here("XTaskQueueDispatch");
+    if timeout_ms == 0 && !handle.is_null() && fast_wait() {
+        // SAFETY: a handle we returned, which the title holds across its call.
+        return dispatch_now(unsafe { &*handle }, port);
+    }
     let Some(queue) = queue(handle) else {
         return false;
     };
@@ -375,6 +380,42 @@ pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> b
         return false;
     }
     match port.take(timeout_ms, || queue.terminated.load(Ordering::Acquire)) {
+        Some(task) => {
+            task.run(false);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether a dispatch with no time to wait takes the shorter way
+/// (`VICTORY_HLE_FAST_WAIT=1`; off unless asked for; `VICTORY_AB` can flip
+/// it): [`dispatch_now`]. A title's frame loop calls `XTaskQueueDispatch`
+/// with a timeout of 0 for each of its manual queues' ports, once a frame or
+/// more, and most of the time nothing waits there.
+fn fast_wait() -> bool {
+    crate::fast::asked!("VICTORY_HLE_FAST_WAIT")
+}
+
+/// [`XTaskQueueDispatch`] with a timeout of 0, as it was but shorter: what
+/// `Port::take` does then is take the lock and the first task, if any;
+/// `Condvar::wait_timeout_while` read the clock first, and might call the
+/// system's wait for a time of zero when the clock had not moved. And the
+/// queue is the title's handle, borrowed for the call, not a new reference
+/// (an atomic add and subtract on the queue's count, shared by every thread
+/// that dispatches it). The ending of a terminated queue changes nothing
+/// here: a wait of no time ends either way.
+fn dispatch_now(queue: &Queue, port: u32) -> bool {
+    let Some(port) = queue.ports.get(port as usize) else {
+        return false;
+    };
+    if port.mode != Mode::Manual {
+        return false;
+    }
+    crate::fast::taken(crate::fast::Fast::Dispatch);
+    // (The lock is let go before the callback runs, as `take` does.)
+    let task = lock(&port.tasks).pop_front();
+    match task {
         Some(task) => {
             task.run(false);
             true
@@ -705,6 +746,7 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
 }
 
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
+    crate::pad::here("XAsyncGetStatus");
     if block.is_null() {
         return E_INVALIDARG;
     }
@@ -1148,6 +1190,32 @@ mod tests {
         assert_eq!(RAN.load(Ordering::SeqCst), 5);
         assert!(!slot::<Dispatch>(0x80)(this, q, COMPLETION, 0));
         slot::<Close>(0x88)(this, q);
+    }
+
+    /// The shorter dispatch with no time to wait (`VICTORY_HLE_FAST_WAIT`)
+    /// runs what a manual port holds, one a call, as the longer one does.
+    #[test]
+    fn a_dispatch_with_no_wait_takes_what_is_there() {
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn note(context: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            SEEN.fetch_add(context as u32, Ordering::SeqCst);
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 1, &mut q), S_OK);
+        for n in [1, 10] {
+            assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, n as *mut c_void, Some(note)), S_OK);
+        }
+        // SAFETY: the handle just made, held below.
+        let queue = unsafe { &*q };
+        assert!(!dispatch_now(queue, COMPLETION), "a port that is not manual runs nothing");
+        assert!(!dispatch_now(queue, 7), "no such port");
+        assert!(dispatch_now(queue, WORK));
+        assert_eq!(SEEN.load(Ordering::SeqCst), 1);
+        assert!(dispatch_now(queue, WORK));
+        assert_eq!(SEEN.load(Ordering::SeqCst), 11);
+        assert!(!dispatch_now(queue, WORK), "nothing is left");
+        XTaskQueueCloseHandle(q);
     }
 
     /// A provider that schedules its work and returns a u64 result.

@@ -1344,6 +1344,7 @@ impl Status {
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+    crate::pad::here("DStorageEnqueueRequest");
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
@@ -1431,6 +1432,7 @@ fn queue(this: QueueRef, command: Command) {
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
+    crate::pad::here("DStorageSubmit");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {

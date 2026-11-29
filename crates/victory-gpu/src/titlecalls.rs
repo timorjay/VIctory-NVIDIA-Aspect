@@ -1,0 +1,141 @@
+//! Diagnostics of what runs on the title's own threads: deliberate delays
+//! there, and the cheaper paths of the runtime's calls (victory-hle,
+//! `docs/hle-hot-calls.md`) taken. Never for play.
+//!
+//! Why (round 5 of the CPU work): a delay of 3.41 ms a frame on the thread
+//! that prepares our submissions (`VICTORY_PAD_US`) made the frame 0.99 ms
+//! longer. About 30% of a saving there reaches the frame; another chain is
+//! nearly as long, most likely the title's own threads. These delays put the
+//! same question to those threads:
+//! - `VICTORY_PAD_TITLE_SUBMIT_US=<us>`: a spin on the title's thread as its
+//!   `ExecuteCommandLists` begins, before any work of ours ([`title_submit`]).
+//!   With submissions prepared by a thread of ours (`VICTORY_ASYNC_SUBMIT`),
+//!   our work is on another thread and the spin is the title's alone;
+//!   without, the thread is both the title's and ours, as `VICTORY_PAD_US` is.
+//! - `VICTORY_PAD_HLE=<function>:<us>` (victory-hle `pad`): a spin inside one
+//!   named function the title calls, ours or the host's.
+//!
+//! Both: with `VICTORY_AB` naming the variable, the delay asked for (100 us
+//! if none is given) and none, phase by phase, as `VICTORY_PAD_US`. Logged
+//! every frame-rate line, in ms a frame, with the calls they were in.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Spins for `us` microseconds; the nanoseconds it took.
+pub fn spin(us: u64) -> u64 {
+    let began = std::time::Instant::now();
+    while (began.elapsed().as_micros() as u64) < us {
+        std::hint::spin_loop();
+    }
+    began.elapsed().as_nanos() as u64
+}
+
+/// Since the last line: nanoseconds and calls padded in the title's
+/// `ExecuteCommandLists`, and in the function `VICTORY_PAD_HLE` names.
+static PADDED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The cheaper paths of the runtime's calls (victory-hle) taken since the
+/// last line, by [`Fast`].
+static FAST: [AtomicU64; FAST_KINDS] = [const { AtomicU64::new(0) }; FAST_KINDS];
+
+/// Which of the runtime's cheaper paths was taken (victory-hle, each behind
+/// its own switch).
+#[derive(Clone, Copy, Debug)]
+pub enum Fast {
+    /// `XTaskQueueDispatch` with no time to wait, without the clock or the
+    /// condition variable (`VICTORY_HLE_FAST_WAIT`).
+    Dispatch,
+    /// `SetThreadPriority` on the calling thread with the priority it was
+    /// given last, not asked of the system again (`VICTORY_HLE_FAST_THREAD`).
+    Priority,
+}
+
+const FAST_KINDS: usize = 2;
+
+/// Counts a cheaper path taken.
+pub fn fast(kind: Fast) {
+    FAST[kind as usize].fetch_add(1, Relaxed);
+}
+
+/// The function `VICTORY_PAD_HLE` names, said by victory-hle, for the line.
+static HLE_NAMED: OnceLock<&'static str> = OnceLock::new();
+
+/// victory-hle: `VICTORY_PAD_HLE` names `name`.
+pub fn hle_pad_named(name: &'static str) {
+    let _ = HLE_NAMED.set(name);
+}
+
+/// victory-hle: `ns` were spun in the function `VICTORY_PAD_HLE` names.
+pub fn hle_padded(ns: u64) {
+    PADDED[2].fetch_add(ns, Relaxed);
+    PADDED[3].fetch_add(1, Relaxed);
+}
+
+/// What `VICTORY_PAD_TITLE_SUBMIT_US` asks for: its value (0, the default),
+/// or, with `VICTORY_AB` naming it, 100 or its value, and 0.
+fn submit_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("VICTORY_PAD_TITLE_SUBMIT_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    match crate::ab::pick("VICTORY_PAD_TITLE_SUBMIT_US") {
+        Some(true) if us == 0 => 100,
+        Some(true) => us,
+        Some(false) => 0,
+        None => us,
+    }
+}
+
+/// Whether either delay was asked for at all (else no line).
+fn asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var_os("VICTORY_PAD_TITLE_SUBMIT_US").is_some() || crate::ab::bit("VICTORY_PAD_TITLE_SUBMIT_US").is_some()
+    }) || HLE_NAMED.get().is_some()
+}
+
+/// The title's `ExecuteCommandLists` begins on its thread: the delay
+/// `VICTORY_PAD_TITLE_SUBMIT_US` asks for, before any work of ours.
+pub(crate) fn title_submit() {
+    let us = submit_us();
+    if us == 0 {
+        return;
+    }
+    let _pad = crate::timeline::span("the title's submit: a delay asked for (VICTORY_PAD_TITLE_SUBMIT_US)");
+    PADDED[0].fetch_add(spin(us), Relaxed);
+    PADDED[1].fetch_add(1, Relaxed);
+}
+
+/// The frame-rate line's part about the title's threads: the delays and the
+/// cheaper paths taken, per frame; nothing while none was asked for or taken.
+pub(crate) fn line(frames: f64) {
+    let p: Vec<u64> = PADDED.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let f: Vec<u64> = FAST.iter().map(|n| n.swap(0, Relaxed)).collect();
+    if !asked() && f.iter().all(|&n| n == 0) {
+        return;
+    }
+    let frames = frames.max(1e-9);
+    tracing::info!(
+        "the title's threads per frame: {:.2} ms of delay asked for in {:.1} of its ExecuteCommandLists (VICTORY_PAD_TITLE_SUBMIT_US {} us), \
+         {:.2} ms in {:.1} calls of {} (VICTORY_PAD_HLE); cheaper runtime calls: {:.1} dispatches with no wait (VICTORY_HLE_FAST_WAIT), \
+         {:.1} thread priorities left as they were (VICTORY_HLE_FAST_THREAD)",
+        p[0] as f64 / 1e6 / frames,
+        p[1] as f64 / frames,
+        submit_us(),
+        p[2] as f64 / 1e6 / frames,
+        p[3] as f64 / frames,
+        HLE_NAMED.get().copied().unwrap_or("nothing"),
+        f[0] as f64 / frames,
+        f[1] as f64 / frames,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spin_lasts_at_least_what_was_asked() {
+        assert!(spin(200) >= 200_000);
+        assert!(spin(0) < 1_000_000);
+    }
+}

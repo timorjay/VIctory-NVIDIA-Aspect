@@ -109,6 +109,9 @@ mod texture;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
+// Delays on the title's threads and its cheaper runtime calls, counted (VICTORY_PAD_TITLE_SUBMIT_US, VICTORY_PAD_HLE).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod titlecalls;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
@@ -131,6 +134,20 @@ pub use cores::title_affinity;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
+}
+
+/// The number of `switch` among those `VICTORY_AB` turns on and off while the
+/// title runs, if it is one: for a switch of another crate's, read once and
+/// then asked with [`switch_on`] (as `crate::asked!` does), not by name.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn switch_bit(switch: &str) -> Option<u32> {
+    ab::bit(switch)
+}
+
+/// Whether the switch of that number ([`switch_bit`]) is on now.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn switch_on(bit: u32) -> bool {
+    ab::on(bit)
 }
 
 /// How long every frame presented has run 500 draws or more, without a

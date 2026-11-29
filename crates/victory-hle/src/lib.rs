@@ -13,6 +13,10 @@
 
 mod host;
 mod image_watch;
+// Diagnostics: a delay inside one function the title calls (VICTORY_PAD_HLE).
+mod pad;
+// Cheaper paths of the calls the title makes every frame (VICTORY_HLE_FAST_*).
+mod fast;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 
@@ -54,16 +58,22 @@ impl HleResolver {
 
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        // Diagnostics: the function `VICTORY_PAD_HLE` names is bound to a
+        // stub that spins first ([`pad`]).
+        let padded = |address| match symbol {
+            ImportSymbol::Name { name, .. } => pad::bound(name, address),
+            ImportSymbol::Ordinal(_) => address,
+        };
         // Ordinal imports look up `#n`.
         if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
             return Resolution::Found {
-                address,
+                address: padded(address),
                 provenance: Provenance::Hle,
             };
         }
         match self.host.resolve(dll, symbol) {
             Some(address) => Resolution::Found {
-                address,
+                address: padded(address),
                 provenance: Provenance::Host,
             },
             None => Resolution::Missing,

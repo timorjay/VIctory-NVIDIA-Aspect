@@ -673,6 +673,7 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    crate::pad::here("GetCurrentReading");
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
