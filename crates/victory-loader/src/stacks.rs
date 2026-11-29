@@ -232,6 +232,41 @@ fn register(c: &CONTEXT, n: u8) -> u64 {
     }
 }
 
+/// The frame register a function's unwind data names (0: none; 0xff: data
+/// this does not read), following chained unwind data: a chained part names
+/// none of its own, and the unwinder takes the frame register from the part
+/// that has one (a walk that checked only the first part read through a
+/// register that held 6, in run title-prof of 2026-11-29).
+fn frame_register_of(image: u64, entry: *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY) -> u8 {
+    /// UNWIND_INFO's flag: chained unwind data follows the codes.
+    const CHAININFO: u8 = 4;
+    // SAFETY: `entry` is the image's own RUNTIME_FUNCTION.
+    let mut info = unsafe { (*entry).Anonymous.UnwindInfoAddress };
+    for _ in 0..8 {
+        if info & 1 != 0 {
+            return 0xff;
+        }
+        let at = (image + u64::from(info)) as *const u8;
+        // SAFETY: UNWIND_INFO in the image: byte 0 version and flags (flags in
+        // the high 5 bits), byte 2 the count of 2-byte codes, byte 3 the frame
+        // register in the low nibble; with CHAININFO a RUNTIME_FUNCTION
+        // follows the codes, their count rounded up to even.
+        unsafe {
+            let register = *at.add(3) & 0x0f;
+            if register != 0 {
+                return register;
+            }
+            if (*at >> 3) & CHAININFO == 0 {
+                return 0;
+            }
+            let codes = (usize::from(*at.add(2)) + 1) & !1;
+            let chained = at.add(4 + 2 * codes).cast::<windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY>();
+            info = chained.read_unaligned().Anonymous.UnwindInfoAddress;
+        }
+    }
+    0xff
+}
+
 /// [`unwind_into`] for a suspended thread whose stack is `low..high`, over a
 /// copy of its live part: `RtlVirtualUnwind` reads saved registers at
 /// offsets from the stack pointer or a frame register, and the bounds check
@@ -284,13 +319,7 @@ fn unwind_copied(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64
             } else {
                 // The frame register, if the function has one: it must point
                 // into the copy, or the unwinder would read through it.
-                // SAFETY: `entry` is the image's own RUNTIME_FUNCTION, and its
-                // UNWIND_INFO lies in the image (byte 3: frame register in the
-                // low nibble).
-                let frame_register = unsafe {
-                    let info = (*entry).Anonymous.UnwindInfoAddress;
-                    if info & 1 != 0 { 0xff } else { *((image + u64::from(info) + 3) as *const u8) & 0x0f }
-                };
+                let frame_register = frame_register_of(image, entry);
                 if frame_register == 0xff || (frame_register != 0 && !inside(register(context, frame_register))) {
                     break;
                 }
