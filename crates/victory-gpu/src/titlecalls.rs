@@ -193,9 +193,15 @@ pub enum Task {
     /// A wait on an async block already finished, answered from the block
     /// without a look for its call (the same switch).
     StatusDone,
+    /// A wait that found no call on a block still pending and waited for its
+    /// status to be stored (`VICTORY_XASYNC_WAIT_GONE`): each one a wait that
+    /// would have answered `E_PENDING` without waiting.
+    GoneWaited,
+    /// The same, still pending after 5 ms (a block never begun).
+    GoneStillPending,
 }
 
-const TASK_KINDS: usize = 8;
+const TASK_KINDS: usize = 10;
 
 /// victory-hle: counts a task-queue path taken.
 pub fn task(kind: Task) {
@@ -216,7 +222,8 @@ pub(crate) fn task_line(frames: f64) {
         "the title's task queues per frame: {:.1} async-call looks in a shard, {:.1} begins under one lock (VICTORY_XASYNC_SHARDS); \
          {:.1} delayed callbacks timed by one thread (VICTORY_XTASK_TIMER), {:.1} given a thread each; {:.1} submits with the \
          monitors shared, {:.1} with none to call (VICTORY_XTASK_MONITORS_ARC); {:.1} process queues without its lock, {:.1} waits \
-         on finished blocks answered at once (VICTORY_XTASK_LEAN)",
+         on finished blocks answered at once (VICTORY_XTASK_LEAN); {:.2} waits that found no call and waited for the status, {:.2} \
+         still pending after (VICTORY_XASYNC_WAIT_GONE)",
         t[0] as f64 / frames,
         t[1] as f64 / frames,
         t[2] as f64 / frames,
@@ -225,6 +232,8 @@ pub(crate) fn task_line(frames: f64) {
         t[5] as f64 / frames,
         t[6] as f64 / frames,
         t[7] as f64 / frames,
+        t[8] as f64 / frames,
+        t[9] as f64 / frames,
     );
 }
 

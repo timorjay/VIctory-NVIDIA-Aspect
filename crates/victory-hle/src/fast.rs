@@ -83,6 +83,10 @@ pub(crate) enum TaskPath {
     ProcessQueue,
     /// A wait on a block already finished, answered from the block.
     StatusDone,
+    /// A wait that found no call on a pending block and waited for its
+    /// status (`VICTORY_XASYNC_WAIT_GONE`), and one still pending after it.
+    GoneWaited,
+    GoneStillPending,
 }
 
 /// Counts a task-queue path for the frame-rate line; nothing without
@@ -99,6 +103,8 @@ pub(crate) fn task(kind: TaskPath) {
         TaskPath::MonitorsNone => victory_gpu::titlecalls::Task::MonitorsNone,
         TaskPath::ProcessQueue => victory_gpu::titlecalls::Task::ProcessQueue,
         TaskPath::StatusDone => victory_gpu::titlecalls::Task::StatusDone,
+        TaskPath::GoneWaited => victory_gpu::titlecalls::Task::GoneWaited,
+        TaskPath::GoneStillPending => victory_gpu::titlecalls::Task::GoneStillPending,
     });
     #[cfg(not(all(windows, feature = "diagnostics")))]
     let _ = kind;

@@ -59,6 +59,10 @@ enum Switch {
     /// title never set one ([`process_queue`]), and a wait on a finished
     /// block answered from the block ([`XAsyncGetStatus`]).
     Lean,
+    /// `VICTORY_XASYNC_WAIT_GONE`: a wait that finds no call while the
+    /// block still reads pending waits a moment more for its status
+    /// ([`XAsyncGetStatus`]).
+    WaitGone,
 }
 
 fn on(switch: Switch) -> bool {
@@ -71,13 +75,14 @@ fn on(switch: Switch) -> bool {
         Switch::Timer => crate::fast::asked!("VICTORY_XTASK_TIMER"),
         Switch::MonitorsArc => crate::fast::asked!("VICTORY_XTASK_MONITORS_ARC"),
         Switch::Lean => crate::fast::asked!("VICTORY_XTASK_LEAN"),
+        Switch::WaitGone => crate::fast::asked!("VICTORY_XASYNC_WAIT_GONE"),
     }
 }
 
 #[cfg(test)]
 thread_local! {
     /// [`on`], for this thread's calls: `None` follows the switch.
-    static SWITCHES_IN_TEST: std::cell::Cell<[Option<bool>; 4]> = const { std::cell::Cell::new([None; 4]) };
+    static SWITCHES_IN_TEST: std::cell::Cell<[Option<bool>; 5]> = const { std::cell::Cell::new([None; 5]) };
 }
 
 type Callback = extern "system" fn(*mut c_void, bool);
@@ -1131,7 +1136,38 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         let done = lock(&call.done);
         drop(call.finished.wait_while(done, |d| !*d));
     }
-    status(block)
+    let hr = status(block);
+    if wait && hr == E_PENDING && on(Switch::WaitGone) {
+        return wait_gone(block);
+    }
+    hr
+}
+
+/// [`XAsyncGetStatus`] waiting on a block that reads pending: a call that
+/// fails, or completes with no result, is let go (`release` in
+/// [`complete_call`]: out of the map, and the provider's cleanup run)
+/// before its status is stored, so a wait that looks in between finds no
+/// call and would answer `E_PENDING` without having waited. With
+/// `VICTORY_XASYNC_WAIT_GONE` (off unless asked for) the wait goes on until
+/// the status is stored, waiting on the call again should one be filed, for
+/// 5 ms at most: a block that was never begun, and has no call, still reads
+/// pending after it. (The status cannot be stored before the release: once
+/// it is, the title may free the block while the cleanup still uses it.)
+fn wait_gone(block: *mut AsyncBlock) -> HRESULT {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(5);
+    let mut hr = status(block);
+    while hr == E_PENDING && std::time::Instant::now() < until {
+        match call(block) {
+            Some(call) => {
+                let done = lock(&call.done);
+                drop(call.finished.wait_while(done, |d| !*d));
+            }
+            None => std::thread::yield_now(),
+        }
+        hr = status(block);
+    }
+    crate::fast::task(if hr == E_PENDING { TaskPath::GoneStillPending } else { TaskPath::GoneWaited });
+    hr
 }
 
 pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
@@ -2116,15 +2152,49 @@ mod tests {
     }
 
     /// This thread's switches, by [`Switch`]; `None` follows the variable.
-    fn switches(on: [Option<bool>; 4]) {
+    fn switches(on: [Option<bool>; 5]) {
         SWITCHES_IN_TEST.set(on);
     }
 
-    const SHARDS_ON: [Option<bool>; 4] = [Some(true), None, None, None];
-    const SHARDS_OFF: [Option<bool>; 4] = [Some(false), None, None, None];
-    const TIMER_ON: [Option<bool>; 4] = [None, Some(true), None, None];
-    const TIMER_OFF: [Option<bool>; 4] = [None, Some(false), None, None];
-    const LEAN_ON: [Option<bool>; 4] = [None, None, None, Some(true)];
+    const SHARDS_ON: [Option<bool>; 5] = [Some(true), None, None, None, None];
+    const SHARDS_OFF: [Option<bool>; 5] = [Some(false), None, None, None, None];
+    const TIMER_ON: [Option<bool>; 5] = [None, Some(true), None, None, None];
+    const TIMER_OFF: [Option<bool>; 5] = [None, Some(false), None, None, None];
+    const LEAN_ON: [Option<bool>; 5] = [None, None, None, Some(true), None];
+
+    const WAIT_GONE_ON: [Option<bool>; 5] = [None, None, None, None, Some(true)];
+
+    /// A wait that finds no call while the block reads pending (the moment
+    /// between `release` and the status in `complete_call`) waits for the
+    /// status with `VICTORY_XASYNC_WAIT_GONE`; a block that never gets one
+    /// still answers pending, after a bounded wait.
+    #[test]
+    fn a_wait_between_release_and_status_waits_for_the_status() {
+        struct Block(*mut AsyncBlock);
+        // SAFETY: the block is leaked and only its atomic words are shared.
+        unsafe impl Send for Block {}
+        switches(WAIT_GONE_ON);
+        let block: *mut AsyncBlock = Box::leak(Box::new(fresh(std::ptr::null())));
+        words(block).0.store(E_PENDING as u32 as usize, Ordering::Release);
+        let other = Block(block);
+        let storer = std::thread::spawn(move || {
+            let other = other;
+            std::thread::sleep(Duration::from_millis(1));
+            words(other.0).0.store(E_ABORT as u32 as usize, Ordering::Release);
+        });
+        assert_eq!(XAsyncGetStatus(block, true), E_ABORT);
+        storer.join().unwrap();
+        // Never stored: pending, and not for long.
+        let never: *mut AsyncBlock = Box::leak(Box::new(fresh(std::ptr::null())));
+        words(never).0.store(E_PENDING as u32 as usize, Ordering::Release);
+        let began = std::time::Instant::now();
+        assert_eq!(XAsyncGetStatus(never, true), E_PENDING);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        // Without the switch, as before: pending at once.
+        switches([None, None, None, None, Some(false)]);
+        assert_eq!(XAsyncGetStatus(never, true), E_PENDING);
+        switches([None; 5]);
+    }
 
     fn fresh(queue: *const Queue) -> AsyncBlock {
         AsyncBlock {
@@ -2170,7 +2240,7 @@ mod tests {
             XAsyncCancel(&mut block);
             assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
             assert!(call(&mut block).is_none());
-            switches([None; 4]);
+            switches([None; 5]);
             XTaskQueueCloseHandle(q);
         }
     }
@@ -2208,7 +2278,7 @@ mod tests {
             assert_eq!(result(&mut block, identity, &mut byte), S_OK);
             assert_eq!(CLEANED.load(Ordering::SeqCst), cleaned + 2);
             assert!(call(&mut block).is_none());
-            switches([None; 4]);
+            switches([None; 5]);
         }
     }
 
@@ -2273,7 +2343,7 @@ mod tests {
             assert!(at >= Duration::from_millis(delay), "callback {n} came after {at:?}, before its {delay} ms");
         }
         assert_eq!(*lock(&ORDER), [2, 4, 3, 1]);
-        switches([None; 4]);
+        switches([None; 5]);
         XTaskQueueCloseHandle(q);
     }
 
@@ -2301,7 +2371,7 @@ mod tests {
         assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 50, none(), Some(delayed)), E_ABORT);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(*lock(&EVENTS), ["canceled", "canceled", "canceled", "terminated"]);
-        switches([None; 4]);
+        switches([None; 5]);
         XTaskQueueCloseHandle(q);
     }
 
@@ -2339,7 +2409,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(WAITED.load(Ordering::SeqCst), 1, "the later callback was held up");
-        switches([None; 4]);
+        switches([None; 5]);
         XTaskQueueCloseHandle(q);
     }
 
@@ -2365,7 +2435,7 @@ mod tests {
         }
         assert_eq!(TOLD.load(Ordering::SeqCst), 1);
         XTaskQueueUnregisterMonitor(q, token);
-        switches([None; 4]);
+        switches([None; 5]);
         XTaskQueueCloseHandle(q);
     }
 
@@ -2394,7 +2464,7 @@ mod tests {
         }
         extern "system" fn nothing(_: *mut c_void, _: bool) {}
         for arc in [false, true] {
-            switches([None, None, Some(arc), None]);
+            switches([None, None, Some(arc), None, None]);
             let mut q = std::ptr::null();
             assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
             assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, none(), Some(nothing)), S_OK);
@@ -2421,7 +2491,7 @@ mod tests {
             for port in [WORK, WORK, COMPLETION, WORK] {
                 assert!(XTaskQueueDispatch(q, port, 0));
             }
-            switches([None; 4]);
+            switches([None; 5]);
             XTaskQueueCloseHandle(q);
         }
     }
@@ -2429,12 +2499,12 @@ mod tests {
     /// `VICTORY_XTASK_LEAN`: the process queue is the one made without it.
     #[test]
     fn the_process_queue_is_the_same_either_way() {
-        switches([None, None, None, Some(false)]);
+        switches([None, None, None, Some(false), None]);
         let locked = process_queue().unwrap();
         switches(LEAN_ON);
         let lean = process_queue().unwrap();
         assert!(Arc::ptr_eq(&locked, &lean));
-        switches([None; 4]);
+        switches([None; 5]);
     }
 
     /// `VICTORY_XTASK_LEAN`: a wait on a call still pending waits for it, and
@@ -2460,6 +2530,6 @@ mod tests {
         let mut block = fresh(std::ptr::null());
         assert_eq!(finished(&mut block, identity, E_ABORT), S_OK);
         assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
-        switches([None; 4]);
+        switches([None; 5]);
     }
 }

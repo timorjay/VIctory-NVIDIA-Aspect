@@ -20,7 +20,9 @@ Five packages (`Merge cpu7/CA` to `Merge cpu7/CE`):
   monitors shared (`XTASK_MONITORS_ARC`), the process queue without its lock (`XTASK_LEAN`).
 - **Our threads' spinning:** learnt spins then parks, fewer card-awake sends (`SPIN_LESS`, `SPIN_US`), and GameInput's
   poll interval (`INPUT_POLL_MS`). Audit: `docs/spin-audit.md`.
-- **A fix:** the `ASK_WANTED` thread stops waking every 2 ms once `VICTORY_AB` switches it off.
+- **Fixes:** the `ASK_WANTED` thread stops waking every 2 ms once `VICTORY_AB` switches it off. An older race found
+  by review: a waiting `XAsyncGetStatus` could answer `E_PENDING` for a call that failed (`VICTORY_XASYNC_WAIT_GONE`,
+  off until measured; worth making the default once it is).
 
 Every switch is off and can be flipped by `VICTORY_AB`; each has a frame line. **None was run in the title.**
 Warnings and clippy keep `main`'s counts. Switches are in `docs/cpu-switches.md` section 13.

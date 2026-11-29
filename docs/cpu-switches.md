@@ -319,6 +319,7 @@ flipped by `VICTORY_AB`. Nothing here has run in the title.
 | `VICTORY_XTASK_TIMER` | off | yes | One timer thread with a deadline heap for delayed callbacks, not a thread each | the title's threads; total CPU | same line: "given a thread each" falls to 0; no hang at exit |
 | `VICTORY_XTASK_MONITORS_ARC` | off | yes | A submit shares the monitor list instead of copying it under a lock | the title's threads | same line |
 | `VICTORY_XTASK_LEAN` | off | yes | The process queue taken without its lock while the title never set one; waits on finished blocks answered at once | the title's threads | same line |
+| `VICTORY_XASYNC_WAIT_GONE` | off | yes | A fix, found by review: `XAsyncGetStatus(wait)` that looks between a failed call's release and its status no longer answers `E_PENDING` without waiting (waits up to 5 ms) | correctness | same line: waits that found no call |
 | `VICTORY_SPIN_LESS` (+ `VICTORY_SPIN_US`) | off | yes (`SPIN_US` 20) | Learnt spins, then a park: the guards' lock, mapping changes (`WaitOnAddress`), the open wait; card-awake sends 4 dispatches a list | total CPU | line "waiting awake per frame"; frame time must not rise |
 | `VICTORY_INPUT_POLL_MS=<ms>` | 8 | yes (16) | GameInput's poll interval | total CPU | adds about half of itself to input latency |
 
