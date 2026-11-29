@@ -426,14 +426,37 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut memory = memory(host, plan.size)?;
     memory.riders = riders;
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
-    let work: Vec<(usize, &[(usize, usize)], usize)> = plan
+    // Per copy, whether it is thin (`crate::shadow::card_thin_on`): its
+    // bytes are title memory's then, read by the fault-safe copy. (Asked
+    // before where its bytes are: a copy seen as not thin has its side.)
+    let thin: Vec<bool> = dirty.iter().map(|(shadow, _)| shadow.card_thin()).collect();
+    let work: Vec<(usize, &[(usize, usize)], usize, bool)> = plan
         .work
         .iter()
-        .map(|&(c, first, end, to)| (dirty[c].0.card_data() as usize, &dirty[c].1[first..end], memory.data + to as usize))
+        .map(|&(c, first, end, to)| (dirty[c].0.card_data() as usize, &dirty[c].1[first..end], memory.data + to as usize, thin[c]))
         .collect();
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, thin) = work[i];
         let mut to = to as *mut [u32; 2];
+        if thin {
+            let mut words = [0u8; SHORT];
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                let words = &mut words[..b - a];
+                // (What is not there reads as zeros.)
+                if !read_into((from + a) as *const u8, words) {
+                    words.fill(0);
+                    read_there((from + a) as *const u8, words);
+                }
+                for (k, word) in words.chunks_exact(4).enumerate() {
+                    // SAFETY: inside the memory, as below.
+                    unsafe {
+                        to.write([(a + 4 * k) as u32, u32::from_le_bytes([word[0], word[1], word[2], word[3]])]);
+                        to = to.add(1);
+                    }
+                }
+            }
+            return;
+        }
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
@@ -482,7 +505,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // that queue; the CPU's copy here reads the bytes as they are now, as
     // before. The engine copies the others.
     let by_engine: Vec<bool> = match dma() {
-        true => dirty.iter().zip(&plan.copies).map(|((shadow, _), copy)| !copy.runs.is_empty() && shadow.merge_side().is_none()).collect(),
+        true => dirty
+            .iter()
+            .zip(&plan.copies)
+            .zip(&thin)
+            .map(|(((shadow, _), copy), &thin)| !copy.runs.is_empty() && shadow.merge_side().is_none() && !thin)
+            .collect(),
         false => Vec::new(),
     };
     let copied = if by_engine.iter().any(|&e| e) { engine::copy(host, &mut memory, dirty, &plan.copies, &by_engine) } else { None };
@@ -494,6 +522,15 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 continue;
             }
             let from = shadow.card_data() as usize;
+            if thin[i] {
+                // Runs of a thin copy the arena had no note for: out of title
+                // memory, the way that survives its pages going.
+                for &(a, to, n) in &copy.runs {
+                    copy_mapped((memory.data + to as usize) as *mut u8, (from + a) as *const u8, n, false);
+                    crate::shadow::THIN[1].fetch_add(n as u64, Ordering::Relaxed);
+                }
+                continue;
+            }
             moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
         // (The memory is write-combined, in the PC's memory or the card's.)
@@ -601,8 +638,11 @@ fn fuse(dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], copies: &mut [C
         if notes.is_empty() {
             continue;
         }
+        // A thin copy's runs have no CPU side to come from instead
+        // (`crate::shadow::card_thin_on`): as many pieces as it takes.
+        let most = if shadow.card_thin() { usize::MAX } else { FUSED_PIECES };
         let Copy { runs, fused, .. } = copy;
-        runs.retain(|&(a, _, n)| match covered(&notes, a, a + n) {
+        runs.retain(|&(a, _, n)| match covered(&notes, a, a + n, most) {
             Some(pieces) if pieces.iter().all(|p| (p.1 as usize) < chunks.len()) => {
                 FUSED[1].fetch_add(n as u64, Ordering::Relaxed);
                 FUSED[2].fetch_add(1, Ordering::Relaxed);
@@ -622,8 +662,8 @@ fn fuse(dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], copies: &mut [C
 /// memory, offset; in order and apart): pieces (offset in the copy, memory,
 /// offset in it, bytes), those that follow one another in one memory as
 /// one. `None` if the notes leave a byte of it out, or it takes more than
-/// [`FUSED_PIECES`] pieces.
-fn covered(notes: &[(usize, usize, u32, u64)], a: usize, b: usize) -> Option<Vec<(usize, u32, u64, usize)>> {
+/// `most` pieces ([`FUSED_PIECES`]).
+fn covered(notes: &[(usize, usize, u32, u64)], a: usize, b: usize, most: usize) -> Option<Vec<(usize, u32, u64, usize)>> {
     let mut i = notes.partition_point(|n| n.1 <= a);
     let mut at = a;
     let mut pieces: Vec<(usize, u32, u64, usize)> = Vec::new();
@@ -641,7 +681,7 @@ fn covered(notes: &[(usize, usize, u32, u64)], a: usize, b: usize) -> Option<Vec
         at = end;
         i += 1;
     }
-    (pieces.len() <= FUSED_PIECES).then_some(pieces)
+    (pieces.len() <= most).then_some(pieces)
 }
 
 /// Whether the runs go from the copies' CPU sides into the submission's
@@ -1095,7 +1135,7 @@ mod tests {
                 let a = random() % (at + 10);
                 let b = a + 1 + random() % 400;
                 let every = (a..b).all(|x| where_is(x).is_some());
-                match covered(&notes, a, b) {
+                match covered(&notes, a, b, FUSED_PIECES) {
                     Some(pieces) => {
                         assert!(every && pieces.len() <= FUSED_PIECES);
                         let mut next = a;
@@ -1115,6 +1155,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A thin copy's run (`crate::shadow::card_thin_on`) is taken from the
+    /// arena in as many pieces as its notes make: a refresh in parts on the
+    /// helpers notes each part where the arena had room for it.
+    #[test]
+    fn a_thin_copys_run_takes_every_piece_its_notes_make() {
+        // 40 parts of 256 KiB, each noted in the arena out of order.
+        const PART: usize = 256 << 10;
+        let notes: Vec<(usize, usize, u32, u64)> =
+            (0..40).map(|i| (i * PART, (i + 1) * PART, (i % 3) as u32, ((39 - i) * PART) as u64)).collect();
+        assert!(covered(&notes, 0, 40 * PART, FUSED_PIECES).is_none());
+        let pieces = covered(&notes, 100, 40 * PART - 100, usize::MAX).expect("covered");
+        assert_eq!(pieces.len(), 40);
+        assert_eq!(pieces[0], (100, 0, (39 * PART + 100) as u64, PART - 100));
+        assert_eq!(pieces.iter().map(|p| p.3).sum::<usize>(), 40 * PART - 200);
+        // A byte no note holds: not covered, however many pieces may be had.
+        let mut gap = notes.clone();
+        gap[7].1 -= 1;
+        assert!(covered(&gap, 0, 40 * PART, usize::MAX).is_none());
     }
 
     /// Copies' ranges, in order and apart, of every kind: runs of some

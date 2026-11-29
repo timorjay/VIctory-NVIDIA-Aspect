@@ -273,6 +273,24 @@ Also in, on by default:
 
 Also in, off by default:
 
+- `VICTORY_CARD_THIN=1` (`buffers` or `windows` for one kind; branch `RAM-WORK`, not run in the
+  title yet): a copy in the card's memory has no copy in the PC's memory while no shader is
+  declared to write it. That covers title buffers' copies (`VICTORY_CARD_BUFFERS_MB`) and windows
+  of title memory on the card (`VICTORY_CARD_WINDOWS_MB`, `VICTORY_CARD_ROOM_AUTO`). Its refresh
+  copies the pages the title wrote straight into the bytes the next submission sends up. A copy
+  that shaders come to write gets its PC side back then, once, at a single copy of the buffer.
+  With it, `VICTORY_CARD_WINDOWS_MB` moves windows (the largest part of the memory the card shares)
+  out of the PC's memory and into the card's, as XCL mirrors title memory on the card. Without
+  it, a window on the card also keeps its PC-side copy. The memory line's "CPU sides" figures
+  give the bytes that are kept and that are not. It needs `VICTORY_SEND_OWN` on, and
+  `VICTORY_CARD_RECORD_SEND`, `VICTORY_CARD_MERGE`, `VICTORY_SEND_CHANGED` and the refresh checks
+  off; the log says if it was left off for that.
+
+- `VICTORY_WINDOWS_BAR_MB=auto`: windows of title memory go to card memory the CPU maps, as on a
+  PC with little shared memory (3,072 MiB, at most a quarter of the card's budget), on any PC.
+  Use it to measure the RAM this saves, and what it costs the frame, on a PC where it is not the
+  default.
+
 - `VICTORY_XMEM_USED=title`: the title is told its own memory as what it uses
   (its sections' committed pages and what it committed itself), not all the
   process has committed. victory-tapin saw an 8 GB card stay under its budget

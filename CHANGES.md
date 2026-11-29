@@ -25,6 +25,51 @@ and keeps to the lesson of the measured merge above (no churn of blocks past the
 **Not measured here** (no Windows PC): checked with `cargo check` for `x86_64-pc-windows-msvc`, with and without
 diagnostics, `victory-pipeline`'s tests (a new one for the parted key) and the pool's tests run on their own.
 
+### Title memory on the card with no copy in the PC's memory (`VICTORY_CARD_THIN`, off)
+
+XCL mirrors the title's page pool on the card and keeps no host copy of it (sparse windows: per-64-byte hashes decide
+what goes up). This tree's copies in the card's memory (title buffers past `card_limits`, and windows with
+`VICTORY_CARD_WINDOWS_MB`) each keep a full CPU side in the PC's memory. While no shader is declared to write a copy,
+nothing compares with that side (`VICTORY_SEND_CHANGED` is off), and it only stands between title memory and the
+sends. With `VICTORY_CARD_THIN=1` (`buffers` or `windows` for one kind):
+
+- such a copy has no CPU side: its refresh copies the pages the title wrote straight into the sends' arena, on the same
+  helper threads, and the send takes them from there (one copy of each sent byte fewer, and no copy-engine copy);
+- what the arena holds no note for is read out of title memory by the submitting thread, by the fault-safe copy;
+- when shaders are first declared to write the copy (a dispatch's view, a range they pick, a copy in a list, the
+  structure builder's stores), it gets its side then, filled from title memory, and all of it goes up with the next
+  sends. Every such declaration comes before that submission's sends are taken, so both sides are the same when its
+  shaders start, as the compare and merge assume. Without memory for the side, its shader writes stay on the card (as
+  for write-combined memory) and the log says so.
+
+The memory line now has a "CPU sides" line: bytes of title-buffer copies and windows nobody declared a write for (what
+the switch leaves out), of those shaders write, and of those left out. With the switch, `VICTORY_CARD_WINDOWS_MB`
+moves windows, most of the memory the card shares, off the PC's memory entirely. That is the step from "a copy on the
+card" to XCL's "the card holds title memory".
+
+| Commit | What it does | Switch (default) |
+|---|---|---|
+| `8a0f234` | `VICTORY_WINDOWS_BAR_MB=auto`: windows in card memory the CPU maps sized as on a small-RAM PC (3,072 MiB, a quarter of the budget at most), on any PC | (number or unset, as before) |
+| the commit after it | Thin copies in the card's memory, the "CPU sides" memory line | `VICTORY_CARD_THIN` (off) |
+
+**To measure** (31 GB PC, baseline profile, `scripts/ab.ps1`, warm cache; the new lines are in every build):
+
+1. `-More @{VICTORY_WINDOWS_BAR_MB='auto'}` against none: private memory, shared GPU memory, frame times, captures.
+2. `VICTORY_CARD_THIN=buffers` against off: the "CPU sides" line gives the RAM it takes off; check the frame times,
+   that "read out of title memory by the sends" stays near 0, and captures (skinned bodies, the world heap).
+3. `VICTORY_CARD_THIN=1` with `VICTORY_CARD_WINDOWS_MB=1024`, against `VICTORY_CARD_WINDOWS_MB=1024` alone and against
+   neither: the windows' bytes leave the PC's memory with the switch, and the card's budget takes them.
+
+**Not done: XCL's sparse windows themselves.** They replace windows with one mirror of the page pool in reserved
+(tiled) buffers on the card, made resident as touched (XCL `XCL_SPARSE_LAZY`: 7,503 -> 3,022 MB of card memory on a
+3060 Ti). That is about 15,000 lines there (`sparse.rs`, `uma.rs`) and touches how every view of title memory is bound,
+which no check here can stand in for. Tile mappings are also a known risk in this tree: into an opened heap they remove
+the device (`inplace.rs`). Thin windows above give the RAM half of it within this design. The other half, one copy of
+memory several windows overlap, is worth doing only if run 3 shows windows on the card pay.
+
+**Not measured here** (no Windows PC): `cargo check` and `cargo clippy` for `x86_64-pc-windows-msvc`, with and without
+diagnostics (no new warnings), and the arena's cover test run on its own.
+
 ### Looked at in XCL, not taken
 
 - Already here in another form: allocator spares and idle resets (`VICTORY_ALLOCATOR_TRIM_S`), DirectStorage and Opus
