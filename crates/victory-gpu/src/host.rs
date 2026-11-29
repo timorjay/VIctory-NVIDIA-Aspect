@@ -1743,7 +1743,7 @@ fn lazy_prelude() -> bool {
 /// and leaves it open and empty, so that the submission that next records
 /// it (`HostList::prelude`, on the submitting thread, for every list with a
 /// texture transition or a twin copy) does not reset it
-/// (`VICTORY_RESET_ASIDE=1`; off by default; also by `VICTORY_AB`).
+/// (on by default, `VICTORY_RESET_ASIDE=0` off; also by `VICTORY_AB`).
 ///
 /// The reset runs where the list's own does: on `victory-reaper`
 /// ([`reaper`]) for landed lists, or on the title's thread that resets the
@@ -1760,7 +1760,7 @@ fn lazy_prelude() -> bool {
 /// RTX 5090 / Ryzen 9 9950X3D); the prelude reset alone moved run_other
 /// -1.1 ms (5g).
 fn reset_aside() -> bool {
-    crate::asked!("VICTORY_RESET_ASIDE")
+    crate::toggled!("VICTORY_RESET_ASIDE")
 }
 
 /// Whether prelude command allocators are taken anew now and then
