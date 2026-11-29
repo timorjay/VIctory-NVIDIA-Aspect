@@ -25,7 +25,7 @@ save ([testing.md](testing.md)).
   #15, #20) therefore goes behind a fresh profile here, and items that act on the recording threads go first.
 - **The best gains measured on this PC are not in the list.** CPU-WORK-2's `VICTORY_REFRESH_MEMO` and
   `VICTORY_TABLE_COPY_ONE` measured about -2.6 ms of frame each (in-run A/B, three switches per run; see
-  [CPU-WORK-2-STATUS.md](https://github.com/Aspect12/VIctory-NVIDIA-Aspect/blob/CPU-WORK-2/docs/CPU-WORK-2-STATUS.md)).
+  [CPU-WORK-2-STATUS.md](CPU-WORK-2-STATUS.md)).
 - **Some items are done here already, or overlap work in hand:**
   - #91: the launcher sets `VICTORY_INDIRECT_BATCH=2`.
   - #12 overlaps `VICTORY_SWEEP_BESIDE` (CPU-WORK-2).
@@ -98,13 +98,13 @@ Status: `todo`, `porting`, `measuring`, `default`, `kept off`, `dropped`, `n/a`.
 | Item | What | Measure | Status |
 |---|---|---|---|
 | #26 | Command memory from a pool, one allocator per submission in flight (ReVIctory `PRELUDE_POOL`); its claim is -2.1 GB of 4.3 GB of command memory. First read how much command memory this tree holds after the allocator trim | Memory lines, one run each side | todo: here 1,018 host lists alive and 888 preludes in a 300 s run, 7,057 allocators already made again by the trim |
-| #28 | Indirect batch scratch buffers to a pool (#1441); this tree uses `INDIRECT_BATCH` | Memory lines over a long run | todo |
-| #19 | `VICTORY_CARD_BUFFERS_MIN_MB=1` (setting) and #641's `_MIN_KB` | One run each side | todo |
+| #28 | Indirect batch scratch buffers to a pool (#1441); this tree uses `INDIRECT_BATCH` | Memory lines over a long run | ported (`VICTORY_BATCH_SPARES`, off): no frame effect (+0.22 +- 0.93); its gain is VRAM growth over long runs, not seen in 900 s |
+| #19 | `VICTORY_CARD_BUFFERS_MIN_MB=1` (setting) and #641's `_MIN_KB` | One run each side | **n/a**: the launcher already sets `VICTORY_CARD_BUFFERS_MIN_KB=64`, lower than either |
 | P1 | The card full: a small level, not a neutral or old texture; grows back. Taken as one set (cxchhh, without `POOL_FULLEST` unless it is measured) | Captures indoors (black models, faces); VRAM | todo |
 | P8 | Frame generation re-armed after menus; DLSS past the budget not a failure | Manual check with frame generation on | **n/a**: this tree has no Streamline (DLSS frame generation); frame generation here is the driver's Smooth Motion |
-| P3, P4 | Violet and magenta probe values dropped; hue check | Captures in the scenes named, by eye | todo |
-| P6, P7, P10-P12 | Tail mip tiling; rechecks of rewritten and part-mapped textures; exact buffer copies a slot binds; the placed-view rule | Captures | todo |
-| recording threads | Whatever the batch 1 checkpoint names in `bind`/`tables`/`readable`, from this tree's own profile | In-run A/B | todo |
+| P3, P4 | Violet and magenta probe values dropped; hue check | Captures in the scenes named, by eye | ported (`dccd32f`), on as in their sources (`VICTORY_AMBIENT_HUE=0` turns the hue check off); eye check pending |
+| P6, P7, P10-P12 | Tail mip tiling; rechecks of rewritten and part-mapped textures; exact buffer copies a slot binds; the placed-view rule | Captures | P6 ported (`VICTORY_XG_TAIL_SURFACE`, on as in its sources); with it from cxchhh: idle textures let go no longer re-sorted by every look (foxhound #12), the staging table not held while a staging is made; P7, P10-P12 todo |
+| recording threads | Whatever the batch 1 checkpoint names in `bind`/`tables`/`readable`, from this tree's own profile | In-run A/B | profiled: `tables` 42 % (listed views 18 %, new views 9.4 % of it, mostly the driver; `readable` 10 %; `shadow::lookup` 6.5 %). The switches aimed there measured nothing or worse in batch 1; no new target |
 | #52, #36 | TextureQueue writes batched across descriptor copy paths; dense TextureQueue (only if the profile shows the queue) | In-run A/B | todo |
 | checkpoint | Profile; a 4-pair `ab.ps1` of batch 2's defaults against batch 1's | 1 h | todo |
 
@@ -114,9 +114,9 @@ Take these only where a checkpoint shows their thread or the card limits the fra
 
 | Item | What | Gate | Status |
 |---|---|---|---|
-| #29 then #3 | Lock-free page results (#1400), then a 64-stripe shadow merge lock (#1561) | `PAD_US` passes through ≥ 30 % | todo |
+| #29 then #3 | Lock-free page results (#1400), then a 64-stripe shadow merge lock (#1561) | `PAD_US` passes through ≥ 30 % | **deferred**: `merge_under_writes` barely shows in the profile (7 samples parked); #1400's gain upstream was the relay thread |
 | #2 | #1442 with #2175's wiring, if `REFRESH_MEMO` leaves the cost | Same | todo |
-| #4, #5 + #10, #6 | AVX2 compare; CARD_WORK split + GPU-write dedup; safe copy and planning | Same | todo |
+| #4, #5 + #10, #6 | AVX2 compare; CARD_WORK split + GPU-write dedup; safe copy and planning | Same | #4 parts 1-2 ported (`VICTORY_SHADOW_FUSED_UPDATE`, `VICTORY_STALE_LINEAR`); #10's rest (`VICTORY_CARD_DIRTY_SHARED`) **default** (`2f25eda`); #6's AVX2 safe copy and one-lock recycle (`VICTORY_SAFE_COPY_AVX2`, `VICTORY_RECYCLE_ONE_LOCK`) kept off; #4's two kept off. #5 (#1322) deferred: its gain upstream was on the relay thread, median fps flat |
 | #15, #20 | Parts of #1449 and #1925, each behind its own switch | Same | todo |
 | #9, #18 | Page-mapping copier beside the title; 2 MiB sections. First compare with CPU-WORK-2's `MAP_*` | Streaming stalls on camera turns | todo |
 | #50, #56 | Blocks made ahead; decompress workers at low priority | Camera-turn hitches | todo |
@@ -153,3 +153,7 @@ Port any of these only when cheap, with no measurement here, and say so.
 | 2026-11-29 | Batch 1: licences checked; CPU-WORK-2 and RAM-WORK merged, `POOL_FULLEST` off; defaults A/B clean; #1, P2, #44 ported and committed; #43 and #25 deferred; `WC_NO_BACK` lime-car lead added |
 | 2026-11-29 | In-run A/Bs (600 s, two switches): `TABLE_COPY_ONE` made the default; #14 dropped; `REFRESH_MEMO` and #44 to a 900 s run. Hitch filtering dropped 6-7 of 20 phases (the scene's 15 fps cutscene stretches): confirmations use 900 s |
 | 2026-11-29 | Batch 1 finished: #1 kept off (slower, more card memory); checkpoint by delays; docs (`CHANGES.md`, `cpu-switches.md` 14, `settings.md`) |
+| 2026-11-29 | Batch 2 began. Profile of main (60 s): the submitting thread 83 % in `queue::execute`, about 30 % of it waiting (the title's own wait 13 %, helpers in `Spread::finish` 5 %, `Host::submit` 6 %); its work: shadow compare/update 11 %, `GetWriteWatch` 6 %, `copy_stale` 5 %, `card_dirty` 4.5 %, safe copy 3.7 %, heap 3.5 %. Contended locks under 0.4 %. A read-only review of upstream PRs ranked #1400, #1637 (parts 1-2), #1561, the rest of #1345, #1298 parts; #2175 not needed; much of #1345, #1298 and #1925 already here. Ported in parallel worktrees: #1637 + the rest of #1345; #1441 + #1298 (safe copy, recycle). Also in: P6, the idle-texture stamp, the staging lock (`2532a52`, `fe78228`, `10ae978`); P3 + P4 (`dccd32f`). #19 n/a |
+| 2026-11-29 | CPU-WORK-2's `RELEASE_BESIDE` (the title's submit no longer prepares other queues' freed parts; `release_held` was 55 % of the submitting thread) and `FENCE_WAIT_EXACT`, 900 s: +0.74 +- 1.38 and +0.29 +- 1.41 ms of frame (workers were building during the run): both off. The two workers' ports merged (`432d7c4`, `5ede8e8`), six switches, all off; measuring two a run, 900 s |
+| 2026-11-29 | Series of four 900 s in-run A/Bs (ms of frame): `SHADOW_FUSED_UPDATE` +1.08 +- 1.35, `STALE_LINEAR` +0.22 +- 1.35, `CARD_DIRTY_SHARED` -1.08 +- 1.22, `SAFE_COPY_AVX2` -0.91 +- 1.22, `RECYCLE_ONE_LOCK` +1.35 +- 1.33 (CPU +42 +- 14 ms a frame), `SUBMIT_ROOM` -0.39 +- 1.58, `BATCH_SPARES` +0.22 +- 0.93, `HEAP_LOOK_QUIET` +0.36 +- 0.93 (its third run: -1.69, -0.42, +0.36: off). Runs 3 and 4 overlapped a download on the PC (run 4's frame mean 54 ms, about 49 otherwise). Only `CARD_DIRTY_SHARED` and `SAFE_COPY_AVX2` lean faster: a second 900 s run. Each 900 s run resolves about +-1.2 ms; the scene's cutscene stretches are dropped as hitches (6-11 of 34 phases) |
+| 2026-11-29 | Second 900 s run of `CARD_DIRTY_SHARED` and `SAFE_COPY_AVX2`: -1.66 +- 1.19 and +1.91 +- 1.28 ms of frame. `CARD_DIRTY_SHARED` (about -1.4 +- 0.85 over both runs, preparing -1.47 +- 0.99 in the second) made the default (`2f25eda`); `SAFE_COPY_AVX2` off (-0.91, then +1.91). A power cut stopped the PC before that commit; the edit, the build and the repository were intact. Batch 3 started: CPU-WORK-2's 16 switches for the title's threads, four a run, 900 s |
