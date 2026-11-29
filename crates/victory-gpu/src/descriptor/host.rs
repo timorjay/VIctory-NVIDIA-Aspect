@@ -3322,6 +3322,23 @@ impl HostHeap {
         self.buffers.all(|slot| slot % parts == part)
     }
 
+    /// [`HostHeap::mirror`] for the heap's buffer-view pass. With
+    /// `VICTORY_HEAP_LOOK_QUIET=1` (off by default; also by `VICTORY_AB`)
+    /// what it finds does not put the slot back in the written set, which
+    /// had the next pass look at it again for nothing: a title write leaves
+    /// a buffer slot for later, and the pass's own look made it again
+    /// (upstream efc721780, through cxchhh: heap
+    /// buffer passes took 7.4 ms there).
+    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
+        if !crate::asked!("VICTORY_HEAP_LOOK_QUIET") {
+            return self.mirror(index, handle, true);
+        }
+        FOR_PASS.set(true);
+        let view = self.mirror(index, handle, true);
+        FOR_PASS.set(false);
+        view
+    }
+
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
@@ -3447,7 +3464,7 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
-        if was {
+        if was && !FOR_PASS.get() {
             self.changed.put(index);
         }
         stale
@@ -7249,6 +7266,11 @@ impl ListViews {
         debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
+}
+
+thread_local! {
+    /// Whether this thread is in [`HostHeap::mirror_for_pass`].
+    static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
