@@ -509,6 +509,10 @@ pub(crate) fn bind_line(frames: f64) {
 
 impl Drop for State {
     fn drop(&mut self) {
+        // (`VICTORY_DYN_BLOCKS`: under one take of each heap's lock.)
+        if crate::descriptor::host::dyn_blocks() {
+            return crate::descriptor::release_dynamic_all(&self.dynamic);
+        }
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -530,6 +534,11 @@ impl State {
         if self.tables_gone {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        // (`VICTORY_DYN_BLOCKS`: under one take of each heap's lock.)
+        if crate::descriptor::host::dyn_blocks() {
+            crate::descriptor::release_dynamic_all(&self.dynamic);
+            self.dynamic.clear();
         }
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3826,6 +3835,9 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // (`VICTORY_TABLE_COPY_ONE`: the copies `make_listed` makes for
+            // the table, written in one call when it is done.)
+            let copies = crate::descriptor::host::copies::Table::begin();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -3931,6 +3943,7 @@ impl State {
                     }
                 }
             }
+            drop(copies);
             made.push((slot, first * 32));
         }
         if kept {

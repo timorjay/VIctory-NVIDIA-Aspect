@@ -886,6 +886,28 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// [`release_dynamic`] of a list's tables (title heap, first, count), the
+/// tables of one heap in a row under one take of its slots' lock
+/// (`VICTORY_DYN_BLOCKS`, [`host::dyn_blocks`]).
+#[cfg(windows)]
+pub(crate) fn release_dynamic_all(tables: &[(usize, u32, u32)]) {
+    if tables.is_empty() {
+        return;
+    }
+    host::BLOCKS[5].add(1);
+    host::BLOCKS[6].add(tables.len() as u64);
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for run in tables.chunk_by(|a, b| a.0 == b.0) {
+        let heap = run[0].0;
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_all(run.iter().map(|&(_, first, n)| (first, n)));
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

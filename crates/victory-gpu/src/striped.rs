@@ -34,7 +34,7 @@ impl Striped {
 }
 
 /// This thread's slot.
-fn slot() -> usize {
+pub(crate) fn slot() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static SLOT: usize = NEXT.fetch_add(1, Relaxed) % SLOTS;

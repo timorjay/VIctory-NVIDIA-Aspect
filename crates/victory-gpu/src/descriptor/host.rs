@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+pub(crate) mod copies;
 mod keep;
 mod stamped;
 
@@ -182,6 +183,15 @@ pub(crate) struct HostHeap {
     /// 45), under the lock all of them need. (A free run that lies across
     /// the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
+    /// The blocks of dynamic slots the recording threads hand their tables
+    /// out of ([`dyn_blocks`]), one a thread by its turn
+    /// ([`crate::striped::slot`]; view heaps only): the slots of each still
+    /// to hand out, `[first, end)` among the dynamic ones. They are taken in
+    /// `next`'s set while a block holds them.
+    blocks: Box<[Mutex<(u32, u32)>]>,
+    /// How many slots the blocks hold all together (changed under a block's
+    /// lock): at most [`BLOCK_STRIPES`] blocks of [`BLOCK`].
+    idle: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -1902,6 +1912,84 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// Whether the recording threads take dynamic slots for their tables a
+/// block at a time (`VICTORY_DYN_BLOCKS=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// Every fresh table took the heap's one lock of its dynamic slots
+/// ([`HostHeap::dynamic`]), shared by every recording thread, and every
+/// table given back took it again (docs/bind-audit.md, "Not done"). With
+/// the switch a thread takes [`BLOCK`] slots at once and hands its tables
+/// of up to [`BLOCK_TABLE`] slots out of them under a lock of its own (one
+/// of [`BLOCK_STRIPES`], by the thread's turn, [`crate::striped::slot`]);
+/// the heap's lock is taken once a block. A list's tables go back under
+/// one take of it ([`HostHeap::release_all`]).
+///
+/// Exact as to slots: a table's slots go back when its list has run, as
+/// before, a table at a time (no count per block is needed: a block's
+/// slots are taken in the heap's set from the start, those it hands out
+/// are the table's, and what it did not hand out goes back when it is
+/// given up). What changes is where a table lies in the heap (the same
+/// descriptors in other slots). Room: the blocks hold at most
+/// `BLOCK_STRIPES * BLOCK` slots no table took (8,192 of the 262,144 or
+/// more); no block is taken while fewer than one slot in [`BLOCK_ROOM`] is
+/// free, and before a table would be refused every block gives back what
+/// it holds and the search is made again, so a table is refused only when
+/// the slots without any block would have refused it too (up to where
+/// earlier tables lie). Counted on the frame line ([`blocks_line`]).
+pub(crate) fn dyn_blocks() -> bool {
+    crate::asked!("VICTORY_DYN_BLOCKS")
+}
+
+/// Dynamic slots a thread takes at once ([`dyn_blocks`]).
+const BLOCK: u32 = 512;
+
+/// The longest table handed out of a block; longer ones are placed the old
+/// way (a block ends with less than this unused when the next table does
+/// not fit).
+const BLOCK_TABLE: u32 = BLOCK / 4;
+
+/// Blocks a heap holds at once, one a thread by its turn.
+const BLOCK_STRIPES: usize = 16;
+
+/// No block is taken while fewer than one dynamic slot in this many is free.
+const BLOCK_ROOM: u32 = 8;
+
+/// Since the last frame line ([`dyn_blocks`]): tables handed out of a
+/// block, blocks taken, tables placed the old way with the switch on, slots
+/// of blocks given back unused, times every block gave its slots back
+/// before a table would have been refused; lists whose tables went back
+/// under one take of the lock, and their tables.
+pub(crate) static BLOCKS: [crate::striped::Striped; 7] = [const { crate::striped::Striped::new() }; 7];
+
+/// `n` slots out of `block` (`[first, end)`), if it has them: the first's
+/// place.
+fn hand_out(block: &mut (u32, u32), n: u32) -> Option<u32> {
+    let (first, end) = *block;
+    (end - first >= n).then(|| {
+        block.0 += n;
+        first
+    })
+}
+
+/// For the frame-rate line (`split_line`), once blocks were used.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn blocks_line(frames: f64) {
+    let [handed, taken, old, tails, closed, lists, tables] = std::array::from_fn(|i| BLOCKS[i].take() as f64 / frames);
+    if !dyn_blocks() && handed + taken + old + tails + closed + lists == 0.0 {
+        return;
+    }
+    let idle: u32 = super::with_view_heap(|host| host.idle.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+    tracing::info!(
+        "dynamic descriptor slots per frame (VICTORY_DYN_BLOCKS {}): {handed:.0} tables handed out of a thread's block \
+         (without the heap's lock), {taken:.0} blocks of {BLOCK} taken, {old:.0} tables placed the old way (longer than \
+         {BLOCK_TABLE}, or no room for a block); {tails:.0} slots of blocks given back unused, {closed:.0} times every \
+         block gave its slots back before a table would have been refused; {lists:.0} lists gave back {tables:.0} \
+         tables under one take of the lock; {idle} slots in blocks of the largest heap now",
+        if dyn_blocks() { "on" } else { "off" }
+    );
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2014,6 +2102,8 @@ impl HostHeap {
             next: Mutex::new((0, Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            blocks: (0..if sampler { 0 } else { BLOCK_STRIPES }).map(|_| Mutex::new((0, 0))).collect(),
+            idle: std::sync::atomic::AtomicU32::new(0),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -2121,6 +2211,7 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2128,8 +2219,46 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let blocks = dyn_blocks();
+        let mut found = if blocks && n <= BLOCK_TABLE && !self.blocks.is_empty() {
+            self.out_of_block(n)
+        } else {
+            if blocks {
+                BLOCKS[2].add(1);
+            } else if self.idle.load(Relaxed) > 0 {
+                // (Switched off while blocks hold slots: they go back.)
+                self.close_blocks();
+            }
+            self.search(&mut self.next.lock().unwrap_or_else(|e| e.into_inner()), n)
+        };
+        // Before a table is refused, the slots the blocks hold that no table
+        // took go back, and the search is made again: blocks never refuse a
+        // table for want of slots they hold unused.
+        if found.is_none() && self.idle.load(Relaxed) > 0 {
+            self.close_blocks();
+            BLOCKS[4].add(1);
+            found = self.search(&mut self.next.lock().unwrap_or_else(|e| e.into_inner()), n);
+        }
+        let Some(first) = found else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            }
+            return None;
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        Some(self.count + first)
+    }
+
+    /// Under `next`'s lock (`guard`): `n` free slots in a row, taken; the
+    /// first's place among the dynamic slots.
+    fn search(&self, guard: &mut (u32, Taken), n: u32) -> Option<u32> {
+        let (next, taken) = guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
@@ -2145,22 +2274,69 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
             return None;
         };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken.set(first, first + n, true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        Some(first as u32)
+    }
+
+    /// [`HostHeap::dynamic`] with [`dyn_blocks`]: `n` slots (at most
+    /// [`BLOCK_TABLE`]) out of this thread's block, without `next`'s lock.
+    /// A block that has fewer left gives the rest back, and a new one of
+    /// [`BLOCK`] is taken under the lock while more than one slot in
+    /// [`BLOCK_ROOM`] is free; else the table is placed the old way, under
+    /// the same take of the lock. The first's place among the dynamic slots.
+    fn out_of_block(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut block = self.blocks[crate::striped::slot() % self.blocks.len()].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(first) = hand_out(&mut block, n) {
+            self.idle.fetch_sub(n, Relaxed);
+            BLOCKS[0].add(1);
+            return Some(first);
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        self.give_tail(&mut guard, &mut block);
+        if self.free.load(Relaxed) >= self.dynamic / BLOCK_ROOM
+            && let Some(at) = self.search(&mut guard, BLOCK)
+        {
+            *block = (at, at + BLOCK);
+            self.idle.fetch_add(BLOCK, Relaxed);
+            BLOCKS[1].add(1);
+            let first = hand_out(&mut block, n);
+            self.idle.fetch_sub(n, Relaxed);
+            BLOCKS[0].add(1);
+            return first;
+        }
+        BLOCKS[2].add(1);
+        self.search(&mut guard, n)
+    }
+
+    /// Under `next`'s lock (`guard`) and the block's: what `block` holds
+    /// that no table took goes back; it is empty then.
+    fn give_tail(&self, guard: &mut (u32, Taken), block: &mut (u32, u32)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (first, end) = std::mem::take(block);
+        if first < end {
+            let given = guard.1.set(first as usize, end as usize, false) as u32;
+            self.free.fetch_add(given, Relaxed);
+            self.too_long.store(u32::MAX, Relaxed);
+            self.idle.fetch_sub(end - first, Relaxed);
+            BLOCKS[3].add(u64::from(end - first));
+        }
+    }
+
+    /// Every block's slots that no table took go back (each block's lock,
+    /// then `next`'s, the order [`HostHeap::out_of_block`] takes them in).
+    fn close_blocks(&self) {
+        for block in &self.blocks {
+            let mut block = block.lock().unwrap_or_else(|e| e.into_inner());
+            if block.0 < block.1 {
+                let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                self.give_tail(&mut guard, &mut block);
+            }
+        }
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3294,6 +3470,28 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::release`] of several tables (first, count) under one
+    /// take of `next`'s lock ([`dyn_blocks`]): the same slots go back, and
+    /// the counts change by the same.
+    pub(crate) fn release_all(&self, tables: impl Iterator<Item = (u32, u32)>) {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut given, mut any) = (0u32, false);
+        for (first, n) in tables {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            if (at as usize) <= end {
+                given += guard.1.set(at as usize, end, false) as u32;
+                any = true;
+            }
+        }
+        if any {
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
@@ -3343,9 +3541,21 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             LISTED[1].add(1);
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+            let twin = made.twin && twins;
+            // (`VICTORY_TABLE_COPY_ONE`: written with the table's others.)
+            let pair = twin.then(|| (self.cpu(self.raw + index).ptr, views.slot(made.at + 1).ptr));
+            if copies::gathered(self.step as usize, self.cpu(index).ptr, views.slot(made.at).ptr, pair) {
+                self.note_written(index);
+                if twin {
+                    self.note_written(self.raw + index);
+                }
+            } else {
+                self.copy_from(index, views.slot(made.at));
+                if twin {
+                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                }
+            }
+            if twin {
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
@@ -3358,13 +3568,20 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.note_written(to);
+        let Some(host) = host() else { return };
+        // SAFETY: a slot of our heap, and one of this thread's heap.
+        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+
+    /// When slot `to` was written ([`HostHeap::written`]).
+    fn note_written(&self, to: u32) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
-        let Some(host) = host() else { return };
-        // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = to;
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6882,6 +7099,42 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
     }
+
+    #[test]
+    fn tables_out_of_blocks_give_every_slot_back() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let all = heap.free.load(Relaxed);
+        // Thirty tables of 30 on one thread: 17 fit a block (two slots of it
+        // go back when the 18th does not), 13 the next.
+        let tables: Vec<u32> = (0..30).map(|_| heap.out_of_block(30).unwrap()).collect();
+        assert_eq!(&tables[..3], &[0, 30, 60], "handed out in a row");
+        assert_eq!(tables[17], BLOCK, "the next block");
+        assert_eq!(all - heap.free.load(Relaxed), 17 * 30 + BLOCK);
+        assert_eq!(heap.idle.load(Relaxed), BLOCK - 13 * 30);
+        // Given back as the list's tables, the block's unused slots stay
+        // taken until it is given up.
+        heap.release_all(tables.iter().map(|&t| (heap.count + t, 30)));
+        assert_eq!(all - heap.free.load(Relaxed), BLOCK - 13 * 30);
+        heap.close_blocks();
+        assert_eq!((heap.free.load(Relaxed), heap.idle.load(Relaxed)), (all, 0));
+        // With fewer than one slot in BLOCK_ROOM free no block is taken.
+        let most = heap.dynamic(heap.dynamic - heap.dynamic / BLOCK_ROOM + 1).unwrap();
+        assert!(heap.out_of_block(10).is_some());
+        assert_eq!(heap.idle.load(Relaxed), 0);
+        heap.release(most, heap.dynamic - heap.dynamic / BLOCK_ROOM + 1);
+    }
+
+    #[test]
+    fn blocks_hand_out_what_they_hold() {
+        let mut block = (100, 100 + BLOCK);
+        assert_eq!(hand_out(&mut block, 30), Some(100));
+        assert_eq!(hand_out(&mut block, BLOCK - 30), Some(130));
+        assert_eq!(hand_out(&mut block, 1), None);
+        assert_eq!(block, (100 + BLOCK, 100 + BLOCK));
+    }
 }
 
 /// What is known of a record a list's tables hold, in that recording of the
@@ -6935,8 +7188,11 @@ impl ListViews {
     /// [`listed_keep`], the one used longest ago of up to [`Self::KEEP`]).
     /// `None` if no heap for them could be made.
     fn of(kept: &mut Vec<ListViews>, recording: u64) -> Option<&mut ListViews> {
-        #[cfg(feature = "diagnostics")]
         if kept.first().is_none_or(|v| v.recording != recording) {
+            // Copies gathered from these views are written before they may
+            // be emptied (`VICTORY_TABLE_COPY_ONE`).
+            copies::flush();
+            #[cfg(feature = "diagnostics")]
             listed_switch(recording);
         }
         // (Switched off: one, and the others' resources let go.)
