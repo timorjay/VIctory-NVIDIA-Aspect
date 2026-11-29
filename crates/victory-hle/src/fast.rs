@@ -59,3 +59,47 @@ pub(crate) fn dstorage(avoided: bool) {
     #[cfg(not(all(windows, feature = "diagnostics")))]
     let _ = avoided;
 }
+
+/// A task queue's or async call's path, for the count (`modules::xasync`).
+/// Each is behind its own switch, but for [`TaskPath::Threaded`], the way
+/// taken without `VICTORY_XTASK_TIMER`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TaskPath {
+    /// A look, filing or removal of an async call in its block's shard
+    /// (`VICTORY_XASYNC_SHARDS`).
+    Shard,
+    /// An `XAsyncBegin` that filed its call under one lock of its shard.
+    ShardBegin,
+    /// A delayed callback timed by the one timer thread (`VICTORY_XTASK_TIMER`).
+    Timed,
+    /// A delayed callback given a thread of its own (without the switch).
+    Threaded,
+    /// A submit that took the queue's monitors without copying them
+    /// (`VICTORY_XTASK_MONITORS_ARC`).
+    MonitorsShared,
+    /// A submit to a queue with no monitors, which took no lock for them.
+    MonitorsNone,
+    /// The process queue taken without its lock (`VICTORY_XTASK_LEAN`).
+    ProcessQueue,
+    /// A wait on a block already finished, answered from the block.
+    StatusDone,
+}
+
+/// Counts a task-queue path for the frame-rate line; nothing without
+/// diagnostics.
+#[inline(always)]
+pub(crate) fn task(kind: TaskPath) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    victory_gpu::titlecalls::task(match kind {
+        TaskPath::Shard => victory_gpu::titlecalls::Task::Shard,
+        TaskPath::ShardBegin => victory_gpu::titlecalls::Task::ShardBegin,
+        TaskPath::Timed => victory_gpu::titlecalls::Task::Timed,
+        TaskPath::Threaded => victory_gpu::titlecalls::Task::Threaded,
+        TaskPath::MonitorsShared => victory_gpu::titlecalls::Task::MonitorsShared,
+        TaskPath::MonitorsNone => victory_gpu::titlecalls::Task::MonitorsNone,
+        TaskPath::ProcessQueue => victory_gpu::titlecalls::Task::ProcessQueue,
+        TaskPath::StatusDone => victory_gpu::titlecalls::Task::StatusDone,
+    });
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = kind;
+}
