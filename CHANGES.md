@@ -8,6 +8,38 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## CPU-WORK, measured and merged (2026-11-29)
+
+Branch `CPU-WORK` (rounds one to four below, made without a Windows PC) ran in the title here for the first
+time and is merged, with eight of its switches on by default. RTX 5070, Ryzen 7 7700, 31 GB, Windows 10 19044,
+Series S 1080p, warm cache, from a copy of the same save.
+
+| Comparison | fps | Other |
+|---|---|---|
+| `CPU-WORK` at its defaults against its base `4d19562` (3 pairs, 300 s) | +0.3 (-1.3 to 1.9) | no new warnings |
+| `main` after the merge (`4980381`) against `main` before it (`c1922cf`), 3 pairs of 300 s | **+1.6 (0.3 to 2.9)**: 20.8 -> 22.2 | p95 frame -3.4 ms, preparing -4.9 ms, CPU -43 ms a frame; no warning only one side logs; frames at the same times match |
+
+The defaults, one commit each (each `=0` turns it off): `VICTORY_WC_NO_BACK` (`f4db3b8`, -2.2 ms of frame on its
+own), `VICTORY_SEND_DMA` (`55d96e6`), `VICTORY_PLAN_ONCE` (`7ade028`), `VICTORY_QUEUE_DUE_KNOWN` (`02d36da`),
+`VICTORY_TEXTURE_IN_PLACE_READ` (`86b00c9`), `VICTORY_RESET_ASIDE` (`79845e8`), `VICTORY_REFRESH_SCRATCH`
+(`960b364`) and `VICTORY_HELPER_CPUS=auto` (`4980381`). Every A/B-able switch was measured by `VICTORY_AB` in groups
+of three; the results, the rejected switches and the checks are in [docs/cpu-switches.md](docs/cpu-switches.md)
+("Measured on the PC").
+
+- **The submitting thread is no longer the whole limit.** A delay of 3.41 ms added there lengthened the frame by
+  0.99 ms (`VICTORY_PAD_US`): about 30% of time taken off that thread shows in the frame now. Several switches
+  that shorten it (`VICTORY_SEND_THREAD`, `VICTORY_CARD_RECORD_SEND`, `VICTORY_HELPER_PRIORITY`) do not move the frame.
+- **Fixed in testing:** the mesh launch stage declared the wrong shader flags and the validator refused it
+  (`ddf55f3`); the masked pass was compiled on the submitting thread with `VICTORY_UNDER_MASKS` off (`d418fae`).
+- **Rejected:** `VICTORY_REFRESH_STAMPS`, whose `=check` mode found stamped looks that disagree with the journal.
+- **Merged with the RAM branch:** texture staging that is let go and taken again now serves CPU-WORK's card
+  detiling, write-back staging, banded and partial detiling (partial only while the memory is held); `main`'s
+  allocator trim and budget packing stay, and CPU-WORK's duplicates are removed (its trim now renews preludes only,
+  off by default).
+- **Not checked:** the opening cutscene with `VICTORY_WC_NO_BACK` (upstream saw near-black frames; the test save
+  starts in the world). **Open:** `what_the_kernel_writes_through_is_not_guarded_for_another_view` fails in 1-3% of
+  parallel test runs since the branch's watch tests (never on one thread).
+
 ## The RAM and VRAM branch, measured and merged (2026-11-28)
 
 The three RAM passes below were made without a Windows PC. Measured here

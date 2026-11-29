@@ -1,12 +1,53 @@
 # CPU-WORK switches: what each does, and how to check it
 
 Branch `CPU-WORK` implements the findings of [cpu-research.md](cpu-research.md). Each finding sits behind a
-switch. All of them are **off by default**, except `VICTORY_WIDE_OWN`, which is on.
+switch. Most are off by default; the eight that gained in the title are on since the merge (below), and
+`VICTORY_WIDE_OWN` and `VICTORY_PLACED_WAITS` were on before.
 
-**None of this has run in the title.** The work was done on a Linux PC without Windows or a card. Every change was
-type-checked for `x86_64-pc-windows-msvc`, with and without diagnostics and with the tests, and checked with
-`cargo clippy`. No new warnings were added. Logic that could be lifted out of the Windows code was tested on Linux
-in scratch copies. The `victory-formats` and `victory-shader` tests ran in the tree. Nothing was measured.
+The work was done on a Linux PC without Windows or a card, and measured afterwards in the title on the PC below.
+
+## Measured on the PC (2026-11-29)
+
+RTX 5070, Ryzen 7 7700 (8 cores), 31 GB, Windows 10 19044, Series S 1080p, warm cache, from a copy of the same
+save in the world. Each switch was switched every 23 s in a 600 s run with two others (`VICTORY_AB`), and its effect
+fitted per phase against the scene's load (draws a frame); ± is one standard error. A deliberate delay of the
+submitting thread (`VICTORY_PAD_US=100`: +3.41 ms there) lengthened the frame by only 0.99 ms: about 30% of what
+is taken off that thread reaches the frame here, because the title's own work is nearly as long.
+
+**On by default since the merge** (each `=0` turns it off; `VICTORY_HELPER_CPUS=0`):
+
+| Switch | Frame ms | Submitting thread ms | Checks |
+|---|---|---|---|
+| `VICTORY_WC_NO_BACK` | -2.20 ± 0.14 | -4.09 | frames at the same times as without it match; no stale copies (`VICTORY_REFRESH_CHECK=1`); opening cutscene not checked |
+| `VICTORY_SEND_DMA` | -0.67 ± 0.40 | -0.80 (card idle -1.21) | no stale copies; debug layer clean |
+| `VICTORY_PLAN_ONCE` | -0.45 ± 0.27 | -0.13 | no stale copies |
+| `VICTORY_QUEUE_DUE_KNOWN` | -0.43 ± 0.30 | -0.13 | |
+| `VICTORY_REFRESH_SCRATCH` | -0.43 ± 0.17 with the others on (alone +0.08) | -1.16 | |
+| `VICTORY_TEXTURE_IN_PLACE_READ` | -0.36 ± 0.18 | +0.05 | no stale copies; frames whole |
+| `VICTORY_RESET_ASIDE` | -0.30 ± 0.30 | -0.54 | debug layer clean |
+| `VICTORY_HELPER_CPUS=auto` | -0.26 ± 0.17 | -0.33 | |
+
+Together (the first seven on): the frame 47.5 -> about 44 ms. `VICTORY_PLACED_WAITS`, on before, costs about
+0.2 ms and stays on (a correctness fix). `VICTORY_WIDE_OWN`, on before: no difference either way.
+
+**Faster on the submitting thread, not in the frame** (left off): `VICTORY_SEND_THREAD` (-1.22 ms there; no failures
+or device losses in 14 switches), `VICTORY_CARD_RECORD_SEND` (-3.4 ms there with the send thread),
+`VICTORY_HELPER_PRIORITY` (-1.07 there, the frame +0.20 alone and +0.68 with the others: the title's threads lose
+the CPU), `VICTORY_TEXTURE_HASH_EVERY=64`, `VICTORY_TEXTURE_HASH_BEHIND`, `VICTORY_FLUSH_BESIDE`.
+
+**Rejected:** `VICTORY_REFRESH_STAMPS` (its `=check` mode found 1-5 stamped looks a frame differing from the journal:
+it would leave needed refreshes out); `VICTORY_GUARD_HOT` (+4.88 ms); CPU-WORK's own `VICTORY_ALLOCATOR_TRIM` (+8 ms
+in the phase it turns on; main's allocator trim from the RAM branch is the one in use); `VICTORY_WIDE_PROBE_US`
+(+1.02), `VICTORY_PASSES_HOT` (+0.79), `VICTORY_SEND_COPIED_FIND` (+0.77), `VICTORY_PLACED_SNAPSHOT` (+0.73),
+`VICTORY_TEXTURE_SKIP_HASH` (+0.56), `VICTORY_DIRECT_CONSTANTS` (+0.33), `VICTORY_LAZY_COMPARE_MB` (preparing +0.49),
+`VICTORY_SEND_FUSED`, `VICTORY_NOTHING_NEW_BATCH`, `VICTORY_HELPER_OFF_SIBLING`.
+
+**No difference** (within about ±0.3 ms): the other A/B switches of sections 2 to 10, `VICTORY_CARD_DETILE` included
+(its shader compiled and ran). Not measured: the switches read once (`VICTORY_TEXTURE_XXH`, `VICTORY_WIDE_THREADS`,
+`VICTORY_CARD_MERGE`, the shader switches, `VICTORY_HEAP_WARM`, the UMA switches, `VICTORY_REBAR_COPIES_MB`,
+`VICTORY_MESH_LAUNCH` and the others marked "no"), and `VICTORY_ASK_SHARED` and `VICTORY_ASYNC_PRESENT`, which need
+`VICTORY_ASYNC_SUBMIT=1`.
+
 
 Switches marked **A/B** can be flipped while the title runs:
 `VICTORY_AB=23,<switch>[,<switch>...]` in a diagnostics build ([testing.md](testing.md)). The others are read
@@ -47,7 +88,7 @@ Suggested order:
 | `VICTORY_WIDE_CHAIN` | off | yes | One helper woken; each wakes the next while work remains | upstream | "helpers per frame" line |
 | `VICTORY_WIDE_THREADS=<n>\|auto38` | quarter, 2-6 | no | Helper count; `auto38` is upstream's 3/8 (6 on a 7700) | upstream 64d4931 | separate launches |
 | `VICTORY_HELPER_PRIORITY=1..3` | 0 | yes (2) | Helper priority, set before each job (3: time-critical) | upstream 80c70b7 | refreshes ms |
-| `VICTORY_HELPER_CPUS=auto\|<list>` | off | yes | Helpers kept to processors the title does not pin | Biskwit; research 11 | |
+| `VICTORY_HELPER_CPUS=auto\|<list>` | **auto** | yes | Helpers kept to processors the title does not pin | Biskwit; research 11 | |
 | `VICTORY_HELPER_OFF_SIBLING` | off | yes | A helper on its caller's SMT sibling stops taking items | research 11 | |
 | `VICTORY_PASSES_HOT=<us>` | 0 | yes (200) | Helpers stay awake while a submission is prepared | upstream | per-pass cost |
 
@@ -66,10 +107,10 @@ when the set grows.
 | `VICTORY_SEND_COPIED_FIND` | off | yes | Card copies found by start, not a walk of all | Kemerd | |
 | `VICTORY_ONE_JOIN` | off | yes | One wait for helpers per submission: refreshes are handed over and waited for only before title writes, shader use, snapshots and sending | RPCS3 offload; research 16 | captures, `VICTORY_REFRESH_CHECK=1` |
 | `VICTORY_FLUSH_BESIDE` | off | yes | The last flush runs on its own thread while preludes are recorded | El1xr 4c9f4e9b | |
-| `VICTORY_RESET_ASIDE` | off | yes | A list's prelude is reset with the list, off the submitting thread | El1xr 5875dfcc | `VICTORY_D3D12_DEBUG=1` once |
+| `VICTORY_RESET_ASIDE` | **on** | yes | A list's prelude is reset with the list, off the submitting thread | El1xr 5875dfcc | `VICTORY_D3D12_DEBUG=1` once |
 | `VICTORY_COPIED_SHARED` | off | yes | `Shadow::copied` read under a shared lock | El1xr 604d1212 | |
 | `VICTORY_HEAP_SYNC_FIRST` | off | yes | The heap-record round begins when a late submission takes the lock | upstream f1edd66 | "ranges held" waits |
-| `VICTORY_PLAN_ONCE` | off | yes | The card-step plan made once a submission | Biskwit | |
+| `VICTORY_PLAN_ONCE` | **on** | yes | The card-step plan made once a submission | Biskwit | |
 
 ## 4. Write watch (`watch.rs`)
 
@@ -91,7 +132,7 @@ when the set grows.
 | `VICTORY_CARD_RECORD_SEND` | off | yes | The card copies' lists recorded on the send thread (needs `SEND_THREAD`) | El1xr fe16a092 | debug layer once; captures |
 | `VICTORY_SEND_ONE_PASS` | off | yes | `send::take` planned in one walk (same output, tested) | LowStutter e4d5707, PR 1345 | |
 | `VICTORY_STREAM_COPY` | off | yes | Streaming stores into write-combined upload memory | research 10 | `copy_costs` test on the PC |
-| `VICTORY_SEND_DMA` | off | yes | The copy engine moves the sent bytes; CPU-side writers wait for it (gives way to `CARD_MERGE`) | research 06 stage A | waits near 0; captures |
+| `VICTORY_SEND_DMA` | **on** | yes | The copy engine moves the sent bytes; CPU-side writers wait for it (gives way to `CARD_MERGE`) | research 06 stage A | waits near 0; captures |
 | `VICTORY_SEND_FUSED` | off | yes | Refreshes write changed runs into the send memory while in cache | research 10 | runs falling back |
 | `VICTORY_UNDER_MASKS` | off | yes | Changed words under shader writes sent as one mask per 4 KiB | Biskwit 649f5df | captures |
 
@@ -102,7 +143,7 @@ when the set grows.
 | `VICTORY_LAZY_COMPARE_MB=<MiB>` (+ `VICTORY_LAZY_NARROW`) | 0 | yes (64) | Big card copies compared where written lately plus a rotating sweep | Neo 8556a378, upstream PR 501 | captures; a first write lands up to one sweep late |
 | `VICTORY_CARD_INDIRECT` | off | yes | The hash and compare passes as one `ExecuteIndirect` a list | research 16 | debug layer once; card ms |
 | `VICTORY_RESULT_RING` | off | yes | The compare's result area as a ring | El1xr cd42d77f | |
-| `VICTORY_WC_NO_BACK` (+ `_KB=1024`) | off | yes | Shader results of 1 MiB or more in write-combined title memory stay on the card | El1xr 00950ac4, upstream | **mandatory** captures of the opening cutscene and a route (upstream went near-black) |
+| `VICTORY_WC_NO_BACK` (+ `_KB=1024`) | **on** | yes | Shader results of 1 MiB or more in write-combined title memory stay on the card | El1xr 00950ac4, upstream | **mandatory** captures of the opening cutscene and a route (upstream went near-black) |
 | `VICTORY_CHANGED_RUNS` | off | yes | Changed bytes found 64 at a time as a mask (tested against the byte walk) | RipcuBAN | |
 | `VICTORY_HEAP_WARM` | off | yes, but run it alone | The view heap's host copies made on the loading screen | El1xr 0d40ef1a | first world frame over cold starts |
 | `VICTORY_CARD_MERGE=1\|2` (+ `_KEEP`) | off | no | Carded copies opened in place and refreshed by a compute pass on the card | research 06 stage B | `VICTORY_INPLACE_PROBE=2` first; captures |
@@ -119,7 +160,7 @@ when the set grows.
 | `VICTORY_TEXTURE_PARTIAL` | off | yes | Only the written blocks detiled (tested byte for byte) | PCSX2, Azahar | captures of streaming |
 | `VICTORY_TEXTURE_HASH_BEHIND` | off | yes | The blind hash on two threads of its own | El1xr 30ae8217 | |
 | `VICTORY_TEXTURE_WB_STAGING` | off | yes | Staging in cached system memory | research 08 | |
-| `VICTORY_TEXTURE_IN_PLACE_READ` | off | yes | Committed watched textures detiled in place | research 08 | |
+| `VICTORY_TEXTURE_IN_PLACE_READ` | **on** | yes | Committed watched textures detiled in place | research 08 | |
 | `VICTORY_CARD_DETILE` | off | yes | Detiling in a compute shader on the card (all modes the CPU detiler has; tested byte for byte in Rust) | Xenia, RPCS3 | the shader compiles (logged); captures; debug layer |
 | `VICTORY_TEXSPK_PASS_MS=<ms>` | 0 | yes (8) | A time budget for the texture pass | upstream | a texture can show a frame late |
 | `VICTORY_QUEUE_MARKS` | off | yes | Lock-free marks for the texture queue (part of upstream 2ff3e4a) | upstream | |
@@ -144,7 +185,7 @@ Both are in the shader cache's key, so each setting has its own cache. Measure w
 | `VICTORY_HELPER_PRIORITY` (wider) | 0 | yes | Also raises `victory-aside`, `victory-flush-beside` and the relay's landings; the heap-sync thread rechecks each round | 80c70b71 | no starvation at level 3 |
 | `VICTORY_EXACT_NO_WAIT` | off | yes | A texture refresh that meets a remap first reads the texture through the kernel and waits only if a page is away; keeps `TEXTURE_NO_WAIT=0`'s skin fix | 3cb7b8f1 | faces and the opening cutscene |
 | `VICTORY_QUEUE_BATCH` | off | yes | The texture pass tells the queue 16 slots at a time under one lock | abf1020d | late or black slots |
-| `VICTORY_QUEUE_DUE_KNOWN` | off | yes | What the queue knows of a slot comes with the due slots in the same lock take (uses `QUEUE_MARKS`' marks) | abf1020d | |
+| `VICTORY_QUEUE_DUE_KNOWN` | **on** | yes | What the queue knows of a slot comes with the due slots in the same lock take (uses `QUEUE_MARKS`' marks) | abf1020d | |
 | `VICTORY_PLACED_SNAPSHOT` | off | yes | Constants read only from bytes a copy at its place wrote are copied at the draw's place on the card; `VICTORY_PLACED_ORDER` now works only with it | af242dab (k0ma) | captures; debug layer once; card time |
 | `VICTORY_PLACED_WAITS` | **on** | yes | With card steps taken, a copy at its place that waits for flights refuses the plan. It closes a hole where such a copy read title memory before the flights landed. Refusing falls back to the wait: it may cost time, never the picture. `=0` is the old behaviour | found in the port | late waits |
 | `VICTORY_EARLY_DEPTH` | off | no (shader) | Pixel programs keep the console's early depth test (also the glass-over-heads fix) | 41b4a056 | glass in front of and behind characters |
@@ -164,7 +205,7 @@ smaller gains here.
 |---|---|---|---|---|---|
 | `VICTORY_DIRECT_CONSTANTS` (+ `_ORDER`) | off | yes | A table's constant view shown on its host copy instead of filled into upload memory at submission. The view is given back to its fill whenever its bytes could differ from the fill's. `_ORDER` lets draws read earlier card writes of their own submission in queue order, which changes the picture | 0038 (all of their submitting thread's waits, 170-590 ms a frame) | captures; `VICTORY_REFRESH_CHECK=1`; debug layer once |
 | `VICTORY_WATCH_RESERVATION` | off | yes | The submission's asking cut at reservation ends. Views and guarded groups are not sent to the kernel | 0045 (heavy median 129 -> 110 ms) | kernel askings and refusals; `VICTORY_REFRESH_CHECK=1` |
-| `VICTORY_TRIM_SUBMIT_CLOCKS`, `VICTORY_REFRESH_SCRATCH` | off | yes | One clock read per row of timed steps; no range list while the submission's asking stands; per-thread page buffers | 0053 | preparing ms (small) |
+| `VICTORY_TRIM_SUBMIT_CLOCKS`, `VICTORY_REFRESH_SCRATCH` | off; **on** for `REFRESH_SCRATCH` | yes | One clock read per row of timed steps; no range list while the submission's asking stands; per-thread page buffers | 0053 | preparing ms (small) |
 | `VICTORY_NO_DRAWS` | off | yes | Diagnostics only: nothing drawn (black), to measure the CPU floor | 0061 | not for play |
 | `VICTORY_ASYNC_PRESENT` (+ `VICTORY_FRAMES_AHEAD=2`) | off | yes | With `VICTORY_ASYNC_SUBMIT=1`: the title's present returns while at most n of its frames are not done. Adds up to n frames of latency, not blur | 0046, 0048 (p95 568 -> 262 ms) | latency; scene cuts with `SOFT_VIEWS` |
 | `VICTORY_BATCHED_RESIDENCY` | off | yes | Up to 256 blocks asked about in one QueryWorkingSetEx | 0002 (256 blocks 104 -> 6.6 µs) | heap pass time |
