@@ -586,6 +586,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
+    // Diagnostics: a delay on the title's thread before any work of ours (VICTORY_PAD_TITLE_SUBMIT_US).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::titlecalls::title_submit();
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

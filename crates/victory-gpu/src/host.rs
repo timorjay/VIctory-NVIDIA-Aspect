@@ -8599,6 +8599,7 @@ fn split_line(frames: f64) {
         if sender::on() { "on" } else { "off" },
     );
     threads_line(frames);
+    crate::titlecalls::line(frames);
     crate::heap_marks::line(frames);
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \

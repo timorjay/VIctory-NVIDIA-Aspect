@@ -158,7 +158,8 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        let found = host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        return padded(name, found);
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -172,7 +173,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
     let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
     match m.exports.iter().find(|e| e.name == name) {
-        Some(e) => e.address as *mut c_void,
+        Some(e) => crate::pad::bound(e.name, e.address) as *mut c_void,
         None => {
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
             std::ptr::null_mut()
@@ -180,11 +181,25 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+/// Diagnostics: a function the title looks up by name that
+/// `VICTORY_PAD_HLE` names is the stub that spins first (`crate::pad`), as
+/// at import binding.
+fn padded(name: *const u8, found: *mut c_void) -> *mut c_void {
+    if !crate::pad::wanted() || (name as usize) < 0x1_0000 || found.is_null() {
+        return found;
+    }
+    // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+    match unsafe { CStr::from_ptr(name.cast()) }.to_str() {
+        Ok(name) => crate::pad::bound(name, found as usize) as *mut c_void,
+        Err(_) => found,
+    }
+}
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() || runtime::image_path(module as usize).is_some() {
+    if module.is_null() || runtime::is_image(module as usize) {
         return None;
     }
     let symbol = if (name as usize) < 0x1_0000 {
@@ -203,7 +218,7 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
 /// took no reference on them, so the host's count must not drop.
 pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
     if registry().iter().any(|m| handle(m) == module)
-        || runtime::image_path(module as usize).is_some()
+        || runtime::is_image(module as usize)
     {
         return 1;
     }
@@ -325,7 +340,9 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
+    // (The default list, made once: not some forty strings at every call.)
+    static HOST: std::sync::LazyLock<HostPolicy> = std::sync::LazyLock::new(HostPolicy::default);
+    let host_dll = HOST.allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
@@ -430,8 +447,130 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
+    if crate::fast::asked!("VICTORY_HLE_FAST_THREAD") {
+        return given::set(thread, priority, |thread, priority| {
+            // SAFETY: as below.
+            unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+        });
+    }
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+}
+
+/// `VICTORY_HLE_FAST_THREAD=1` (off unless asked for; `VICTORY_AB` can flip
+/// it): a thread of the title's that sets its own priority (by the pseudo
+/// handle `GetCurrentThread` gives) to the one it set last through us is not
+/// asked of the system again, a call into the kernel of about a microsecond.
+/// Job systems raise and lower their workers around jobs; how often the title
+/// does is for the profile to say (`docs/hle-hot-calls.md`).
+///
+/// Nothing else changes a title thread's priority behind its back: our own
+/// threads' calls are on our threads (`victory-gpu` `cores.rs`, `sender.rs`,
+/// `pipeline/make.rs`, all on threads of ours or handles of them). A call
+/// through any other handle may be for this thread, so it makes every
+/// thread's last priority unknown ([`EPOCH`], counted before and after the
+/// call). The modes `THREAD_MODE_BACKGROUND_BEGIN` and `_END` are never
+/// skipped (the second begin fails), and make the thread's last priority
+/// unknown. Not seen: a priority changed by a call of the host's the title
+/// makes itself (MMCSS's `AvSetMmThreadCharacteristics`, `avrt.dll`, passes
+/// through; so does `NtSetInformationThread`): with such calls in the
+/// title's imports, keep this off.
+mod given {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Counted on every call through a handle other than the pseudo one.
+    pub(super) static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        /// The priority this thread set itself to last through us, and the
+        /// [`EPOCH`] read before that call.
+        static LAST: std::cell::Cell<Option<(i32, u64)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// `GetCurrentThread`'s pseudo handle.
+    const CURRENT_THREAD: isize = -2;
+    /// The priorities a thread may have (idle to time-critical); the other
+    /// values are modes.
+    const LEVELS: std::ops::RangeInclusive<i32> = -15..=15;
+
+    /// [`super::SetThreadPriority`]'s call `real` of the system's, unless
+    /// it would change nothing.
+    pub(super) fn set(thread: *mut c_void, priority: i32, real: impl Fn(*mut c_void, i32) -> i32) -> i32 {
+        if thread as isize != CURRENT_THREAD {
+            EPOCH.fetch_add(1, Ordering::AcqRel);
+            let done = real(thread, priority);
+            EPOCH.fetch_add(1, Ordering::AcqRel);
+            return done;
+        }
+        if !LEVELS.contains(&priority) {
+            LAST.set(None);
+            return real(thread, priority);
+        }
+        let epoch = EPOCH.load(Ordering::Acquire);
+        if LAST.get() == Some((priority, epoch)) {
+            crate::fast::taken(crate::fast::Fast::Priority);
+            return 1;
+        }
+        let done = real(thread, priority);
+        LAST.set((done != 0).then_some((priority, epoch)));
+        done
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        #[test]
+        fn the_same_priority_again_is_not_asked_of_the_system() {
+            std::thread::spawn(|| {
+                let calls = Cell::new(0);
+                let real = |_: *mut c_void, _: i32| {
+                    calls.set(calls.get() + 1);
+                    1
+                };
+                let me = CURRENT_THREAD as *mut c_void;
+                assert_eq!(set(me, 1, real), 1);
+                assert_eq!(set(me, 1, real), 1);
+                assert_eq!(calls.get(), 1);
+                // Another priority is set.
+                assert_eq!(set(me, -1, real), 1);
+                assert_eq!(calls.get(), 2);
+                // A call through another handle may have been for this thread.
+                assert_eq!(set(0x1234 as *mut c_void, 2, real), 1);
+                assert_eq!(set(me, -1, real), 1);
+                assert_eq!(calls.get(), 4);
+                // A mode always goes through, and forgets the priority.
+                const BACKGROUND_BEGIN: i32 = 0x1_0000;
+                assert_eq!(set(me, BACKGROUND_BEGIN, real), 1);
+                assert_eq!(set(me, BACKGROUND_BEGIN, real), 1);
+                assert_eq!(set(me, -1, real), 1);
+                assert_eq!(calls.get(), 7);
+                assert_eq!(set(me, -1, real), 1);
+                assert_eq!(calls.get(), 7);
+            })
+            .join()
+            .unwrap();
+        }
+
+        #[test]
+        fn a_refused_priority_is_asked_again() {
+            std::thread::spawn(|| {
+                let calls = Cell::new(0);
+                let refused = |_: *mut c_void, _: i32| {
+                    calls.set(calls.get() + 1);
+                    0
+                };
+                let me = CURRENT_THREAD as *mut c_void;
+                assert_eq!(set(me, 2, refused), 0);
+                assert_eq!(set(me, 2, refused), 0);
+                assert_eq!(calls.get(), 2);
+            })
+            .join()
+            .unwrap();
+        }
+    }
 }
 
 /// The thread's name (`SetThreadDescription`), or its id, for the log.
