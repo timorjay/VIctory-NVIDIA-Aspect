@@ -190,6 +190,31 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// Whether the title's ray-tracing structure builder may run
+/// (`VICTORY_BVH_BUILDER=1`, read once; the runtime's
+/// `pipeline::builder_allowed` reads the same switch). Translation changes
+/// made only for the builder and the programs that feed it ask this, so that
+/// without the switch every translation is what it was before them: the
+/// tail lanes of thread-counted builder dispatches (`lower::partial_lanes`,
+/// nightmarecatt/VIctory-NVIDIA a40f280f from cgbj-fork 3a95566c) and
+/// reservations on a shared-memory counter in wave64 programs
+/// (`lower::wave_local`, nightmarecatt/VIctory-NVIDIA 28a451a8). Part of the
+/// translation: the shader cache keys on it.
+pub fn bvh_builder() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BVH_BUILDER.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`bvh_builder`], for its thread only.
+    pub(crate) static TEST_BVH_BUILDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
@@ -595,7 +620,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    let p = crate::spill::build(&native)?;
+    let mut p = crate::spill::build(&native)?;
+    p.partial_lanes = lower::partial_lanes(&native, &p);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);

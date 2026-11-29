@@ -73,6 +73,12 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// A per-material ray-tracing resolve (`*:CS_RaytracingResolve`) whose
+    /// pipelines are made without waiting ([`make::async_resolves`]): worked
+    /// out at creation, before the container is let go, and only with the
+    /// structure builder (always `false` without `VICTORY_BVH_BUILDER=1`).
+    #[cfg(windows)]
+    pub(crate) rt_resolve: bool,
     /// Boxed: most containers are never translated, and a translation
     /// inline was some 270 bytes of each.
     #[cfg(windows)]
@@ -131,6 +137,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 builder: OnceLock::new(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                rt_resolve: stage == "compute" && make::async_resolves() && make::rt_resolve(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -377,12 +385,20 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the structure builder may run at all (`VICTORY_BVH_BUILDER=1`,
+/// read once; see [`Builder`]). What is done only for the builder (its
+/// sizes read back, its resolves made without waiting) asks this, so that
+/// without the switch nothing changes.
+pub(crate) fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());

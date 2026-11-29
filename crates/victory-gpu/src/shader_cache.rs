@@ -119,6 +119,11 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // nightmarecatt/VIctory-NVIDIA a40f280f (cgbj-fork 3a95566c): translations
+            // made only for the structure builder (`victory_shader::emit::bvh_builder`),
+            // and the builder's tail lanes masked.
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_PARTIAL_LANES",
             // Neo 37b0ace: waterfall loops proven by their shape.
             "VICTORY_WATERFALL_SHAPE",
             // ToLIManl/VIctory-Hydra: LDS barriers between disjoint writes left out.

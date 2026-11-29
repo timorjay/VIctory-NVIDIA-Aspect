@@ -54,6 +54,11 @@ pub struct Program {
     /// hardware or a called fetch routine set up (user SGPRs, system values,
     /// vertex inputs).
     pub inputs: Vec<(Reg, Value)>,
+    /// A builder program dispatched by a count of threads whose lanes past
+    /// the count cannot leave at once: they start with their EXEC bit clear
+    /// (`emit/lower.rs` `partial_lanes`). Always `false` without
+    /// `VICTORY_BVH_BUILDER=1`.
+    pub partial_lanes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,7 +240,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     split_irreducible(&mut blocks)?;
 
-    Ok(rename(blocks, wave64, vgprs))
+    Ok(rename(blocks, wave64, vgprs, false))
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -621,7 +626,7 @@ fn unspill(
 }
 
 /// Rename register reads and writes after changing edges in a reducible graph.
-fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
+fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16, partial_lanes: bool) -> Program {
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -685,6 +690,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
         vgprs,
         blocks,
         inputs,
+        partial_lanes,
     }
 }
 
@@ -718,7 +724,7 @@ pub(crate) fn thread_edges(
     }
     link(&mut blocks);
     split_irreducible(&mut blocks)?;
-    Ok(rename(blocks, p.wave64, p.vgprs))
+    Ok(rename(blocks, p.wave64, p.vgprs, p.partial_lanes))
 }
 
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
@@ -755,7 +761,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     }
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
-    Some(rename(blocks, p.wave64, p.vgprs))
+    Some(rename(blocks, p.wave64, p.vgprs, p.partial_lanes))
 }
 
 /// As [`without_early_outs`], and also without the branches that only skip a
@@ -910,7 +916,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     }
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
-    Some(rename(blocks, p.wave64, p.vgprs))
+    Some(rename(blocks, p.wave64, p.vgprs, p.partial_lanes))
 }
 
 /// Placeholder before renaming.

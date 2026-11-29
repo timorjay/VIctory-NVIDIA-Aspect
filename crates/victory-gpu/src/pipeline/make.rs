@@ -59,7 +59,45 @@ pub(crate) struct Pending {
     /// wait for it now ([`boost`]).
     maker: AtomicUsize,
     waiters: AtomicU32,
+    /// A per-material ray-tracing resolve ([`async_resolves`]): while it is
+    /// being made its dispatches are dropped at once, never waited for, and
+    /// it is made on at most [`resolve_limit`] workers.
+    no_wait: bool,
 }
+
+/// Whether per-material ray-tracing resolves (`*:CS_RaytracingResolve`) are
+/// made in the background without a draw waiting for them: only with the
+/// structure builder (`VICTORY_BVH_BUILDER=1`,
+/// [`super::builder_allowed`]); `VICTORY_RT_ASYNC_RESOLVE=0` turns it off
+/// then. Read once.
+///
+/// Why: there are about a thousand of these programs, and the card's driver
+/// takes seconds for one. In fxceless/victory-fork's run 403 (ray tracing
+/// on), for the 3 minutes some were being made, the threads that record the
+/// title's lists slept the frame's wait budget on them and dropped the
+/// dispatch anyway: 279 ms a frame (20 readings) against 54 ms (5 readings)
+/// once none was being made, at the same 3,000-4,000 draws.
+///
+/// Source: nightmarecatt/VIctory-NVIDIA c2a12b23, adapted from
+/// fxceless/victory-fork 52dfd12e (there opt-in with
+/// `VICTORY_RT_ASYNC_RESOLVE=1` besides the builder; here on with the
+/// builder, which is itself opt-in).
+pub(super) fn async_resolves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::builder_allowed() && std::env::var_os("VICTORY_RT_ASYNC_RESOLVE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a compute container is a per-material ray-tracing resolve: its
+/// bytes name `CS_RaytracingResolve` (as fxceless/victory-fork 52dfd12e
+/// finds them). Asked only with [`async_resolves`].
+pub(super) fn rt_resolve(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytracingResolve";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Dispatches dropped because their resolve was still being made
+/// ([`Pending::no_wait`]), since the start.
+static NOT_WAITED: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
@@ -111,7 +149,10 @@ impl Pending {
         let described = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
         key.update(described.as_bytes());
         let graphics = graphics.map(|g| shared(g, &described));
+        // (`Shader::rt_resolve` is false without the builder.)
+        let no_wait = graphics.is_none() && shaders.iter().any(|s| s.rt_resolve);
         Pending {
+            no_wait,
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
@@ -287,8 +328,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        hurry(p);
-        wait(p, crate::frame::current());
+        if p.no_wait {
+            // Dropped at once while it is being made ([`async_resolves`]).
+            let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    being_made = WAITING.load(Ordering::Relaxed),
+                    "ray-tracing resolves dropped while their pipeline is being made, not waited for (VICTORY_RT_ASYNC_RESOLVE=0: waited for)"
+                );
+            }
+        } else {
+            hurry(p);
+            wait(p, crate::frame::current());
+        }
     }
     p.made.get()?.as_deref()
 }
@@ -393,6 +446,26 @@ fn wait(p: &Pending, frame: u64) {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
+    if waited >= Duration::from_millis(50) && async_resolves() {
+        // Which pipeline a frame's wait went on, with the builder
+        // (nightmarecatt/VIctory-NVIDIA c2a12b23 logs it in every run).
+        static LONG: AtomicU64 = AtomicU64::new(0);
+        static LONG_MS: AtomicU64 = AtomicU64::new(0);
+        let ms = waited.as_millis() as u64;
+        let all_ms = LONG_MS.fetch_add(ms, Ordering::Relaxed) + ms;
+        let n = LONG.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() || n.is_multiple_of(64) {
+            tracing::info!(
+                n,
+                all_ms,
+                ms,
+                made = p.made.get().is_some(),
+                being_made = WAITING.load(Ordering::Relaxed),
+                shaders = ?p.shaders,
+                "a host pipeline was waited for 50 ms or more"
+            );
+        }
+    }
     if wait_once() && p.made.get().is_none() {
         let before = p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
         if Duration::from_micros(before) + waited >= budget {
@@ -453,6 +526,20 @@ fn slow_limit() -> usize {
     })
 }
 
+/// How many workers may make ray-tracing resolves at once
+/// ([`Pending::no_wait`]): all but a quarter of them (at least one), which
+/// stay free for the pipelines draws ask for. nightmarecatt/VIctory-NVIDIA
+/// c2a12b23 (fxceless/victory-fork 52dfd12e).
+fn resolve_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| resolve_limit_of(configured_workers()))
+}
+
+/// [`resolve_limit`] for `workers` workers.
+fn resolve_limit_of(workers: usize) -> usize {
+    workers.saturating_sub((workers / 4).max(1)).max(1)
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -467,6 +554,16 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Requested per-material ray-tracing resolves ([`Pending::no_wait`]),
+    /// those started early, and how many are being made ([`resolve_limit`]).
+    /// They are hundreds at once and take seconds each: in the one line of
+    /// requested pipelines every other pipeline a draw asked for stood behind
+    /// them (fxceless/victory-fork run 405: 300 ms frames with the resolves
+    /// not waited for, 90 to 530 draws a frame dropped). Empty without the
+    /// builder.
+    resolves: VecDeque<Arc<Pending>>,
+    early_resolves: VecDeque<Arc<Pending>>,
+    resolves_now: usize,
 }
 
 impl Queue {
@@ -478,6 +575,9 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            resolves: VecDeque::new(),
+            early_resolves: VecDeque::new(),
+            resolves_now: 0,
         }
     }
 
@@ -493,7 +593,13 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if p.no_wait {
+            if priority == REQUESTED {
+                self.resolves.push_back(p.clone());
+            } else {
+                self.early_resolves.push_back(p.clone());
+            }
+        } else if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -516,9 +622,16 @@ impl Queue {
             let requested = |list: &mut VecDeque<Arc<Pending>>| {
                 std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
             };
-            p = requested(&mut self.urgent)
-                .or_else(|| requested(&mut self.requested))
-                .or_else(|| unclaimed(&mut self.early));
+            p = requested(&mut self.urgent).or_else(|| requested(&mut self.requested));
+            // Ray-tracing resolves after the requested ones, on so many
+            // workers ([`resolve_limit`]); none without the builder.
+            let resolves = self.resolves_now < resolve_limit();
+            if p.is_none() && resolves {
+                p = requested(&mut self.resolves);
+            }
+            if p.is_none() {
+                p = unclaimed(&mut self.early);
+            }
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -526,8 +639,14 @@ impl Queue {
                     self.slow_now += 1;
                 }
             }
+            if p.is_none() && resolves {
+                p = unclaimed(&mut self.early_resolves);
+            }
         }
         let p = p?;
+        if p.no_wait {
+            self.resolves_now += 1;
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
@@ -698,17 +817,26 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
-fn workers() -> bool {
-    static RUNNING: OnceLock<bool> = OnceLock::new();
-    *RUNNING.get_or_init(|| {
-        let mut running = false;
-        let workers = worker_count(
+/// The general workers' count ([`worker_count`] of `VICTORY_PIPELINE_WORKERS`
+/// and the logical processors), worked out once.
+fn configured_workers() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        worker_count(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
-        );
+        )
+    })
+}
+
+/// Starts the workers ([`configured_workers`]) on first use.
+fn workers() -> bool {
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    *RUNNING.get_or_init(|| {
+        let mut running = false;
+        let workers = configured_workers();
         tracing::info!(workers, "pipeline workers");
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
@@ -756,9 +884,13 @@ fn workers() -> bool {
                                 )
                             };
                         }
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        if p.no_wait || p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
+                            if p.no_wait {
+                                queue.resolves_now -= 1;
+                            } else {
+                                queue.slow_now -= 1;
+                            }
                             AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -899,6 +1031,59 @@ mod tests {
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// Ray-tracing resolves ([`Pending::no_wait`]) go after the requested
+    /// pipelines, share one budget of workers ([`resolve_limit`]) whether
+    /// requested or started early, and one promoted is claimed once
+    /// (after nightmarecatt/VIctory-NVIDIA c2a12b23's test).
+    #[test]
+    fn rt_resolves_share_one_worker_budget_and_are_claimed_once() {
+        let resolve = || {
+            let mut p = Pending::new(Vec::new(), None);
+            p.no_wait = true;
+            Arc::new(p)
+        };
+        let (early, promoted) = (resolve(), resolve());
+        let regular = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&promoted, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&promoted, REQUESTED, false), Some(false));
+        assert_eq!(queue.push_as(&regular, REQUESTED, false), Some(true));
+
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &regular));
+        assert_eq!(queue.resolves_now, 0);
+        queue.resolves_now = resolve_limit();
+        assert!(queue.pop(false, 1).is_none());
+        queue.resolves_now = 0;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        assert_eq!(queue.resolves_now, 1);
+        queue.resolves_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// All but a quarter of the workers, at least one, make resolves.
+    #[test]
+    fn resolves_leave_a_quarter_of_the_workers() {
+        assert_eq!(resolve_limit_of(1), 1);
+        assert_eq!(resolve_limit_of(2), 1);
+        assert_eq!(resolve_limit_of(4), 3);
+        assert_eq!(resolve_limit_of(16), 12);
+    }
+
+    /// Without the structure builder no pipeline is a resolve made without
+    /// waiting (the test runs without `VICTORY_BVH_BUILDER`).
+    #[test]
+    fn no_resolve_is_left_unwaited_without_the_builder() {
+        if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+            return;
+        }
+        assert!(!async_resolves());
+        assert!(!Pending::new(Vec::new(), None).no_wait);
+        assert!(rt_resolve(b"..xx:CS_RaytracingResolve.."));
+        assert!(!rt_resolve(b"CS_ScreenProbes_TemporalResolve"));
     }
 
     /// Passes over the screen go before all others, and workers of their own
