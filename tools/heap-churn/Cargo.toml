@@ -1,0 +1,17 @@
+[package]
+name = "heap-churn"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Replays the allocation pattern of host-list resets and submissions, made anew or kept, offline"
+
+# Not one of the workspace's members (crates/*, apps/*, xtask): built on its
+# own, `cargo run --release --manifest-path tools/heap-churn/Cargo.toml`.
+[workspace]
+
+[dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
+[profile.release]
+debug = false

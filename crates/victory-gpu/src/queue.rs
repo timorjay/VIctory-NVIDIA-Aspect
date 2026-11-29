@@ -328,10 +328,19 @@ pub(crate) fn release_held(all: bool) {
     }
     let _looking = crate::timeline::span("looking at what queues hold");
     let _one = lock(&RELEASING);
+    // (`VICTORY_SUBMIT_ROOM`: one list for every look, this thread's spare.)
+    let mut queues = crate::host::room::Spare::take(&crate::host::room::QUEUES, 0);
     loop {
-        let queues = lock(&WAITING).clone();
+        if crate::host::room::submit_room() {
+            let waiting = lock(&WAITING);
+            crate::host::room::reused(u64::from(!waiting.is_empty() && queues.capacity() >= waiting.len()));
+            queues.clear();
+            queues.extend_from_slice(&waiting);
+        } else {
+            *queues = lock(&WAITING).clone();
+        }
         let mut moved = false;
-        for q in queues {
+        for &q in queues.iter() {
             // SAFETY: a live queue: one released is taken off the list.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);

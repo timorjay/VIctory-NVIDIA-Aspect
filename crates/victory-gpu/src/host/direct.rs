@@ -181,6 +181,15 @@ pub(super) struct Directs {
 }
 
 impl Directs {
+    /// Emptied as a new one is, its list keeping room for `room` entries
+    /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
+    pub(super) fn emptied(&mut self, room: usize) {
+        use super::room::Emptied as _;
+        let Directs { all, decided } = self;
+        all.emptied(room);
+        *decided = false;
+    }
+
     /// Whether the fill at step `i` is left out of the submission under way:
     /// its slot shows the host copy. Not outside a submission (the joining of
     /// parts asks before one): the fill counts as before there.
