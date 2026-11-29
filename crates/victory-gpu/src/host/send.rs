@@ -646,7 +646,7 @@ fn covered(notes: &[(usize, usize, u32, u64)], a: usize, b: usize) -> Option<Vec
 
 /// Whether the runs go from the copies' CPU sides into the submission's
 /// memory by the card's copy engine, and not by the submitting thread
-/// (`VICTORY_SEND_DMA=1`; off by default; with `VICTORY_AB` naming it, on
+/// (on by default, `VICTORY_SEND_DMA=0` off; with `VICTORY_AB` naming it, on
 /// and off while the title runs: a CPU side's writer waits for any send
 /// copy still running, whichever way the next submission sends).
 ///
@@ -669,7 +669,7 @@ fn covered(notes: &[(usize, usize, u32, u64)], a: usize, b: usize) -> Option<Vec
 /// `VICTORY_REFRESH_CHECK=1` / `upcheck` and captures, against the switch
 /// off, and the waits counted in the line of [`log`].
 pub(super) fn dma() -> bool {
-    crate::asked!("VICTORY_SEND_DMA")
+    crate::toggled!("VICTORY_SEND_DMA")
 }
 
 /// Before a CPU side of a copy in the card's memory is written: returns
