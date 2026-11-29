@@ -699,6 +699,27 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
     same
 }
 
+/// Whether console wave64 programs that reserve slots on a counter in the group's shared
+/// memory are taken by [`wave_local`] and [`lds_meetings`]: the ray-tracing scene's builders
+/// (`CS_CollectTriangles_Meshlets`: `ds_add_rtn_u32`; `Emit_Dynamic_Model_*`), which fill
+/// what the structure builder builds from, and were refused by the check. Only with
+/// `VICTORY_BVH_BUILDER=1` ([`super::bvh_builder`]): without it every program translates as
+/// it did. Source: nightmarecatt/VIctory-NVIDIA 28a451a8.
+fn shared_counters() -> bool {
+    super::bvh_builder()
+}
+
+/// A shared-memory atomic that adds to, or folds into, one word (with or without the old
+/// value back), as [`wave_local`] takes a reservation on a group counter. Always `false`
+/// without [`shared_counters`]. nightmarecatt/VIctory-NVIDIA 28a451a8.
+fn ds_atomic(name: &str) -> bool {
+    shared_counters()
+        && matches!(
+            name.replace("_rtn", "").as_str(),
+            "ds_add_u32" | "ds_min_u32" | "ds_max_u32" | "ds_min_i32" | "ds_max_i32" | "ds_or_b32" | "ds_and_b32" | "ds_xor_b32"
+        )
+}
+
 /// What a register value holds, for [`wave_local`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wave {
@@ -728,6 +749,10 @@ enum Wave {
 // shortcut: `v_readfirstlane` of a value that differs between lanes is taken as it is (this
 // host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
 // the only mix of old and new lanes that is looked at.
+///
+/// With `VICTORY_BVH_BUILDER=1` ([`shared_counters`]) the reservation may also be on a counter
+/// in the group's shared memory ([`ds_atomic`]), and a guarded write of a plain value over a
+/// wave-dependent one is read as the plain value by instructions under the same guard.
 pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
     use super::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
@@ -782,6 +807,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
+            // a shared-memory atomic on a group counter: its data, as a buffer atomic's
+            Fields::Ds { data, gds: false, .. } if ds_atomic(name) => data.clone(),
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
@@ -870,7 +897,21 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
             // the reservation: the first lane adds its wave's total to a shared counter
-            (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
+            (_, [Wave::Total(op)]) if name.contains("_atomic_") || ds_atomic(name) => {
+                // the same reservation on a counter in the group's shared memory
+                // (`CS_CollectTriangles_Meshlets`: `ds_add_rtn_u32`): every host wave's
+                // first lane reserves its own wave's count
+                let ds_want = match op {
+                    Op::AddU => "ds_add_u32",
+                    Op::MinU => "ds_min_u32",
+                    Op::MaxU => "ds_max_u32",
+                    Op::MinI => "ds_min_i32",
+                    Op::MaxI => "ds_max_i32",
+                    Op::Or => "ds_or_b32",
+                    Op::And => "ds_and_b32",
+                    Op::Xor => "ds_xor_b32",
+                    _ => "",
+                };
                 let want = match op {
                     Op::AddU => "buffer_atomic_add",
                     Op::MinU => "buffer_atomic_umin",
@@ -882,7 +923,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                     Op::Xor => "buffer_atomic_xor",
                     _ => "",
                 };
-                if name != want || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                let named_as = name == want || !ds_want.is_empty() && ds_atomic(name) && name.replace("_rtn", "") == ds_want;
+                if !named_as || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err(TOTAL);
                 }
                 reserved = true;
@@ -895,6 +937,10 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     let sections: Vec<_> = (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
     let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
+        // A guarded write of a plain value over a wave-dependent one: its guard and the
+        // written kind. Read under the same guard, only the written lanes are seen. (Empty
+        // without [`shared_counters`].)
+        let mut partial: HashMap<Value, (Bool, Wave)> = HashMap::new();
         for &b in &order {
             let block = &p.blocks[b];
             for phi in &block.phis {
@@ -941,7 +987,23 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if name.starts_with("s_cbranch") {
                     continue; // with the block's exit, below
                 }
-                let (k, reserved) = match step(inst, kind, firsts) {
+                let lifted: Vec<(Value, Wave)> = match st.guards[b][i] {
+                    Some(g) if !partial.is_empty() => inst
+                        .reads
+                        .iter()
+                        .filter_map(|&(_, v)| partial.get(&v).filter(|(pg, _)| *pg == g).map(|&(_, k)| (v, k)))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let saved: Vec<(Value, Wave)> = lifted.iter().map(|&(v, _)| (v, of(kind, Some(v)))).collect();
+                for &(v, k) in &lifted {
+                    put(kind, v, k);
+                }
+                let stepped = step(inst, kind, firsts);
+                for (v, k) in saved {
+                    put(kind, v, k);
+                }
+                let (k, reserved) = match stepped {
                     Ok(r) => r,
                     Err(why) if check => return Err((inst.machine.offset, why)),
                     Err(_) => (Wave::Mixed, false),
@@ -973,6 +1035,11 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                         && kw == Wave::Plain
                         && matches!(of(kind, inst.read(r)), Wave::First | Wave::Total(_) | Wave::Prefix)
                     {
+                        if let Some(g) = st.guards[b][i]
+                            && shared_counters()
+                        {
+                            partial.insert(w, (g, kw));
+                        }
                         kw = Wave::Mixed;
                     }
                     put(kind, w, kw);
@@ -1141,6 +1208,15 @@ fn lds_order(p: &crate::ir::Program, st: &Structured, waits: impl Fn(usize) -> b
 /// joined without an all-lane block between them): refused.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
 /// Accesses in `unordered` ([`lds_order`]) need no meeting and are left out of it.
+///
+/// With each host wave a wave of its own ([`with_local_waves`]) and [`shared_counters`]
+/// (`VICTORY_BVH_BUILDER=1`), an atomic that adds to or folds into one word
+/// (`ds_add_rtn_u32`, the reservation on a group counter that [`wave_local`] checked) is not
+/// ordered against the region's reads: atomics on the console's group counter already race
+/// between its waves, and its result goes only to the wave's own slots
+/// (`CS_CollectTriangles_Meshlets`, which fills the ray-tracing scene;
+/// nightmarecatt/VIctory-NVIDIA 28a451a8).
+/// shortcut: the region's reads are taken not to read that counter.
 fn lds_meetings(
     p: &crate::ir::Program,
     st: &Structured,
@@ -1175,6 +1251,8 @@ fn lds_meetings(
     // per region: LDS reads, LDS writes
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
+    let mut atomics = vec![false; n];
+    let local = LOCAL_WAVES.get();
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
@@ -1190,6 +1268,8 @@ fn lds_meetings(
             }
             if name.starts_with("ds_read") {
                 reads[r] = true;
+            } else if local && !matches!(i.fields, Fields::Ds { gds: true, .. }) && ds_atomic(name) {
+                atomics[r] = true;
             } else {
                 writes[r] = true;
             }
@@ -1203,10 +1283,10 @@ fn lds_meetings(
         for t in succ(b) {
             if all[b] && !all[t] {
                 let r = find(&mut region, t);
-                meet[b].1 |= reads[r] || writes[r];
+                meet[b].1 |= reads[r] || writes[r] || atomics[r];
             } else if !all[b] && all[t] {
                 let r = find(&mut region, b);
-                meet[t].0 |= reads[r] || writes[r];
+                meet[t].0 |= reads[r] || writes[r] || atomics[r];
             }
         }
     }
@@ -13499,6 +13579,50 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// A console wave64 program's allocation idiom with the first lane's reservation `atomic`
+    /// (two words; it adds v2, the wave's count, and returns the base in v4), then every lane
+    /// stores at base + its prefix.
+    fn reserving(atomic: [u32; 2]) -> ir::Program {
+        let mut words = vec![
+            0xBE8C_147E, // s_ff1_i32_b64 s12, exec
+            0xD765_0001, 0x0001_007E, // v_mbcnt_lo_u32_b32 v1, exec_lo, 0
+            0xD766_0001, 0x0002_027F, // v_mbcnt_hi_u32_b32 v1, exec_hi, v1
+            0xBE8D_107E, // s_bcnt1_i32_b64 s13, exec
+            0x7E04_020D, // v_mov_b32 v2, s13
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7D84_000C, // v_cmp_eq_u32 vcc, s12, v0
+            0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        ];
+        words.extend_from_slice(&atomic);
+        words.extend_from_slice(&[
+            0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+            0x7E20_0504, // v_readfirstlane_b32 s16, v4
+            0x4A0A_0210, // v_add_nc_u32 v5, s16, v1
+            0x340A_0A82, // v_lshlrev_b32 v5, 2, v5
+            0xE070_1000, 0x8002_0005, // buffer_store_dword v0, v5, s[8:11], 0 offen
+            S_ENDPGM,
+        ]);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ir::build(&code, true, 256).unwrap()
+    }
+
+    /// The first lane's reservation on a counter in the group's shared memory
+    /// (`ds_add_rtn_u32`, as `CS_CollectTriangles_Meshlets` makes it) is the allocation idiom
+    /// [`super::wave_local`] takes, as one on a buffer is, but only with
+    /// `VICTORY_BVH_BUILDER=1` (nightmarecatt/VIctory-NVIDIA 28a451a8): without it the
+    /// program is refused as before.
+    #[test]
+    fn a_reservation_on_a_shared_memory_counter_is_wave_local_with_the_builder() {
+        let on_lds = reserving([0xD880_0000, 0x0400_0203]); // ds_add_rtn_u32 v4, v3, v2
+        assert!(on_lds.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "ds_add_rtn_u32"));
+        let st = structure::structure(&on_lds).unwrap();
+        let was = super::super::TEST_BVH_BUILDER.replace(Some(false));
+        assert!(super::wave_local(&on_lds, &st).is_err(), "refused without the builder");
+        super::super::TEST_BVH_BUILDER.set(Some(true));
+        assert_eq!(super::wave_local(&on_lds, &st), Ok(()));
+        super::super::TEST_BVH_BUILDER.set(was);
+    }
 
     /// A program's constant table starts after its instructions, unless a
     /// load at a fixed offset reads below that (trustno1-coder/VIctory-NVIDIA
