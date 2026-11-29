@@ -865,6 +865,70 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Frames after its last change for which a slot whose texture was found
+/// changed is looked at every frame ([`hot`]).
+const HOT_FRAMES: u64 = 300;
+
+/// Slots (by host heap and index) whose texture was found changed after
+/// its upload, with the frame of the last change: textures the title writes
+/// again and again from the CPU with nothing to tell of it. In
+/// cxchhh's run lk2 two textures of 55,552 bytes (slots 136 and
+/// 137) changed every 1 to 13 frames; the looks of [`RECHECK_FRAMES`] found
+/// most changes 13 frames late and the host showed the old texels meanwhile:
+/// flashes of wrong colour on far foliage and road signs. Such a texture is
+/// looked at every frame while it keeps changing, as an engine treats a
+/// texture the CPU writes as dynamic. `VICTORY_RECHECK_HOT=1` (off by
+/// default: a look a frame for each such slot; `VICTORY_AB` can flip it).
+/// Ported from cxchhh (its draw.rs part).
+static HOT: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32), u64>>> = std::sync::Mutex::new(None);
+
+/// Whether [`HOT`] is kept (`VICTORY_RECHECK_HOT=1`).
+fn hot_on() -> bool {
+    crate::asked!("VICTORY_RECHECK_HOT")
+}
+
+/// Slot `index` of heap `heap`'s texture was found changed in `frame`.
+fn hot_note(heap: usize, index: u32, frame: u64) {
+    if hot_on() {
+        HOT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((heap, index), frame);
+    }
+}
+
+/// Whether slot `index` of heap `heap`'s texture changed within
+/// [`HOT_FRAMES`] of `frame` (one that did not any more is forgotten).
+fn hot(heap: usize, index: u32, frame: u64) -> bool {
+    if !hot_on() {
+        return false;
+    }
+    let mut map = HOT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_mut() else { return false };
+    hot_rule(map, (heap, index), frame)
+}
+
+/// [`hot`]'s rule on `map`: changed within [`HOT_FRAMES`] of `frame`; a
+/// slot past that is taken out.
+fn hot_rule(map: &mut std::collections::HashMap<(usize, u32), u64>, key: (usize, u32), frame: u64) -> bool {
+    match map.get(&key) {
+        Some(&last) if frame.saturating_sub(last) <= HOT_FRAMES => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+/// When a slot found unchanged by its look `looks` is looked at next, and
+/// the looks counted then: in the next frame while it is hot ([`hot`]),
+/// its looks not counted on; else at [`RECHECK_FRAMES`]'s next step
+/// (`None`: no more looks).
+fn next_look(hot: bool, looks: u8) -> (Option<u64>, u8) {
+    if hot {
+        return (Some(1), looks);
+    }
+    (RECHECK_FRAMES.get(usize::from(looks) + 1).copied(), looks + 1)
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -2615,6 +2679,8 @@ impl State {
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
+        // This heap's slots in [`HOT`].
+        let heap_key = std::ptr::from_ref(host) as usize;
         let mut known = known.into_iter();
         for (index, write) in due {
             let knew = known.next();
@@ -2657,8 +2723,11 @@ impl State {
             if let Some((at, len, print, looks, uploaded)) = checked {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                    // A slot found changed lately is looked at every frame
+                    // (`VICTORY_RECHECK_HOT=1`, [`hot`]).
+                    let (wait, looks) = next_look(hot(heap_key, index, frame), looks);
+                    tells.tell(index, write, match wait {
+                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks, uploaded),
                         None => Told::Done(None),
                     });
                     continue;
@@ -2666,6 +2735,7 @@ impl State {
                 if recheck_soon() {
                     again_in = 1;
                 }
+                hot_note(heap_key, index, frame);
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
@@ -5215,5 +5285,33 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod hot_tests {
+    use super::{HOT_FRAMES, RECHECK_FRAMES, hot_rule, next_look};
+
+    /// A slot found changed is hot for [`HOT_FRAMES`] after its last change,
+    /// then forgotten (`VICTORY_RECHECK_HOT`, cxchhh).
+    #[test]
+    fn a_changed_slot_is_hot_for_a_while() {
+        let mut map = std::collections::HashMap::new();
+        assert!(!hot_rule(&mut map, (1, 136), 10));
+        map.insert((1, 136), 10);
+        assert!(hot_rule(&mut map, (1, 136), 10));
+        assert!(hot_rule(&mut map, (1, 136), 10 + HOT_FRAMES));
+        assert!(!hot_rule(&mut map, (2, 136), 20), "another heap's slot");
+        assert!(!hot_rule(&mut map, (1, 136), 11 + HOT_FRAMES));
+        assert!(map.is_empty(), "forgotten once cold");
+    }
+
+    /// Hot: the next frame, the looks not counted; cold: the steps as before.
+    #[test]
+    fn the_next_look_of_a_hot_slot_is_the_next_frame() {
+        assert_eq!(next_look(true, 2), (Some(1), 2));
+        assert_eq!(next_look(false, 0), (Some(RECHECK_FRAMES[1]), 1));
+        assert_eq!(next_look(false, 3), (Some(RECHECK_FRAMES[4]), 4));
+        assert_eq!(next_look(false, 4), (None, 5));
     }
 }
