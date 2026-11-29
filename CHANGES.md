@@ -8,6 +8,23 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## CPU-WORK-2: the title's threads, heap churn, near-misses (2026-11-29)
+
+Six packages for the six directions of the results page (`docs/CPU-WORK-2.md`), plus `main` at 5ce2ca0 merged in.
+- **Asynchronous submission:** audited and finished (`ASK_SHARED`'s floors, `ASK_WANTED`, `WARM`), with two shorter
+  title waits (`RELEASE_BESIDE`, `FENCE_WAIT_EXACT`).
+- **Heap churn:** host lists' tables keep their room (`DEFERRED_ROOM`), submission buffers are reused (`SUBMIT_ROOM`),
+  and `tools/heap-churn/` replays the allocations offline.
+- **`REFRESH_STAMPS`:** its two disagreements found and fixed.
+- **The flaky watch test:** its race closed.
+- **`WC_NO_BACK`:** its readers listed, counted (`WC_READS`) and brought back for our readers (`WC_BACK_ON_READ`).
+- **HLE calls:** an audit, two fast paths, and delay switches for the title's threads (`PAD_TITLE_SUBMIT_US`,
+  `PAD_HLE`).
+- **Read-once switches:** a checklist for each.
+
+Every new switch is off. **None was run in the title.** The Windows-target type-check and clippy match `main`'s
+warning counts, and the policy and Linux tests pass. Switches are listed in `docs/cpu-switches.md` section 11.
+
 ## CPU-WORK, measured and merged (2026-11-29)
 
 Branch `CPU-WORK` (rounds one to four below, made without a Windows PC) ran in the title here for the first

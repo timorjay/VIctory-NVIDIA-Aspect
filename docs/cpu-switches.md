@@ -232,6 +232,43 @@ guarded line is now zeroed with plain stores, which fault and open it (`console_
 - **`VICTORY_UMA_POOL` with `CARD_MERGE`:** the 174 MB heap opens across slabs side by side. A per-driver self-test
   decides whether that works, and the copy stays on the CPU if it does not.
 
+## 11. Fifth round (`CPU-WORK-2`): the title's threads, heap churn, near-misses
+
+Made after the measurements above, for the six directions of "CPU-WORK in the title: results, merge notes and next
+directions" (2026-11-29). The aim this time is the title's own threads, total CPU, and letting the two chains overlap.
+Nothing here has run in the title. [CPU-WORK-2.md](CPU-WORK-2.md) gives the order to test them in.
+
+| Switch | Default | A/B | What | Thread it should save on | Check |
+|---|---|---|---|---|---|
+| `VICTORY_RELEASE_BESIDE` | off | yes | After the title's submit, queue wait or CPU fence signal, `victory-late-wait` looks at what other queues hold, instead of the title's thread | the title's | captures; frame line |
+| `VICTORY_FENCE_WAIT_EXACT` | off | yes | With the relay, a blocking fence wait waits for that fence's value only, not every flight, and without the submission lock | the title's | captures; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_ASK_SHARED` (finished) | off | yes | Floors now raised by bottom-of-pipe and value writes and buffer read-backs; `CopyMemoryToMemoryX` raises its destination's only | ours | needs `VICTORY_ASYNC_SUBMIT=1`; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_ASK_WANTED` | off | yes | The line's pieces wanted are asked ahead on `victory-ask-wanted` | ours | with `ASYNC_SUBMIT` |
+| `VICTORY_WARM` (+ `_PARTS`, `_AFTER_S`, `_EVERY_MS`) | off | yes | `victory-warm` asks (and with `_PARTS=3` refreshes) the line's next 3 submissions ahead | ours | with `ASYNC_SUBMIT` |
+| `VICTORY_DEFERRED_ROOM=<entries>` | off | yes (1,024) | A host list's tables keep their room over resets, up to that many entries each | the title's recording threads, the reaper | RAM line (worst case about 250 MB) |
+| `VICTORY_SUBMIT_ROOM` | off | yes | About nine per-submission buffers reused (`submit`, `bury`, `release_held`, `join_ranges`, `relay_hand_back`, `Batch`) | ours, mostly | "room kept per frame" line |
+| `VICTORY_REFRESH_STAMPS` (fixed) | off | yes | The two causes of `=check`'s disagreements are fixed: a replaced `ranged` range, and stamps joined across their ranges | ours | `=check`: "still holding" must be 0 |
+| `VICTORY_WC_READS` | off | yes | Ranges left on the card by `WC_NO_BACK` are booked, and our readers' reads of them counted by kind | measuring only | line "reads of shader writes left on the card per frame" |
+| `VICTORY_WC_BACK_ON_READ` | off | yes | Before a submission's steps, pages those reads need are fetched from the card and merged (the fallback if a cutscene goes black) | costs a settle when it acts | captures of exposure, particles, reflections |
+| `VICTORY_HLE_FAST_WAIT` | off | yes | `XTaskQueueDispatch` with no timeout skips the clock, the condition variable and a reference count | the title's | |
+| `VICTORY_HLE_FAST_THREAD` | off | yes | `SetThreadPriority` to the priority a thread set last skips the kernel call | the title's | keep off if the title uses MMCSS |
+| `VICTORY_PAD_TITLE_SUBMIT_US=<us>` | 0 | yes (100) | Diagnostics: a spin at the start of the title's `ExecuteCommandLists`, before our work | measuring only | "the title's threads per frame" line |
+| `VICTORY_PAD_HLE=<function>:<us>` | off | yes (100) | Diagnostics: a spin inside one named HLE or imported function (e.g. `Sleep:200`) | measuring only | do not profile while padding |
+
+**Without a switch:**
+- **Smaller HLE calls:** DLL name matching without lower-case copies, the default host policy built once, and
+  `is_image` without a path copy.
+- **The flaky watch test:** `two_views` now maps as the runtime does.
+- **New lines:** diagnostics lines show the read-once shader switches and `VICTORY_TEXTURE_XXH` acted.
+
+**New pages:**
+- [async-submit-audit.md](async-submit-audit.md): who prepares a submission, and what the title waits for.
+- [wc-no-back-reads.md](wc-no-back-reads.md): every CPU read of a range `WC_NO_BACK` leaves on the card.
+- [hle-hot-calls.md](hle-hot-calls.md): the per-frame HLE calls, with blank columns for the profile.
+- [read-once-checklists.md](read-once-checklists.md): one checklist per switch `VICTORY_AB` cannot flip.
+
+**Offline:** `tools/heap-churn/` replays the hot paths' allocations.
+
 ## Not done, or partial
 
 - **Fourth round:**
