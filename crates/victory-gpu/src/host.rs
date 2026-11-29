@@ -3057,6 +3057,96 @@ impl Drop for Deferred {
     }
 }
 
+/// Whether a list's reset hands its emptied steps, sets and maps to a pool
+/// and takes a set from it, instead of starting the next recording from
+/// empty ones (`VICTORY_DEFERRED_POOL=1`; off by default; also by
+/// `VICTORY_AB`). The title's recording threads, which the frame waits on
+/// (`VICTORY_PAD_CLOSE_US`: about all of a delay there showed in the frame),
+/// grew them anew in every recording: `defer_refresh` and the tables'
+/// inserts reallocating and rehashing, on a process heap that churn makes
+/// slower for everything after (the RAM branch's shader packing, -1.1 fps).
+fn deferred_pool() -> bool {
+    crate::asked!("VICTORY_DEFERRED_POOL")
+}
+
+/// Entries each pooled collection keeps room for: more than most
+/// recordings use; one grown past it gives the rest back.
+const DEFERRED_ROOM: usize = 16 << 10;
+/// Pooled sets at most: about one per list being recorded at once, with room
+/// to spare; more are dropped.
+const SPARE_DEFERRED_MOST: usize = 32;
+
+/// A [`Deferred`]'s growing collections, emptied, for the next recording of
+/// any list ([`deferred_pool`]).
+#[derive(Default)]
+struct SpareDeferred {
+    copies: Vec<Step>,
+    kept: Vec<windows::core::IUnknown>,
+    kept_by: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    writes: Vec<(usize, crate::queue::Written, usize)>,
+}
+
+// SAFETY: a pooled set's collections are empty ([`SpareDeferred::taken_from`]
+// clears them): it holds no COM object or other value of a thread's, only room.
+unsafe impl Send for SpareDeferred {}
+
+static SPARE_DEFERRED: Mutex<Vec<SpareDeferred>> = Mutex::new(Vec::new());
+
+impl SpareDeferred {
+    /// `d`'s collections, emptied (what they held is let go now) and kept to
+    /// [`DEFERRED_ROOM`] entries each; `d` keeps empty ones.
+    fn taken_from(d: &mut Deferred) -> SpareDeferred {
+        fn vec<T>(v: &mut Vec<T>) -> Vec<T> {
+            let mut v = std::mem::take(v);
+            v.clear();
+            v.shrink_to(DEFERRED_ROOM);
+            v
+        }
+        fn set<T: Eq + std::hash::Hash>(
+            v: &mut std::collections::HashSet<T, std::hash::BuildHasherDefault<AddressHash>>,
+        ) -> std::collections::HashSet<T, std::hash::BuildHasherDefault<AddressHash>> {
+            let mut v = std::mem::take(v);
+            v.clear();
+            v.shrink_to(DEFERRED_ROOM);
+            v
+        }
+        let mut filled = std::mem::take(&mut d.filled);
+        filled.clear();
+        filled.shrink_to(DEFERRED_ROOM);
+        SpareDeferred {
+            copies: vec(&mut d.copies),
+            kept: vec(&mut d.kept),
+            kept_by: set(&mut d.kept_by),
+            bound: set(&mut d.bound),
+            refreshed: set(&mut d.refreshed),
+            gpu_written: set(&mut d.gpu_written),
+            filled,
+            textures: set(&mut d.textures),
+            writes: vec(&mut d.writes),
+        }
+    }
+
+    /// A [`Deferred`] as a reset leaves it, with these collections' room.
+    fn into_deferred(self) -> Deferred {
+        let mut d = Deferred::default();
+        d.copies = self.copies;
+        d.kept = self.kept;
+        d.kept_by = self.kept_by;
+        d.bound = self.bound;
+        d.refreshed = self.refreshed;
+        d.gpu_written = self.gpu_written;
+        d.filled = self.filled;
+        d.textures = self.textures;
+        d.writes = self.writes;
+        d
+    }
+}
+
 /// Whether a queue's submissions go to the card without a wait for each
 /// (`VICTORY_LATE_WAIT=1`; off by default, and off in the timing run, which
 /// waits for every list on its own).
@@ -7401,7 +7491,22 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        // (With the pool: the next recording starts from a spare set's room,
+        // and this one's goes to the pool once let go of, outside the lock.)
+        let pooled = deferred_pool();
+        let fresh = pooled
+            .then(|| SPARE_DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).pop())
+            .flatten()
+            .map_or_else(Deferred::default, SpareDeferred::into_deferred);
+        let mut old = std::mem::replace(&mut *self.deferred(), fresh);
+        if pooled {
+            let spare = SpareDeferred::taken_from(&mut old);
+            drop(old);
+            let mut spares = SPARE_DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+            if spares.len() < SPARE_DEFERRED_MOST {
+                spares.push(spare);
+            }
+        }
         // Emptied, keeping room for [`RESET_ROOM`] entries: a list that once
         // named thousands of textures kept a table that size through every
         // later recording, and pooled host lists record any title list, so
