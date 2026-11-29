@@ -1802,7 +1802,7 @@ impl State {
                 // The list state's room, or new vectors as before.
                 let kept = bind_scratch();
                 let mut room = if kept { std::mem::take(&mut self.scratch) } else { Scratch::default() };
-                let ready = self.memory_ready(list, &t, compute, use_, &mut room);
+                let ready = self.memory_ready(list, t, compute, use_, &mut room);
                 if kept {
                     let filled = [!room.addresses.is_empty(), !room.written.is_empty(), !room.constants.is_empty()];
                     BOUND[2].add(filled.iter().filter(|&&f| f).count() as u64);
