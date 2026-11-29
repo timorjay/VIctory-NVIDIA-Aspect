@@ -24,6 +24,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+mod roots;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -443,6 +445,36 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// What the host list holds of each root parameter, graphics and
+    /// compute ([`bind_dirty`]).
+    set_roots: [roots::Roots; 2],
+}
+
+/// Whether a draw sets only the root arguments its host list does not hold
+/// already (`VICTORY_BIND_DIRTY=1`; off by default; with `VICTORY_AB`
+/// naming it, on and off while the title runs). Every draw set all of
+/// them: user data, root views, one-view tables (`bind`, `root_uav`,
+/// `root_srv_table`). What it leaves out, and why the list is the same
+/// without it, is in [`roots`]. Everything else a draw does for them (the
+/// host copies refreshed, written ranges noted, slots made) is done as
+/// before; only the driver calls that would set the same value again are
+/// left out. Counted on the frame line ([`bind_line`]).
+fn bind_dirty() -> bool {
+    crate::asked!("VICTORY_BIND_DIRTY")
+}
+
+/// Root arguments set by `bind` since the last frame line, and those left
+/// out as the list held them ([`bind_dirty`]).
+static BOUND: [crate::striped::Striped; 2] = [const { crate::striped::Striped::new() }; 2];
+
+/// For the frame-rate line (`split_line`), with the switch on.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn bind_line(frames: f64) {
+    let [set, skipped] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
+    if !bind_dirty() && set + skipped == 0.0 {
+        return;
+    }
+    tracing::info!("root arguments per frame: {set:.0} set, {skipped:.0} left as the list held them (VICTORY_BIND_DIRTY)");
 }
 
 impl Drop for State {
@@ -1685,6 +1717,8 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            // Its root arguments are undefined until set.
+            self.set_roots[usize::from(compute)].reset(root);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1768,12 +1802,14 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                if self.root_words_new(compute, param, values) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -1781,7 +1817,9 @@ impl State {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
+                        if let Some(m) = &memory
+                            && self.root_new(compute, param, m.directory)
+                        {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -1798,6 +1836,7 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
+                            Some(gpu) if !self.root_new(compute, param, gpu) => {}
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -1845,6 +1884,9 @@ impl State {
                             None,
                         ));
                     }
+                    if !self.root_new(compute, param, gpu) {
+                        continue;
+                    }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, srv) {
@@ -1859,7 +1901,9 @@ impl State {
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
+                    if let Some(m) = &memory
+                        && self.root_new(compute, param, m.faults)
+                    {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
@@ -1955,6 +1999,9 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
+            if !self.root_new(compute, param, gpu) {
+                return true;
+            }
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
@@ -2006,6 +2053,9 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
+        if !self.root_new(compute, param, handle.ptr) {
+            return true;
+        }
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -2089,6 +2139,9 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
+        if !self.root_new(compute, param, handle.ptr) {
+            return true;
+        }
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -2964,6 +3017,8 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // (Not what `bind` set there: the next bind sets it again.)
+                self.set_roots[1].forget(param);
             }
         }
         // D3D12 runs at most 65,535 groups in each dimension; the console
@@ -3419,6 +3474,37 @@ impl State {
             let r = self.scissors.first().map_or([0; 4], |r| [r.left, r.top, r.right, r.bottom]);
             *census.1.entry(r).or_insert(0) += 1;
         }
+    }
+
+    /// Whether root parameter `param` of the graphics or compute bind point
+    /// must be set to the view or table at `value`: not if the host list
+    /// holds that already ([`bind_dirty`]).
+    fn root_new(&mut self, compute: bool, param: u32, value: u64) -> bool {
+        let c = usize::from(compute);
+        if !bind_dirty() {
+            // (Set while off: nothing known when it is on again.)
+            if self.set_roots[c].root() != 0 {
+                self.set_roots[c].reset(0);
+            }
+            return true;
+        }
+        let new = self.set_roots[c].view(self.host_roots[c], param, value);
+        BOUND[usize::from(!new)].add(1);
+        new
+    }
+
+    /// As [`State::root_new`], for root constants.
+    fn root_words_new(&mut self, compute: bool, param: u32, values: &[u32]) -> bool {
+        let c = usize::from(compute);
+        if !bind_dirty() {
+            if self.set_roots[c].root() != 0 {
+                self.set_roots[c].reset(0);
+            }
+            return true;
+        }
+        let new = self.set_roots[c].words(self.host_roots[c], param, values);
+        BOUND[usize::from(!new)].add(1);
+        new
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -4116,6 +4202,9 @@ impl State {
             let at = base + u64::from(i) * u64::from(stride);
             ran &= crate::launch::record(list, launch.roots, crate::launch::Launch::Record(at));
         }
+        // (The stage's own parameters, which `bind` does not set: forgotten
+        // all the same.)
+        launch.roots.iter().for_each(|&r| self.set_roots[0].forget(r));
         self.mesh_scissor(list, false);
         self.drew(Some(p));
         if ran {
