@@ -22,11 +22,18 @@
 use std::cell::RefCell;
 
 /// Whether a fresh table's descriptor copies are gathered into one call
-/// (`VICTORY_TABLE_COPY_ONE=1`; off by default; with `VICTORY_AB` naming it,
-/// on and off while the title runs: read once a table). Counted on the frame
-/// line ([`line`]).
+/// (`VICTORY_TABLE_COPY_ONE`; on by default, `=0` off; with `VICTORY_AB`
+/// naming it, on and off while the title runs: read once a table). Counted
+/// on the frame line ([`line`]).
+///
+/// Measured in the title (RTX 5070, Ryzen 7 7700, Series S 1080p, in-run
+/// A/B against draws a frame): frame -2.61 +- 0.53 ms (with two other
+/// switches in the run) and -1.79 +- 1.22 ms (with one), CPU lower in both;
+/// main's own version of the same gathering, -1.21 +- 0.54 and -0.68 +-
+/// 0.45 ms. The copies are the recording threads' (`make_listed`), which
+/// set the frame here.
 pub(crate) fn on() -> bool {
-    crate::asked!("VICTORY_TABLE_COPY_ONE")
+    crate::toggled!("VICTORY_TABLE_COPY_ONE")
 }
 
 /// Descriptor ranges by their first descriptor's CPU address: starts, and
