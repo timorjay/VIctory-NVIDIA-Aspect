@@ -7339,10 +7339,25 @@ fn listed_switch(recording: u64) {
     RECENT.set(recent);
 }
 
+/// Diagnostics: whether [`listed_made`] counts the views a thread made again
+/// in a frame (`VICTORY_LISTED_AGAIN=1`; off by default). It keeps a set of
+/// every view each thread made in the frame: on the title's recording
+/// threads, which set the frame, that was about 2% of their time (profiles
+/// of 2026-11-29, `HashSet<[u32; 3]>::insert` under `make_listed`), and the
+/// merge of CPU-WORK-2 ran 0.5 fps slower at its defaults.
+#[cfg(feature = "diagnostics")]
+fn listed_again() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LISTED_AGAIN"))
+}
+
 /// Counts a view this thread made of `words` ([`LISTED`]).
 #[cfg(feature = "diagnostics")]
 fn listed_made(words: [u32; 3]) {
     LISTED[0].add(1);
+    if !listed_again() {
+        return;
+    }
     let frame = crate::frame::current();
     MADE_IN_FRAME.with_borrow_mut(|(at, made)| {
         if *at != frame {
@@ -7365,7 +7380,7 @@ pub(crate) fn listed_line(frames: f64) {
     tracing::info!(
         "views of lists' tables per frame (VICTORY_LIST_VIEWS): {made:.0} made, {copied:.0} copied into tables; {switches:.0} \
          switches of a thread to another recording, {back:.0} back to one of its last four (VICTORY_LISTED_KEEP {}: kept for them); \
-         {again:.0} made that the thread had made in an earlier recording of the frame",
+         {again:.0} made that the thread had made in an earlier recording of the frame (counted with VICTORY_LISTED_AGAIN=1)",
         if listed_keep() { "on" } else { "off" }
     );
 }
