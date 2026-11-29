@@ -8,6 +8,69 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## CPU-WORK, measured and merged (2026-11-29)
+
+Branch `CPU-WORK` (rounds one to four below, made without a Windows PC) ran in the title here for the first
+time and is merged, with eight of its switches on by default. RTX 5070, Ryzen 7 7700, 31 GB, Windows 10 19044,
+Series S 1080p, warm cache, from a copy of the same save.
+
+| Comparison | fps | Other |
+|---|---|---|
+| `CPU-WORK` at its defaults against its base `4d19562` (3 pairs, 300 s) | +0.3 (-1.3 to 1.9) | no new warnings |
+| `main` after the merge (`4980381`) against `main` before it (`c1922cf`), 3 pairs of 300 s | **+1.6 (0.3 to 2.9)**: 20.8 -> 22.2 | p95 frame -3.4 ms, preparing -4.9 ms, CPU -43 ms a frame; no warning only one side logs; frames at the same times match |
+
+The defaults, one commit each (each `=0` turns it off): `VICTORY_WC_NO_BACK` (`f4db3b8`, -2.2 ms of frame on its
+own), `VICTORY_SEND_DMA` (`55d96e6`), `VICTORY_PLAN_ONCE` (`7ade028`), `VICTORY_QUEUE_DUE_KNOWN` (`02d36da`),
+`VICTORY_TEXTURE_IN_PLACE_READ` (`86b00c9`), `VICTORY_RESET_ASIDE` (`79845e8`), `VICTORY_REFRESH_SCRATCH`
+(`960b364`) and `VICTORY_HELPER_CPUS=auto` (`4980381`). Every A/B-able switch was measured by `VICTORY_AB` in groups
+of three; the results, the rejected switches and the checks are in [docs/cpu-switches.md](docs/cpu-switches.md)
+("Measured on the PC").
+
+- **The submitting thread is no longer the whole limit.** A delay of 3.41 ms added there lengthened the frame by
+  0.99 ms (`VICTORY_PAD_US`): about 30% of time taken off that thread shows in the frame now. Several switches
+  that shorten it (`VICTORY_SEND_THREAD`, `VICTORY_CARD_RECORD_SEND`, `VICTORY_HELPER_PRIORITY`) do not move the frame.
+- **Fixed in testing:** the mesh launch stage declared the wrong shader flags and the validator refused it
+  (`ddf55f3`); the masked pass was compiled on the submitting thread with `VICTORY_UNDER_MASKS` off (`d418fae`).
+- **Rejected:** `VICTORY_REFRESH_STAMPS`, whose `=check` mode found stamped looks that disagree with the journal.
+- **Merged with the RAM branch:** texture staging that is let go and taken again now serves CPU-WORK's card
+  detiling, write-back staging, banded and partial detiling (partial only while the memory is held); `main`'s
+  allocator trim and budget packing stay, and CPU-WORK's duplicates are removed (its trim now renews preludes only,
+  off by default).
+- **Not checked:** the opening cutscene with `VICTORY_WC_NO_BACK` (upstream saw near-black frames; the test save
+  starts in the world). **Open:** `what_the_kernel_writes_through_is_not_guarded_for_another_view` fails in 1-3% of
+  parallel test runs since the branch's watch tests (never on one thread).
+
+## The RAM and VRAM branch, measured and merged (2026-11-28)
+
+The three RAM passes below were made without a Windows PC. Measured here
+before the merge (RTX 5070, Ryzen 7 7700, 31 GB, Windows 10 19044, Series S
+1080p, warm cache, `scripts/ab.ps1`, 3 pairs of 300 s runs against `main`,
+`VICTORY_PIPELINE_BOOK=0` on both sides):
+
+| Build | fps against main (95% interval) | Private memory | Card memory |
+|---|---|---|---|
+| The branch as it came | -1.1 (-1.8 to -0.4) | no measurable change | no measurable change |
+| The branch, `VICTORY_SHADER_PACK=0` | -0.7 (-1.2 to -0.2), about 0.2 of it main's CPU commits | -373 MB | -327 MB |
+| Merged, packing and allocator trim off | +0.1 (-0.3 to 0.5) | about -140 MB (runs vary by 300 MB) | about -80 MB |
+| `main` as merged (`30e7d5d`: packing removed, trim on), against `4d19562` | -0.5 (-1.5 to 0.6); preparing +0.7 ms (0.2 to 1.3) | +80 MB (-7 to 167): no saving measured | no change measured |
+
+Two changes made every allocation of the process slower after them, mostly
+on the submitting thread: they free and remake many blocks past the
+low-fragmentation heap's sizes, and the holes stay on the process heap's free
+list. Shader packing (`57020f8`, `70fead9`, `5f815e4`) is removed in
+`30e7d5d`: it gave back about 80 MB and cost about 1.1 fps. Allocator trim
+(`e0b654f`, `2692ac1`, `0abdae3`) stays on: about 250 MB of the PC's memory
+for about 0.5 fps here; `VICTORY_ALLOCATOR_TRIM_S=0` turns it off.
+
+What the rest gave here: texture staging 107-180 MB less (staging release),
+card memory less by the idle texture blocks and lists' indirect buffers in
+some runs. The total of private memory varies by about 300 MB from launch to
+launch, more than these savings, and in the last A/B it showed none; the
+allocator trim's 250 MB showed in one A/B and not in the other. Not
+tried here: the defaults for PCs under 24 GB, the small shared memory
+defaults and the commit-limit changes, which act only on smaller or fuller
+PCs. No errors, device losses or warnings that only one build logs.
+
 ## The submitting thread, rounds three and four (2026-11-28, branch `CPU-WORK`)
 
 **Round three:** six packages (M to R) from trustno1-coder/VIctory-NVIDIA's commits since the split:
@@ -28,8 +91,8 @@ diff by hand where the surrounding code has diverged.
 - the title's page pool in committed slabs opened for the card (UMA).
 
 Every new switch is off by default. They are listed with their sources and in-game checks in
-[docs/cpu-switches.md](docs/cpu-switches.md) (sections 9 and 10). The steps for testing them are in
-[docs/CPU-WORK-HANDOFF.md](docs/CPU-WORK-HANDOFF.md).
+[docs/cpu-switches.md](docs/cpu-switches.md) (sections 9 and 10). How each was measured here, and which became
+defaults: "CPU-WORK, measured and merged" above.
 
 Two changes act without a switch being set:
 - `VICTORY_PLACED_WAITS` is on: with card steps, a copy at its place that waits for flights refuses the plan. `=0`
@@ -137,6 +200,106 @@ these changes too. Every test now runs the unlocked way, as a run does.
 - `VICTORY_HEAP_WORKER` is another fork's; there is nothing of it here.
 - Gating the card's clock signal in release builds (victory-bygone) saves a
   signal, a lock and a wake per submission; small, and the frame line uses it.
+
+## A third pass: RAM and the card's memory, with the addendum (2026-11-28)
+
+Further work on the same branch, partly after the addendum "RAM and
+video-memory findings from port-tracker-listed repositories". As before, **none
+was measured in game** (no Windows PC or card here): each was checked with
+`cargo check` for `x86_64-pc-windows-msvc`, with and without diagnostics, and
+the texture pool's rule by its tests, run on their own. Each has a switch back.
+
+| Commit | What it does | Memory | Switch (default) |
+|---|---|---|---|
+| `e3d61c3` | A texture's staging memory (the PC's, the texture's size) goes once the host copy holds it and the texture has not changed for 10 s; a change takes memory again from the pool | the staging of every unchanged texture in view (run 24: 2.1 GB of staging before the idle rule) | `VICTORY_STAGING_QUIET_S` (10; 0: kept while sampled) |
+| `649ed5a` | Empty 64 MB blocks of texture memory past those made ahead go after a minute empty (up to 64 were kept with `keep_freed`) | up to about 3.3 GB of the card's | `VICTORY_TEXTURE_BLOCK_IDLE_S` (60; 0: kept) |
+| `fe50f4a` | On PCs with under 24 GB, windows on a 64 KiB grid with tails (VIctory-Lite: shared 4.79 to 4.08 GB at the same fps) | shared memory on 16 GB PCs | `VICTORY_SMALL_RAM_WINDOWS` (by the PC) |
+| `d431c8a`, `cb16be6` | At the 30 s allocator trims, a list's indirect-argument buffer and batch buffers past what recent recordings needed go | the card's memory of lists that once ran large batches | with `VICTORY_ALLOCATOR_TRIM_S` |
+| `65a1d02` | The memory line counts host copies of placed textures sharing their memory with another of another description | (diagnostics) | |
+| `eb6b750` | The title can be told its own memory as what it uses (victory-tapin: an 8 GB card over budget 0 of 292 s, against 155 of 272) | | `VICTORY_XMEM_USED=title` (off) |
+| `314198c` | Idle lists of the card copies' sync and check pools past eight go after 30 s | the PC's memory of their allocators | |
+| `2692ac1` | An idle host list in the pool gets a fresh allocator once its allocator is 30 s old (a few a recycle) | the PC's memory of idle lists' allocators | with `VICTORY_ALLOCATOR_TRIM_S` |
+| `57020f8` | Shader containers that waited a minute untranslated (about four in five) are packed (zlib) on a background thread; a translation unpacks first | the untranslated containers less their packed size | removed in `30e7d5d` (it slowed the process heap) |
+| `70fead9` | A translation's code is packed while no pipeline has asked for it in a minute; a pipeline made later unpacks it (the same bytes) | the idle translations less their packed size | removed in `30e7d5d` |
+| `d467059` | A host pipeline's state summary is made in diagnostics builds only | some 250 bytes a pipeline | |
+| `6126e09` | Over the card's line, render-target copies that are dead (placed, title memory unmapped, unused 30 s, held by nothing) go before live textures are evicted | the card's memory of dead targets (run 197: targets 2,319 to 3,075 MB, never shrinking) | `VICTORY_DEAD_TARGETS` (on) |
+
+A second read-only review, of the packing and idle-list commits, found no
+change to the bytes or library names pipelines are made from. Fixed from it
+(`5f815e4`, `0abdae3`): the packing thread runs at the lowest priority rather
+than in background mode (it takes locks the title's threads wait for) and
+passes over a busy table; packs are checked by unpacking them before they are
+kept, and one that will not unpack is never given as code; a translation that
+packs poorly is tried once; the "saved" figure goes down when a packed
+container goes; an idle list's allocator is made again only once after a
+recording, in place in the pool, and a list left unfit is let go.
+
+A review of the riskier commits of the second and third passes (read only)
+found no use of memory the card may still read and no lock taken out of
+order. What it found was fixed: a texture change detiled into no staging
+memory (none to be had) was taken for done (`b8a578a`: looked at again); the
+small-shared rule put send memory on the card too, at some 5 ms a frame of
+the submitting thread (`073e6f1`: sends back off by default); a list without
+a card budget shared a slab with lists that copy into it (`a7ff21b`: a buffer
+of its own); the commit-limit report could lose its error code (`fdb1195`);
+and staging over 8 MB now waits 60 s before its memory goes (`5e27f55`), as
+making it again is a buffer of its own on the submitting thread.
+
+### Looked at from the addendum, not done
+
+- `VICTORY_CARD_BLOCK_REUSE` (El1xr): its README calls it freed GPU memory
+  pieces "zeroed and reused instead of allocated again"; here card copies are
+  buffers of their own, and the texture pool already uses freed pieces again.
+- Window eviction under shared-memory pressure (VIctory-Lite) and tiled
+  residency (Blueyes): larger changes that need runs on a card.
+- Heap size classes (TRIDENT): a second set of blocks made ahead would cost
+  the card's memory up front; the idle-block rule above gives back what the
+  churn empties.
+- `VICTORY_TEXTURE_POOL=0`: each texture an allocation of its own again,
+  which slowed making the world's textures (the pool's reason).
+- Card copies' "before" twins: hashes, 16 bytes a 64 KiB piece.
+- Quality trades (mip drops, top-level demotion) left out, as the addendum
+  advises.
+
+## A second RAM pass, from a research report on trustno1-coder's tree (2026-11-28)
+
+The report ("VIctory-NVIDIA: RAM usage optimization research") read
+trustno1-coder/VIctory-NVIDIA at `63b902f`, its pull requests and issues. Its
+code could not be read from here, so each item below was written anew for this
+tree from the report's description, naming the pull request it follows. **None
+was measured in game** (no Windows PC or card here): each was checked with
+`cargo check` for `x86_64-pc-windows-msvc`, with and without diagnostics, and
+the parts that run on their own (the spare pool, the page-file parser) by their
+tests. Each has a switch back.
+
+| Commit | What it does | From the report | Switch (default) |
+|---|---|---|---|
+| `e0b654f` | A host list's command allocator 30 s old is made again at its reset (an allocator's reset keeps its peak; findings.md: 9 GB of allocators on an AMD PC) | memory stack, `VICTORY_ALLOCATOR_TRIM` | `VICTORY_ALLOCATOR_TRIM_S` (30; 0 never) |
+| `f707413` | A full scratch pool lets its oldest chunks go for the one given back; a list's small first chunk may be a kept 4 MiB one | 973 (415 MB/s of new buffers to none there), 700 | `VICTORY_SCRATCH_EVICT` (on) |
+| `e583c93` | PCs with 32 GB or less keep 128 MiB of spare scratch, not 1 GiB | `limited_host_ram` | `VICTORY_LIMITED_RAM` (by the PC) |
+| `f97db46` | An opt-in hard minimum working set | 568 | `VICTORY_KEEP_RAM_GB` (off) |
+| `2e7c1bc` | Commit headroom counts what page files can still grow by (the registry's `PagingFiles`, `REG_MULTI_SZ` or `REG_SZ`), for the library's pressure rule | 339 | `VICTORY_PAGEFILE_GROWTH` (on) |
+| `c57234a` | With under 10 GiB of shared memory and CPU-mapped card memory, windows (3,072 MiB, at most a quarter of the card) go to card memory the CPU maps, for every launcher (sends too at first; taken back for the submitting thread's 5 ms a frame) | 6, 293 | `VICTORY_SMALL_SHARED` (by the PC) |
+| `d9d77fb` | At the commit limit, the title's commit is tried again after the layer lets go of its spare scratch, sends and snapshot pool | 1118, 953 | |
+| `68c4851` | Indirect budgets are 256-byte slots of shared 64 KiB slabs (about 37 MB) | memory stack, `VICTORY_BUDGET_PACK` | `VICTORY_BUDGET_PACK` (on) |
+| `33e62bb` | The start warns of no page file, or one that can grow to under 8 GB | configuration (windows-memory.md) | |
+| `f02e76c` | Pipeline workers past the first wait while commit headroom is under 2 GiB plus 512 MiB a worker | configuration (fxceless) | `VICTORY_PIPELINE_COMMIT_GATE` (on) |
+
+### In the report, not done here
+
+- Growing windows (477, about 0.9 GB): a window replaced by a longer one needs
+  every slot showing it moved to the new one; finer windows broke textures for
+  want of that, here and there. It needs runs on a card to be safe.
+- Releasing host textures whose title memory is gone (394): card memory here,
+  and its review found bugs; the memory stack's slot eviction: card memory.
+- Bury lag 16 on small PCs: `VICTORY_BURY_LAG=16` was rejected in this tree's
+  A/B before. Library rebuild past 1 GB (919): its file is mapped, not private
+  memory, and compacting it was rejected here (hitches).
+- Already so here: Series S is the launcher's default; staging blocks are 16 MB
+  with 2 kept; the library is saved less often under pressure; the room kept
+  for render targets follows their peak.
+- Quality trades (dropping top mips, 196) and frame generation on 8 GB cards are
+  the player's choice.
 
 ## A RAM pass: what was kept for the run without need (2026-11-28)
 

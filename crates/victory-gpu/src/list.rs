@@ -399,6 +399,48 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     // Those idle too long go, outside the pool's lock.
     let gone = idle_too_long(&mut IDLE.lock().unwrap_or_else(|e| e.into_inner()), crate::host::now_ms());
     drop(gone);
+    trim_idle_lists();
+}
+
+/// The most idle lists looked at by one [`recycle`] ([`trim_idle_lists`]):
+/// each may make an allocator, with the pool held.
+#[cfg(windows)]
+const IDLE_TRIMS: usize = 8;
+
+/// Gives the idle lists that waited 30 s or more a fresh allocator if theirs
+/// took a recording and is 30 s old (`HostList::trim_idle`), a few each
+/// call, round the pool from the bottom (the oldest), in their places. A
+/// list the trim left unfit is let go.
+#[cfg(windows)]
+fn trim_idle_lists() {
+    const WAITED_MS: u64 = 30_000;
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let now = crate::host::now_ms();
+    let mut unfit = Vec::new();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let len = idle.0.len();
+        if len == 0 {
+            return;
+        }
+        let mut i = NEXT.load(std::sync::atomic::Ordering::Relaxed) % len;
+        let mut looked = 0;
+        while i < idle.0.len() && looked < IDLE_TRIMS {
+            if now.saturating_sub(idle.0[i].2) >= WAITED_MS {
+                looked += 1;
+                if !idle.0[i].0.trim_idle() {
+                    let gone = idle.0.remove(i);
+                    idle.1 -= gone.1;
+                    unfit.push(gone);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        NEXT.store(if i >= idle.0.len() { 0 } else { i }, std::sync::atomic::Ordering::Relaxed);
+    }
+    // (Let go outside the pool's lock.)
+    drop(unfit);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut

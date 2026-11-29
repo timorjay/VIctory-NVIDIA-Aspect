@@ -102,6 +102,7 @@ pub mod signature;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
+mod pagefile;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
@@ -123,6 +124,25 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+
+/// Lets go of the memory the layer keeps only for reuse (spare list scratch,
+/// spare send memory, the snapshot pool): for a commit of the title's
+/// memory that the system refused at its commit limit, which is tried once
+/// more if this freed anything (the research report on
+/// trustno1-coder/VIctory-NVIDIA, its pull request 1118: a null the title
+/// got there crashed 16 GB PCs while the world streamed). The bytes let go.
+///
+/// What goes is held by no list that has not run; it was kept against a
+/// shader reading past its view into memory given back moments before
+/// (`keep_freed`), a smaller risk than the title's crash on a null.
+#[cfg(windows)]
+pub fn free_spare_memory() -> u64 {
+    let bytes = host::let_go_spare_chunks() + host::let_go_spare_sends() + shadow::let_go_snapshot_pool();
+    if bytes > 0 {
+        tracing::warn!(mb = bytes >> 20, "at the system's commit limit: the memory kept for reuse is let go");
+    }
+    bytes
+}
 
 /// The title pinned one of its threads to processors (`VICTORY_HELPER_CPUS=auto`
 /// keeps helpers off them).

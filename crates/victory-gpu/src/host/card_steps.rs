@@ -670,7 +670,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
 
 /// Whether the plan [`cut_for`] makes for a submission it does not cut is
 /// kept for that submission's steps on the card ([`Host::card_steps`]), which
-/// made it again moments later (`VICTORY_PLAN_ONCE=1`; off by default; with
+/// made it again moments later (on by default, `VICTORY_PLAN_ONCE=0` off; with
 /// `VICTORY_AB` naming it, on and off while the title runs).
 ///
 /// Biskwit/VIctory-reloaded `VICTORY_PLAN_ONCE` (card_steps.rs `plan_of`,
@@ -686,7 +686,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
 /// ([`PlanKept`]): nothing records into a submission's lists between the two,
 /// and the plan is made of nothing else.
 fn plan_once() -> bool {
-    crate::asked!("VICTORY_PLAN_ONCE")
+    crate::toggled!("VICTORY_PLAN_ONCE")
 }
 
 /// A plan of [`cut_for`]'s, kept ([`plan_once`]): what it was made of, and

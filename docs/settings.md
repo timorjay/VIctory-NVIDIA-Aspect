@@ -246,8 +246,43 @@ Also in, on by default:
     translated shader containers, oversized fetch buffers and list tables;
     pipelines share equal graphics states; a submitted list gets its next
     host list at its reset (`VICTORY_LIST_AT_RESET=0`: at once, as before).
+  - memory, second pass, after a research report on trustno1-coder's tree
+    ([CHANGES.md](../CHANGES.md)): host lists' command allocators are made
+    again at a reset once 30 s old (`VICTORY_ALLOCATOR_TRIM_S`, 0: never;
+    about 250 MB less of the PC's memory for about 0.5 fps on an RTX 5070
+    with 31 GB); a full scratch pool lets its oldest
+    chunks go (`VICTORY_SCRATCH_EVICT=0`: as before) and PCs with 32 GB or
+    less keep 128 MiB of spare scratch (`VICTORY_LIMITED_RAM`); indirect
+    budgets share 64 KiB slabs (`VICTORY_BUDGET_PACK=0`); commit headroom
+    counts what page files can still grow by (`VICTORY_PAGEFILE_GROWTH=0`),
+    and pipeline workers past the first wait near the commit limit
+    (`VICTORY_PIPELINE_COMMIT_GATE=0`); at the commit limit the title's commit
+    is tried again after the layer lets go of its spare memory; the log warns
+    of a missing or small page file.
+  - memory, third pass (with the second, about 180 MB less texture staging
+    and some card memory, at no fps cost apart from the allocator trim, on an
+    RTX 5070 with 31 GB): a texture's staging memory
+    goes once the texture has not changed for 10 s, 60 s over 8 MB
+    (`VICTORY_STAGING_QUIET_S`, 0: kept while sampled); empty texture blocks past those made ahead go
+    after a minute (`VICTORY_TEXTURE_BLOCK_IDLE_S`, 0: kept); PCs with under
+    24 GB get 64 KiB windows with tails (`VICTORY_SMALL_RAM_WINDOWS=0`: not);
+    lists' indirect-argument and batch buffers are trimmed with their
+    allocators; over the card's line, dead
+    render-target copies go before live textures (`VICTORY_DEAD_TARGETS=0`:
+    not).
 
 Also in, off by default:
+
+- `VICTORY_XMEM_USED=title`: the title is told its own memory as what it uses
+  (its sections' committed pages and what it committed itself), not all the
+  process has committed. victory-tapin saw an 8 GB card stay under its budget
+  with it. The log's "the title asks how much memory it uses" line gives both.
+
+- `VICTORY_KEEP_RAM_GB=<n>`: the process keeps at least `n` GB in the PC's
+  memory (a hard minimum working set). On a 32 GB PC with paging episodes
+  (frames falling to 5-10 a second while Windows pages the world back in), 14
+  ended them upstream. It saves no memory: other programs are paged out
+  instead.
 
 - `VICTORY_SHARPEN=<0 to 1>`: the game picture is sharpened (RCAS, as AMD's FSR
   1.0.2 does it) before the interface is laid over it; 0.8 is a good start. Set
@@ -322,8 +357,11 @@ Also in, off by default:
   reported kernel race between disjoint askings of one reservation; not seen
   here). `VICTORY_ASK_EARLY` can now be switched by `VICTORY_AB`, and
   `VICTORY_ASK_EARLY_MIN` (16) sets the count a piece needs.
-- Branch `CPU-WORK`'s second round adds about 60 more switches, all off by default. They are listed with what
-  each needs checked in [cpu-switches.md](cpu-switches.md).
+- Branch `CPU-WORK` (merged 2026-11-29) adds about 95 switches. Eight that took time off the frame here are
+  on by default: `VICTORY_WC_NO_BACK` (-2.2 ms), `VICTORY_SEND_DMA`, `VICTORY_PLAN_ONCE`,
+  `VICTORY_QUEUE_DUE_KNOWN`, `VICTORY_REFRESH_SCRATCH`, `VICTORY_TEXTURE_IN_PLACE_READ`,
+  `VICTORY_RESET_ASIDE` (each `=0` turns it off) and `VICTORY_HELPER_CPUS=auto` (`=0`: off). The rest are
+  off by default. Every switch, what it measured here and what each needs checked: [cpu-switches.md](cpu-switches.md).
 - `VICTORY_PAD_US=<us>` (diagnostics builds): a deliberate delay at the end of
   each submission's preparing, to measure how much of the submitting thread's
   time reaches the frame. Never for play.
@@ -411,7 +449,12 @@ What to expect:
   the card share half the RAM) and leaves it off on larger ones. Pass a cap in
   MiB to `play-nvidia.ps1` or any resolution wrapper to choose for yourself:
   `-WindowsBarMB 0` disables it, and `-More @{VICTORY_WINDOWS_BAR_MB='...'}`
-  takes precedence.
+  takes precedence. Every other launcher now gets the same from the runtime:
+  when the memory the card may share is under 10 GiB and the card has
+  CPU-mapped memory, windows go there (3,072 MiB, at most a quarter of the
+  card's budget), unless set (`VICTORY_SMALL_SHARED=0` turns the rule off).
+  Send memory stays in the PC's (`VICTORY_SEND_BAR=1` moves it too, at some
+  5 ms a frame of the submitting thread).
 
 ### More than one card, and other cards
 

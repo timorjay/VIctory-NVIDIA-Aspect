@@ -622,8 +622,13 @@ impl Shader {
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
-        // picked from the heap (VIctory a1a2077a).
-        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        // picked from the heap (VIctory a1a2077a). An amplification program
+        // has threads too, but is not compute (the validator: "Flags must
+        // match usage" for the mesh launch stage).
+        let compute = self.threads.is_some()
+            && self.mesh.is_none()
+            && self.geometry.is_none()
+            && self.amplification.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }

@@ -818,7 +818,7 @@ fn log_memory() {
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
+        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB; let go over the card's line as dead (VICTORY_DEAD_TARGETS) since the start: {} {:.0} MB",
         targets[0],
         mb(targets[1]),
         targets[10],
@@ -831,15 +831,20 @@ fn log_memory() {
         mb(targets[7]),
         targets[8],
         mb(targets[9]),
+        crate::resource::DEAD_TARGETS[0].load(Relaxed),
+        mb(crate::resource::DEAD_TARGETS[1].load(Relaxed)),
     );
     tracing::info!(
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
-         {:.0} MB; of the windows alive, {:.0} MB lie between the lowest and highest address \
-         asked for in each",
+         {:.0} MB, {} staging buffers of unchanged textures emptied {:.0} MB \
+         (VICTORY_STAGING_QUIET_S); of the windows alive, {:.0} MB lie between the lowest and \
+         highest address asked for in each",
         windows[0],
         mb(windows[1]),
         stagings[0],
         mb(stagings[1]),
+        crate::texture::ROOM_LET_GO[0].load(Relaxed),
+        mb(crate::texture::ROOM_LET_GO[1].load(Relaxed)),
         mb(windows[2]),
     );
     tracing::info!(
@@ -872,9 +877,14 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    let same = crate::resource::placed_same_memory();
     tracing::info!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
-        crate::resource::placed_filler_twins()
+        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it); \
+         {} host copies of placed textures share their title memory's start with another of another description, \
+         {:.0} MB",
+        crate::resource::placed_filler_twins(),
+        same[0],
+        mb(same[1]),
     );
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
@@ -924,8 +934,9 @@ fn log_memory() {
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
-         lists were made; twins of depth textures: {:.0} MB; host copies of \
+         made by the host, {} preludes made for them, {} allocators made again \
+         (VICTORY_ALLOCATOR_TRIM_S) and {} indirect-argument buffers let go ({:.0} MB of the \
+         card's), private bytes grew {:.0} MB while lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
          let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
@@ -936,6 +947,9 @@ fn log_memory() {
         views[5],
         lists[0],
         lists[1],
+        crate::host::ALLOCATORS_TRIMMED.load(Relaxed),
+        crate::host::INDIRECT_TRIMMED[0].load(Relaxed),
+        mb(crate::host::INDIRECT_TRIMMED[1].load(Relaxed)),
         lists[2] as i64 as f64 / (1 << 20) as f64,
         mb(census[7]),
         mb(census[8]),

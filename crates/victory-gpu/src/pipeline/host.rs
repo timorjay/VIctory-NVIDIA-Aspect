@@ -1062,7 +1062,11 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             launch: None,
-            state: {
+            // (Read by the diagnostics build's frame listing only: not made
+            // without it.)
+            state: if !cfg!(feature = "diagnostics") {
+                String::new()
+            } else {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
                     format!(

@@ -145,13 +145,13 @@ fn queue_batch() -> bool {
 /// Whether the pass takes what the queue knows of a slot looked at again
 /// (`TextureQueue::checked`, a recheck's memory and fingerprint) with the
 /// slots due, in the same take of the lock, instead of asking it slot by
-/// slot under the lock each time (`VICTORY_QUEUE_DUE_KNOWN=1`; off by
-/// default; also by `VICTORY_AB`, read once a pass). What was taken is used
+/// slot under the lock each time (on by default, `VICTORY_QUEUE_DUE_KNOWN=0`
+/// off; also by `VICTORY_AB`, read once a pass). What was taken is used
 /// only while the queue's marks say it holds the write handed out still;
 /// else asked then, as before. From the same commit (abf1020d, part of its
 /// `VICTORY_QUEUE_BATCH`).
 fn queue_due_known() -> bool {
-    crate::asked!("VICTORY_QUEUE_DUE_KNOWN")
+    crate::toggled!("VICTORY_QUEUE_DUE_KNOWN")
 }
 
 /// What the pass over textures picked by index found of its slots, told to

@@ -45,6 +45,28 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+    let ms = block_idle_ms();
+    if ms > 0 {
+        // The blocks made ahead stay ([`ahead`]), and [`SPARE`] at least.
+        let keep = SPARE.max(ahead().min(SPARES.load(Ordering::Relaxed)));
+        lock(&TEXTURES).trim_stale(keep, ms, now());
+    }
+}
+
+/// How long an empty block of textures past those made ahead is kept, in ms
+/// (`VICTORY_TEXTURE_BLOCK_IDLE_S`, 60; 0: kept while the card has room, as
+/// before). With [`crate::host::keep_freed`] up to [`SPARE_KEPT`] (64, 4
+/// GiB of the card's memory) were kept for the run once textures had gone
+/// from them, against a shader reading past its view into memory given
+/// back seconds before; a block a minute empty is no such memory (and the
+/// research report on trustno1-coder/VIctory-NVIDIA, its pull request 784,
+/// kept 768 MiB in place of 4 GiB). New textures still take the empty blocks
+/// first; one made again costs some 300 us.
+fn block_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BLOCK_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 1000
+    })
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -172,6 +194,8 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Since when it has held no piece (ms; `u64::MAX`: it holds some).
+    empty_since: u64,
 }
 
 struct Pool<B> {
@@ -261,6 +285,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         let block = self.blocks[i].as_mut()?;
+        block.empty_since = u64::MAX;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -275,8 +300,30 @@ impl<B: Clone> Pool<B> {
             }
         };
         let size = self.block();
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), used_to: 0, made, since: crate::host::now_ms() });
+        let now = crate::host::now_ms();
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), used_to: 0, made, since: now, empty_since: now });
         i
+    }
+
+    /// Lets go of the empty blocks past the `keep` emptied last that have
+    /// held nothing for `ms` or more by `now` (after the pieces that rested
+    /// long enough are free).
+    fn trim_stale(&mut self, keep: usize, ms: u64, now: u64) {
+        self.settle(now);
+        let size = self.block();
+        let mut empty: Vec<(u64, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().filter(|b| b.free.whole(size)).map(|b| (b.empty_since, i)))
+            .collect();
+        // The emptied last first: those stay.
+        empty.sort_unstable_by(|a, b| b.cmp(a));
+        for &(since, i) in empty.iter().skip(keep) {
+            if now.saturating_sub(since) >= ms {
+                self.blocks[i] = None;
+            }
+        }
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
@@ -286,17 +333,8 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        let mut any = false;
+        let any = self.settle(now);
         let size = self.block();
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
-        {
-            self.resting.pop_front();
-            if let Some(block) = self.blocks[piece.block].as_mut() {
-                block.free.give(piece.start, piece.len);
-                any |= block.free.whole(size);
-            }
-        }
         // (Without a piece given back too, once there is less room.)
         let most = SPARES.load(Ordering::Relaxed).min(self.most);
         if any || most < self.spare {
@@ -311,6 +349,28 @@ impl<B: Clone> Pool<B> {
                 }
             }
         }
+    }
+
+    /// Makes the pieces that rested long enough free; whether a block is
+    /// empty now that was not.
+    fn settle(&mut self, now: u64) -> bool {
+        let mut any = false;
+        let size = self.block();
+        while let Some(&(ready, piece)) = self.resting.front()
+            && ready <= now
+        {
+            self.resting.pop_front();
+            if let Some(block) = self.blocks[piece.block].as_mut() {
+                block.free.give(piece.start, piece.len);
+                if block.free.whole(size) {
+                    any = true;
+                    if block.empty_since == u64::MAX {
+                        block.empty_since = now;
+                    }
+                }
+            }
+        }
+        any
     }
 
     fn blocks(&self) -> usize {
@@ -837,6 +897,42 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE, BLOCK);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    #[test]
+    fn empty_blocks_past_those_kept_go_once_idle() {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT, BLOCK);
+        let mut n = 0;
+        let pieces: Vec<Piece> = (0..12)
+            .map(|_| {
+                pool.take(BLOCK / 2, 65536, 0, || {
+                    n += 1;
+                    Some(n)
+                })
+                .unwrap()
+                .0
+            })
+            .collect();
+        assert_eq!(pool.blocks(), 6);
+        for p in &pieces {
+            pool.give(*p, 0);
+        }
+        // Seen empty at REST: kept below the idle time, two kept after it.
+        pool.trim_stale(2, 1000, REST);
+        pool.trim_stale(2, 1000, REST + 999);
+        assert_eq!(pool.blocks(), 6);
+        pool.trim_stale(2, 1000, REST + 1000);
+        assert_eq!(pool.blocks(), 2);
+        // A block holding a piece is never let go.
+        let (p, _, _) = pool.take(65536, 65536, REST + 1000, || None).unwrap();
+        pool.trim_stale(0, 1000, REST + 5000);
+        assert_eq!(pool.blocks(), 1);
+        pool.give(p, REST + 5000);
+        pool.trim_stale(0, 1000, 2 * REST + 5000);
+        pool.trim_stale(0, 1000, 2 * REST + 5999);
+        assert_eq!(pool.blocks(), 1, "emptied too recently");
+        pool.trim_stale(0, 1000, 2 * REST + 6000);
+        assert_eq!(pool.blocks(), 0);
     }
 
     #[test]

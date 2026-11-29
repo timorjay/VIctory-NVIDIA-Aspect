@@ -255,13 +255,16 @@ fn helper_cpus_of(text: &str) -> Option<HelperCpus> {
     (mask != 0).then_some(HelperCpus::List(mask))
 }
 
-/// What `VICTORY_HELPER_CPUS` asks for now: as its variable says (read once),
+/// What `VICTORY_HELPER_CPUS` asks for now: as its variable says (read once;
+/// `auto` when unset, `0` for off: on an RTX 5070 and Ryzen 7 7700 the
+/// frame was 0.26 +- 0.17 ms shorter with `auto`),
 /// or with `VICTORY_AB` naming it, that (`auto` if it is unset) and off.
 fn helper_cpus() -> HelperCpus {
     static ASKED: std::sync::OnceLock<HelperCpus> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
+        // (Unset: `auto`, as measured; `0`: off.)
         let Ok(text) = std::env::var("VICTORY_HELPER_CPUS") else {
-            return HelperCpus::Off;
+            return HelperCpus::Auto;
         };
         helper_cpus_of(&text).unwrap_or_else(|| {
             tracing::warn!(text, "VICTORY_HELPER_CPUS is not `auto` or a list of processors (`14,15`, `8-11`): not used");
