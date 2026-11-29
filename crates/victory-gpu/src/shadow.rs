@@ -4427,6 +4427,11 @@ impl Shadow {
             && crate::wc::left_on_card(&self.wc, self.start, self.len, address, len)
         {
             self.left_on_card.store(true, Ordering::Relaxed);
+            // Booked when the submission runs, for the reads that land on
+            // it (`VICTORY_WC_READS`, `VICTORY_WC_BACK_ON_READ`).
+            if crate::wc::reads_counted() {
+                list.defer_left(self, address as usize, len as usize);
+            }
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);

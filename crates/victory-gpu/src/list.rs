@@ -1572,6 +1572,10 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             return;
         }
         list.defer(move || {
+            // (Its source is not known before the step runs: counted only,
+            // `VICTORY_WC_READS`; `VICTORY_MEMORY_COPY_STEP=1` makes it a
+            // copy that `VICTORY_WC_BACK_ON_READ` brings back for.)
+            crate::wc::seen_at(crate::wc::Read::Copy, src as usize, len);
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {
@@ -2143,6 +2147,9 @@ impl ValueWait {
         {
             return true;
         }
+        // (A value a shader wrote and left on the card reads old: counted,
+        // `VICTORY_WC_READS`.)
+        crate::wc::seen_at(crate::wc::Read::Wait, self.address as usize, bytes);
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
