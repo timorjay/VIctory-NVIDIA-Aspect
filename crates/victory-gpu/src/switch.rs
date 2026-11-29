@@ -70,6 +70,19 @@ macro_rules! asked {
     }};
 }
 
+/// The umbrella of the performance sweep's lower-scored items
+/// (`VICTORY_SWEEP_LOW=1`; off by default; with `VICTORY_AB` naming it, on and
+/// off while the title runs). Each such item has its own switch too and is on
+/// when either is: `asked!("VICTORY_<ITEM>") || crate::switch::sweep_low()`.
+/// Small changes that one at a time measure within the noise of a run are
+/// measured together this way, with the precision of a single switch
+/// (docs/PERF-SWEEP-PLAN.md).
+#[cfg(windows)]
+#[allow(dead_code)] // (until the first item uses it)
+pub(crate) fn sweep_low() -> bool {
+    crate::asked!("VICTORY_SWEEP_LOW")
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;
