@@ -102,6 +102,22 @@ pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
 }
 
+/// How far the hue of the title's own diffuse light may be from the
+/// estimate's before it is dropped (`VICTORY_AMBIENT_HUE`, 0.15 unless set;
+/// 0: kept whatever its hue). See the resolve's raise in [`SOURCE`]. From
+/// cxchhh (its run lt9: teal, cyan and violet blocks
+/// on diffuse surfaces, gone in lt11).
+fn hue() -> f32 {
+    static SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_HUE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|v: &f32| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.15)
+    })
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -149,7 +165,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float hue;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -336,6 +352,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as VIctory-Belobug-AMD does ("Filter magenta garbage
+    // probes"). Seen on an RTX 5080 as a purple-blue glow on a lit sheet of
+    // paper in the prison cell (trustno1-coder/VIctory-NVIDIA 826ba150).
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    // Any other hue of it (teal, cyan, green, in blocks low on posts and
+    // hulls by the water, slowly changing): the title's value is kept only
+    // with the hue of the estimate, which is the light this frame shows.
+    // Without the structure builder what it resolves is the sky's light or
+    // other memory, and the estimate holds the sky's light too
+    // (`VICTORY_AMBIENT_HUE`: the largest difference of the two hues, as
+    // shares of the sum of the channels; 0: not looked at; cxchhh).
+    if (hue > 0.0) {
+        float ws = was.r + was.g + was.b;
+        float fs = found.r + found.g + found.b;
+        if (ws > 0.02 && fs > 1e-4) {
+            float3 dd = abs(was / ws - found / fs);
+            if (max(dd.r, max(dd.g, dd.b)) > hue) was = 0.0;
+        }
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -476,6 +516,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = most().to_bits();
     words[10] = air().to_bits();
+    words[11] = hue().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
