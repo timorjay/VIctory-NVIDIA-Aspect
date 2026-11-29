@@ -675,6 +675,9 @@ fn rebar_copy(start: u64, len: u64, size: u64, window: bool) -> Option<Shadow> {
 /// ([`crate::host::small_shared`]): 3,072 MiB (what `play-nvidia.ps1` set
 /// under 24 GB of RAM, now for every launcher), at most a quarter of the
 /// card's budget (8 GB cards also need room for frame generation).
+/// `VICTORY_WINDOWS_BAR_MB=auto` sizes it that way on any PC, so that the
+/// windows' RAM it saves (and what it costs the frame) can be measured where
+/// the shared memory is not small.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     if let Some(&most) = MOST.get() {
@@ -685,10 +688,14 @@ fn window_mapped_most() -> u64 {
         return 0;
     }
     *MOST.get_or_init(|| {
-        if let Some(mb) = std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        let asked = std::env::var("VICTORY_WINDOWS_BAR_MB").ok();
+        let asked = asked.as_deref().map(str::trim);
+        if let Some(mb) = asked.and_then(|v| v.parse::<u64>().ok()) {
             return mb << 20;
         }
-        if !crate::host::small_shared() {
+        // `auto`: as on a PC whose shared memory is small, on any PC, to
+        // measure what it gives where it is not the default (RAM-WORK).
+        if asked != Some("auto") && !crate::host::small_shared() {
             return 0;
         }
         let card = host().and_then(|h| h.video_memory()).map_or(0, |[budget, ..]| budget);
