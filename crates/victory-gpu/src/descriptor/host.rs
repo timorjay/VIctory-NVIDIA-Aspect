@@ -642,6 +642,8 @@ pub(crate) enum Rule {
     /// bytes (or the older within its own). No two textures share the
     /// block of their smallest levels. A view that only reaches into the
     /// address range of an older texture's larger levels says nothing.
+    /// With [`stale_by_footprint`] (on) the head is bounded by each one's
+    /// full footprint: two views that share no byte never clash.
     #[default]
     Start,
     /// Whenever their spans at full size overlap (the rule until run
@@ -659,6 +661,42 @@ pub(crate) enum Rule {
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
+
+/// Whether [`Rule::Start`]'s head is bounded by the texture's full
+/// footprint (`VICTORY_STALE_FOOTPRINT=0`: the plain 4 KiB distance, as
+/// before). Small linear textures are shorter than the head, and the title
+/// packs several of them under one block or into one 4 KiB page: each one
+/// written took its neighbours, which share no byte with it, for older
+/// views of the same memory and made their slots stale. Bounded, a view
+/// clashes only with an older one that it overlaps and that starts within
+/// its head, or into whose head it starts. Views that overlap are judged
+/// as before. Ported from nightmarecatt/VIctory-NVIDIA e308469a (a fork of
+/// trustno1-coder/VIctory-NVIDIA).
+fn stale_by_footprint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STALE_FOOTPRINT").is_none_or(|v| v != "0"))
+}
+
+/// Under [`Rule::Start`], the starts of `by_start` (start to end, slots)
+/// a view of `[start, end)` clashes with: those within [`HEAD`] of its
+/// start; with `footprint` ([`stale_by_footprint`]) only those that begin
+/// before its end and end after its start.
+fn head_clashes(
+    by_start: &std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
+    start: u64,
+    end: u64,
+    footprint: bool,
+) -> Vec<u64> {
+    let from = start.saturating_sub(HEAD - 1);
+    if !footprint {
+        return by_start.range(from..start.saturating_add(HEAD)).map(|(at, _)| *at).collect();
+    }
+    let until = end.min(start.saturating_add(HEAD));
+    if until <= from {
+        return Vec::new();
+    }
+    by_start.range(from..until).filter_map(|(&at, &(old_end, _))| (old_end > start).then_some(at)).collect()
+}
 
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
@@ -699,11 +737,7 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start => head_clashes(&self.by_start, start, end, stale_by_footprint()),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -6793,6 +6827,49 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// Separate small linear textures can share one 4 KiB page: bounded by
+    /// their footprints ([`stale_by_footprint`]), they keep their slots,
+    /// and a view that overlaps one of them still replaces it
+    /// (nightmarecatt/VIctory-NVIDIA e308469a).
+    #[test]
+    fn packed_linear_textures_keep_their_slots() {
+        let mut spans = Spans::default();
+        let at = 0x5_81b3_9400u64;
+        let first_end = at + 0x100;
+        let second = at + 0x600;
+        let second_end = second + 0x100;
+        assert!(spans.note(1, at, first_end, true).is_empty());
+        assert!(spans.note(2, second, second_end, true).is_empty());
+        assert!(spans.note(3, at, first_end, true).is_empty());
+        let mut first = spans.slots_in(at, first_end);
+        first.sort_unstable();
+        assert_eq!(first, [1, 3]);
+        assert_eq!(spans.slots_in(second, second_end), [2]);
+        assert_eq!(spans.note(4, second, second_end + 0x100, true), [2]);
+        let mut first = spans.slots_in(at, first_end);
+        first.sort_unstable();
+        assert_eq!(first, [1, 3]);
+    }
+
+    /// The head test bounded by footprints against the plain 4 KiB one.
+    #[test]
+    fn head_clashes_bounded_by_footprints() {
+        let mut by_start = std::collections::BTreeMap::new();
+        by_start.insert(0x1000u64, (0x1100u64, std::collections::BTreeSet::new()));
+        by_start.insert(0x1600u64, (0x1700u64, std::collections::BTreeSet::new()));
+        by_start.insert(0x8000u64, (0x10000u64, std::collections::BTreeSet::new()));
+        // Plain: everything within 4 KiB of the start.
+        assert_eq!(head_clashes(&by_start, 0x1600, 0x1700, false), [0x1000, 0x1600]);
+        // Bounded: only what it overlaps.
+        assert_eq!(head_clashes(&by_start, 0x1600, 0x1700, true), [0x1600]);
+        assert_eq!(head_clashes(&by_start, 0x1080, 0x1680, true), [0x1000, 0x1600]);
+        // A view 2 KiB into a large texture overlaps it, as before.
+        assert_eq!(head_clashes(&by_start, 0x8800, 0x9000, true), [0x8000]);
+        // One that ends where an older one starts does not reach it.
+        assert!(head_clashes(&by_start, 0x7f00, 0x8000, true).is_empty());
+        assert_eq!(head_clashes(&by_start, 0x7f00, 0x8000, false), [0x8000]);
     }
 
     /// A slot written with another texture leaves its old span; the same
