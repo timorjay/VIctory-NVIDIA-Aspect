@@ -5371,6 +5371,22 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    unmapping(at, len, false);
+}
+
+/// The runtime keeps the view at `[at, at + len)` where the title maps the
+/// same pages at the same address again (`VICTORY_MAP_SAME_SKIP` in
+/// `victory-hle`'s `xmem`): no unmap, no map. Told as
+/// [`title_memory_unmapping`] of it is, and its guarded blocks are given write
+/// access back under the same lock, as a new view's would have it; how many
+/// (protection changes made in place of the unmap and the map).
+/// [`title_memory_remapped`] and `title_memory_view` follow, as for a new view.
+pub fn title_memory_kept(at: usize, len: usize) -> usize {
+    unmapping(at, len, true)
+}
+
+/// [`title_memory_unmapping`]; `kept`: [`title_memory_kept`].
+fn unmapping(at: usize, len: usize, kept: bool) -> usize {
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -5382,13 +5398,20 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         }
     }
     let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
-    for block in blocks {
+    if kept {
+        // The view stays: what is guarded of it is opened (the same notes go
+        // as below, and the protection with them).
+        unguard(&mut g, &blocks);
+        return blocks.len();
+    }
+    for &block in &blocks {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
         SHUT.clear(block);
     }
+    blocks.len()
 }
 
 /// The title is about to free or decommit memory of its own,

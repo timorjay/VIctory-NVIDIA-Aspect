@@ -113,6 +113,9 @@ pub mod titlewrite;
 // Delays on the title's threads and its cheaper runtime calls, counted (VICTORY_PAD_TITLE_SUBMIT_US, VICTORY_PAD_HLE).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod titlecalls;
+// The title's mapping calls: kernel calls made and left out, time on its threads (VICTORY_MAP_*).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod mapcalls;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
@@ -198,6 +201,7 @@ pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_placeholder, title_memory_reading,
     title_memory_remapped,
     title_memory_remapping, title_memory_remapping_in, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_kept,
     writing as kernel_will_write,
 };
 #[cfg(windows)]
