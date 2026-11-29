@@ -3688,6 +3688,7 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
+            let hold = crate::descriptor::host::list_holds().then_some(list);
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -3707,7 +3708,7 @@ impl State {
                 if list_views
                     && shown.is_none()
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, hold)
                 {
                     let kind = entries()
                         .find(|u| u.table_offset_dwords / 8 == k)

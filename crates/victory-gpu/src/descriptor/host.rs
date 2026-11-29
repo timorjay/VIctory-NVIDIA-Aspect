@@ -3302,8 +3302,16 @@ impl HostHeap {
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// `None` (the slot is not made): not a view kept so. With `hold` (the
+    /// host list recording the draw, [`list_holds`]), that list holds what
+    /// the view shows, and the slot holds nothing.
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        hold: Option<&crate::host::HostList>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3377,7 +3385,15 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep_ref(index, made.kept.as_ref());
+            match hold {
+                Some(list) => {
+                    if let Some(kept) = &made.kept {
+                        list.keep(kept);
+                    }
+                    self.keep(index, None);
+                }
+                None => self.keep_ref(index, made.kept.as_ref()),
+            }
             Some(made.listed)
         })
     }
@@ -7007,3 +7023,21 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
 }
+
+/// Whether the host list that records a draw holds what the views of its
+/// tables made by [`HostHeap::make_listed`] show, instead of their dynamic
+/// slots (`VICTORY_LIST_HOLDS=1`; off by default; also by `VICTORY_AB`). A
+/// slot held a reference to its resource, and almost every look found the
+/// slot (given back and taken again since) holding another: a reference
+/// taken (an atomic on a line every recording thread writes, for the
+/// resources they all view), the old one put on the shared queue of what
+/// is let go, and the reaper thread dropping it later; for each of about
+/// 71,000 looks a frame, on the threads the frame waits for. The list keeps
+/// each resource once ([`crate::host::HostList::keep`]) until it is reset,
+/// which waits as long after it ran as a resource let go does
+/// ([`crate::host::retire_resource`]); the dynamic slots it gave back
+/// before that are only read by its own submission.
+pub(crate) fn list_holds() -> bool {
+    crate::asked!("VICTORY_LIST_HOLDS")
+}
+
