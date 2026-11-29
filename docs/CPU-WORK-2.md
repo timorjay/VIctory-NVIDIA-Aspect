@@ -116,6 +116,34 @@ compose. Warnings 14 / 7 / 8, clippy 25, the policy pass. The agents' Linux scra
 - CD: 200,000 learnt waits and the parking protocol with no lost wake;
 - CE: random nested buffer maps, every remembered answer equal to a fresh walk.
 
+## Review of rounds two and three
+
+Three reviews read the second and third rounds' code for correctness, each against its own invariants, with Linux
+models of the protocols. None found a bug in them. Two fixes came of it:
+- **`VICTORY_XASYNC_WAIT_GONE`** (off): an older race. A waiting `XAsyncGetStatus` that looked between a failed
+  call's release and its status answered `E_PENDING` without waiting. Worth making the default once a run shows it is
+  harmless.
+- **`SPIN_LESS`'s change wait:** a spin that ended on the next change's start returned as if no change were under
+  way, which cost a retry. It now parks until the change is done.
+
+What the models covered:
+- **The write watch:** every interleaving of a wide open against a fault, an unguard, a re-guard and a settle (up to
+  8,375 states), and the lock-free read slots against guards (up to 53,647 states). No writable block was ever clean,
+  and the kernel never met a read-only block. Both models fail when a step is moved.
+- **Binding:** root arguments left out against every way of clearing them, flipped mid-run. None was ever missing
+  from the list.
+- **Descriptor blocks:** 24 threads and about 186,000 tables. No slot was handed out twice.
+- **The placeholder book:** 4,000,000 calls with its switch flipped mid-run. On and off always gave the same result.
+
+**Concerns left open** (each needs the title to show whether it matters):
+- **`MAP_KEEP_SPLITS` with soft views:** a wrong entry in the book would crash later, when a faulting thread makes
+  the view real, rather than fail at the map. The model never made a wrong entry but did not cover soft views.
+- **A range's old protection is read from its first page,** in the batched guards and the wide open's restore, as in
+  the old whole-range change. A view the title protected in part could be left with the wrong protection.
+- **Kept views hold memory windows alive longer** (`LISTED_KEEP`, `VIEW_STAMPS`). This costs RAM, not picture.
+- **`MAP_BATCH` with `MAP_THREADS=1`:** a scatter goes on past an unknown page. The old page-by-page way stopped at
+  the first failure. This matters for bad input only.
+
 ## Suggested order in the title
 
 Use the baseline of [testing.md](testing.md), 600 s runs, three switches at most per `VICTORY_AB`, fitted against

@@ -5474,7 +5474,12 @@ fn change_parked(began: std::time::Instant, most: std::time::Duration) -> u64 {
     CHANGE_LEARNT.spun(ns, got);
     crate::spins::spun(Site::Change, ns, got);
     if got {
-        return changes();
+        // (Odd again: the next change began behind it. Not done, as a
+        // `change_done` that returned now would say: parked as below.)
+        let now = changes();
+        if now.is_multiple_of(2) {
+            return now;
+        }
     }
     #[cfg(feature = "diagnostics")]
     let asleep = std::time::Instant::now();
