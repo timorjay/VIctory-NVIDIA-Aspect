@@ -341,14 +341,14 @@ fn wb_staging() -> bool {
 /// Whether a write-watched texture all of whose memory is mapped is detiled
 /// from title memory in place, under the remap lock as the guarded
 /// textures are, instead of from a copy the kernel makes of it first
-/// (`VICTORY_TEXTURE_IN_PLACE_READ=1`; off by default; also by `VICTORY_AB`):
+/// (on by default, `VICTORY_TEXTURE_IN_PLACE_READ=0` off; also by `VICTORY_AB`):
 /// one full copy of the texture less (about 0.07-0.1 ms a megabyte, research
 /// report 08, item D). The copy stands unmapped pages; `committed` asks for up
 /// to 256 pages at a time now, so the check costs little. Title writes during
 /// the detiling are torn the same way either way, and the write watch reports
 /// them at the next asking.
 fn in_place_read() -> bool {
-    crate::asked!("VICTORY_TEXTURE_IN_PLACE_READ")
+    crate::toggled!("VICTORY_TEXTURE_IN_PLACE_READ")
 }
 
 /// Since the last frame line, of the switches above: checks that detiled
