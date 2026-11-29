@@ -187,8 +187,11 @@ impl Ranges {
 }
 
 /// Whether a piece goes into the fullest block with room for it, empty ones
-/// last (on by default; `VICTORY_POOL_FULLEST=0`: the first block with room,
-/// as before). After XCL's 8cf249e5, which takes reused tiles from the
+/// last (`VICTORY_POOL_FULLEST=1`; off by default: the first block with
+/// room, as before). Measured on an RTX 5070 with 31 GB at the defaults of
+/// RAM-WORK against main (3 pairs of 300 s): the same fps, private memory at
+/// the start +287 MB (+111 to +462) and texture blocks not lower, so it is
+/// off until it is measured alone. After XCL's 8cf249e5, which takes reused tiles from the
 /// fullest partly used heap and leaves draining and empty ones alone:
 /// peak commit 22,042 to 21,818 MB there, steady pools 5,440 to 5,376 MB,
 /// 17% fewer tile mappings, no device loss. Taken by place, a piece went to
@@ -196,8 +199,21 @@ impl Ranges {
 /// drained, which then stayed held by it: a block goes back only when
 /// whole.
 fn fullest() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_none_or(|v| v != "0"))
+    #[cfg(test)]
+    {
+        FULLEST_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_some_and(|v| v != "0"))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`fullest`] for what this thread's test does (off, as by default).
+    static FULLEST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A part of a block.
@@ -948,6 +964,7 @@ mod tests {
     /// one and before a nearly drained one.
     #[test]
     fn pieces_go_to_the_fullest_block_with_room() {
+        FULLEST_IN_TEST.set(true);
         let mut pool: Pool<u32> = Pool::new(SPARE_KEPT, BLOCK);
         let mut n = 0;
         let mut make = || {
