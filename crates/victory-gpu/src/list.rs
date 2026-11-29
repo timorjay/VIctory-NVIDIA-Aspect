@@ -431,6 +431,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    if recycle_one_lock() {
+        recycle_at_once(lists, ran);
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -453,6 +457,71 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let gone = idle_too_long(&mut IDLE.lock().unwrap_or_else(|e| e.into_inner()), crate::host::now_ms());
     drop(gone);
     trim_idle_lists();
+}
+
+/// Whether [`recycle`] takes the pool's lock twice a call, where it took it
+/// twice for each list that ran and once more: once for the room the pool
+/// has, then, with every list reset, once to put them all in and let go of
+/// those idle too long. The cap is held to as before (looked at again at the
+/// second); the lists that ran are in the pool when all are reset, not one
+/// by one. Off by default, `VICTORY_RECYCLE_ONE_LOCK=1` on; also by
+/// `VICTORY_AB`. From upstream #1298 (NexiaMoe, open), one part of a set
+/// measured as a whole (the submitting thread 45-56 ms -> 32-37 ms on a
+/// Ryzen 7 5800X3D); no number of its own for this part. Not measured here.
+#[cfg(windows)]
+fn recycle_one_lock() -> bool {
+    crate::asked!("VICTORY_RECYCLE_ONE_LOCK")
+}
+
+/// [`recycle`] with [`recycle_one_lock`].
+#[cfg(windows)]
+fn recycle_at_once(lists: Vec<Detached>, ran: &[usize]) {
+    let mut room = IDLE_MOST.0.saturating_sub(IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len());
+    let mut ready: Vec<Idle> = Vec::with_capacity(ran.len().min(room));
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        // The descriptor slots and the upload memory its commands named.
+        drop(_state);
+        drop(_uploads);
+        if room == 0 || !ran.contains(&i) {
+            continue;
+        }
+        // As the title's reset does: what the list kept for its commands
+        // goes, its allocators stay.
+        host.reset();
+        let bytes = host.scratch_kept();
+        let steps = host.steps_room();
+        ready.push(Idle(host, bytes, 0, steps));
+        room -= 1;
+    }
+    // What did not fit after all and those idle too long go, outside the
+    // pool's lock.
+    let now = crate::host::now_ms();
+    ready.iter_mut().for_each(|i| i.2 = now);
+    let (unfit, gone) = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let unfit = admit(&mut idle, ready, |i| i.1, IDLE_MOST);
+        (unfit, idle_too_long(&mut idle, now))
+    };
+    drop(unfit);
+    drop(gone);
+    trim_idle_lists();
+}
+
+/// Puts `ready` in `pool` (its entries, and the bytes they keep between
+/// them, `bytes` of each) in order while it stays within `most` entries and
+/// bytes; what does not fit comes back, to be let go.
+fn admit<T>(pool: &mut (Vec<T>, u64), ready: Vec<T>, bytes: impl Fn(&T) -> u64, most: (usize, u64)) -> Vec<T> {
+    let mut unfit = Vec::new();
+    for entry in ready {
+        let b = bytes(&entry);
+        if pool.0.len() < most.0 && pool.1 + b <= most.1 {
+            pool.0.push(entry);
+            pool.1 += b;
+        } else {
+            unfit.push(entry);
+        }
+    }
+    unfit
 }
 
 /// The most idle lists looked at by one [`recycle`] ([`trim_idle_lists`]):
@@ -2655,6 +2724,25 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// [`recycle_one_lock`]'s one putting in keeps to the pool's cap on
+    /// entries and on bytes, in order, and gives back what does not fit.
+    #[test]
+    fn lists_put_in_at_once_keep_to_the_cap() {
+        let mut pool: (Vec<(u32, u64)>, u64) = (vec![(0, 10)], 10);
+        let unfit = admit(&mut pool, vec![(1, 20), (2, 30), (3, 5), (4, 1)], |e| e.1, (4, 50));
+        // 10 + 20 = 30, 30 more would be 60: out; 5 in (35), then the pool is full.
+        assert_eq!(pool.0, [(0, 10), (1, 20), (3, 5), (4, 1)]);
+        assert_eq!(pool.1, 36);
+        assert_eq!(unfit, [(2, 30)]);
+        let unfit = admit(&mut pool, vec![(5, 0)], |e| e.1, (4, 50));
+        assert_eq!(unfit, [(5, 0)]);
+        assert!(admit(&mut pool, Vec::new(), |e| e.1, (4, 50)).is_empty());
+        let mut empty: (Vec<(u32, u64)>, u64) = (Vec::new(), 0);
+        assert!(admit(&mut empty, (0..512).map(|i| (i, 1)).collect(), |e| e.1, IDLE_MOST).is_empty());
+        assert_eq!(admit(&mut empty, vec![(512, 0)], |e| e.1, IDLE_MOST), [(512, 0)]);
+        assert_eq!((empty.0.len(), empty.1), (512, 512));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
