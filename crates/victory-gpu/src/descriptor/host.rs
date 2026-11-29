@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+mod keep;
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -3309,14 +3311,7 @@ impl HostHeap {
         }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
-            }
-            let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
+            let views = ListViews::of(&mut views, recording)?;
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
@@ -3334,7 +3329,11 @@ impl HostHeap {
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, kept, listed });
+                #[cfg(feature = "diagnostics")]
+                listed_made(words);
             }
+            #[cfg(feature = "diagnostics")]
+            LISTED[1].add(1);
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
@@ -6891,6 +6890,28 @@ struct ListViews {
 impl ListViews {
     const SLOTS: u32 = 8192;
 
+    /// The recordings a thread keeps views for with `VICTORY_LISTED_KEEP`.
+    const KEEP: usize = 4;
+
+    /// This thread's views for `recording`, first of `kept`: the ones it
+    /// keeps for it, else the first emptied for it (with
+    /// [`listed_keep`], the one used longest ago of up to [`Self::KEEP`]).
+    /// `None` if no heap for them could be made.
+    fn of(kept: &mut Vec<ListViews>, recording: u64) -> Option<&mut ListViews> {
+        #[cfg(feature = "diagnostics")]
+        if kept.first().is_none_or(|v| v.recording != recording) {
+            listed_switch(recording);
+        }
+        // (Switched off: one, and the others' resources let go.)
+        let most = if listed_keep() { Self::KEEP } else { 1 };
+        if keep::bring_first(kept, recording, most, |v| v.recording, ListViews::new)? == keep::Found::Emptied {
+            let views = &mut kept[0];
+            views.recording = recording;
+            views.made.clear();
+        }
+        kept.first_mut()
+    }
+
     fn new() -> Option<ListViews> {
         let host = host()?;
         // SAFETY: plain object creation.
@@ -6916,14 +6937,16 @@ impl ListViews {
 }
 
 thread_local! {
-    static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// The views of the recording this thread made views for last, first
+    /// (with [`listed_keep`], of the ones before it too).
+    static LIST_VIEWS: std::cell::RefCell<Vec<ListViews>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        let views = views.iter().find(|v| v.recording == recording)?;
         views.made.get(&words).map(|m| m.view.clone())
     })
 }
@@ -6931,12 +6954,105 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
+        if let Some(views) = views.borrow_mut().iter_mut().find(|v| v.recording == recording)
             && let Some(made) = views.made.get_mut(&words)
         {
             made.listed = listed;
         }
     });
+}
+
+/// Whether a thread keeps the views it made for the last four recordings
+/// of lists it recorded into, not only the last one (`VICTORY_LISTED_KEEP=1`;
+/// off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs).
+///
+/// A thread's views ([`ListViews`], [`HostHeap::make_listed`]) were emptied
+/// whenever it made one for another recording than the last: a thread that
+/// records into two lists in turn made every view of each again at each
+/// turn (a buffer view: its host copy found, its home looked up, two views
+/// created; `buffer_srv` and `make_listed` were 14 % of the title's
+/// recording threads' samples, CHANGES.md "CPU list, first round").
+/// Kept, a recording that comes back finds the views it made itself.
+///
+/// The same as before for what the card sees: a view is still only ever
+/// copied into slots of the recording that made it, from the record words
+/// it was made from, as one recording that is not interrupted reuses its
+/// views now. What differs is how long such a view may stand: from its
+/// first use in the recording to the recording's last, with other
+/// recordings between (before: without). A host copy replaced or a texture
+/// given more levels in between is seen by the recording's next draws the
+/// way it is seen now when the change falls inside one recording's run.
+/// The heaps and the resources the views hold (`Kept`) stay until the
+/// thread needs the room for another recording, or the switch is off
+/// again. Whether threads switch recordings at all is on the frame line
+/// ([`listed_line`]: switches, and returns to one of the last four, counted
+/// with the switch off too).
+fn listed_keep() -> bool {
+    crate::asked!("VICTORY_LISTED_KEEP")
+}
+
+/// Since the last frame line: views a thread made for a recording, views
+/// copied from those, switches of a thread to another recording, those back
+/// to one of its last [`ListViews::KEEP`], and views made that the thread
+/// had made already in an earlier recording of the same frame (what a cache
+/// across recordings would save).
+#[cfg(feature = "diagnostics")]
+static LISTED: [crate::striped::Striped; 5] = [const { crate::striped::Striped::new() }; 5];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The last recordings this thread made views for, newest first.
+    static RECENT: std::cell::Cell<[u64; ListViews::KEEP]> = const { std::cell::Cell::new([0; ListViews::KEEP]) };
+    /// The frame, and the records this thread made views of in it.
+    static MADE_IN_FRAME: std::cell::RefCell<(u64, std::collections::HashSet<[u32; 3], std::hash::BuildHasherDefault<crate::host::AddressHash>>)> =
+        std::cell::RefCell::new((u64::MAX, Default::default()));
+}
+
+/// Counts a switch of this thread to `recording` ([`LISTED`]).
+#[cfg(feature = "diagnostics")]
+fn listed_switch(recording: u64) {
+    LISTED[2].add(1);
+    let mut recent = RECENT.get();
+    if let Some(at) = recent.iter().position(|&r| r == recording) {
+        LISTED[3].add(1);
+        recent[..=at].rotate_right(1);
+    } else {
+        recent.rotate_right(1);
+        recent[0] = recording;
+    }
+    RECENT.set(recent);
+}
+
+/// Counts a view this thread made of `words` ([`LISTED`]).
+#[cfg(feature = "diagnostics")]
+fn listed_made(words: [u32; 3]) {
+    LISTED[0].add(1);
+    let frame = crate::frame::current();
+    MADE_IN_FRAME.with_borrow_mut(|(at, made)| {
+        if *at != frame {
+            *at = frame;
+            made.clear();
+        }
+        if !made.insert(words) {
+            LISTED[4].add(1);
+        }
+    });
+}
+
+/// For the frame-rate line (`split_line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn listed_line(frames: f64) {
+    let [made, copied, switches, back, again] = std::array::from_fn(|i| LISTED[i].take() as f64 / frames);
+    if made + copied == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "views of lists' tables per frame (VICTORY_LIST_VIEWS): {made:.0} made, {copied:.0} copied into tables; {switches:.0} \
+         switches of a thread to another recording, {back:.0} back to one of its last four (VICTORY_LISTED_KEEP {}: kept for them); \
+         {again:.0} made that the thread had made in an earlier recording of the frame",
+        if listed_keep() { "on" } else { "off" }
+    );
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
