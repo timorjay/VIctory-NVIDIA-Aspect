@@ -9113,6 +9113,7 @@ fn split_line(frames: f64) {
     fetch_runs::line(frames);
     crate::launch::line(frames);
     crate::draw::bind_line(frames);
+    crate::descriptor::host::listed_line(frames);
     crate::texture::card::line(frames);
     merge::line(frames);
     crate::inplace::pool::line(frames);
