@@ -196,11 +196,17 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
         }
         let enter = near[0].max(near[1]).max(near[2]);
         let leave = far[0].min(far[1]).min(far[2]);
-        // A box whose minimum x is NaN is switched off. A child that is not
-        // there may have inverted infinite bounds, which every ray enters at
-        // minus infinity: it would be first of the sorted children and end
-        // the walk before them (DexNom/VIctory bc3cd4b0).
-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        // A child that is not there may have inverted infinite bounds, which
+        // every ray enters at minus infinity: it would be first of the sorted
+        // children and end the walk before them (DexNom/VIctory bc3cd4b0).
+        // A box that is empty (a minimum above its maximum on an axis:
+        // +inf..-inf, or +65504..-65504 in 16-bit floats, what a builder
+        // leaves for no box) or holds a NaN is a miss too: the minimum and
+        // maximum above would take an inverted box for the box between its
+        // planes (edsuuu, from fxceless/victory-fork
+        // #814 by staronthehorizon; through cxchhh).
+        let ordered = b[0] <= b[3] && b[1] <= b[4] && b[2] <= b[5];
+        if children[n] != NONE && ordered && leave >= enter.max(0.0) && enter < ray.extent {
             ids[n] = children[n];
             distances[n] = enter;
         }
