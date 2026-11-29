@@ -269,6 +269,38 @@ Nothing here has run in the title. [CPU-WORK-2.md](CPU-WORK-2.md) gives the orde
 
 **Offline:** `tools/heap-churn/` replays the hot paths' allocations.
 
+## 12. Sixth round (`CPU-WORK-2` after `cffdea9`): calls the title's threads make
+
+The fifth round found that a saving reaches the frame only if it is on the chain the title's own threads make. This
+round cuts the costs those threads pay inside our calls: file reads, DirectStorage enqueues, binding while recording,
+write faults, physical page mapping, and the sweep's settle. Everything here is off by default and can be flipped by
+`VICTORY_AB`. Nothing here has run in the title.
+
+| Switch | Default | A/B | What | Thread it should save on | Check |
+|---|---|---|---|---|---|
+| `VICTORY_IO_UNLOCKED` | off | yes | A `ReadFile`, `fread` or DirectStorage read into unguarded title memory takes a lock-free slot (`KERNEL_NOW`), not the guards' lock, twice a read | the title's I/O threads | line "the title's I/O per frame"; no reads cut short |
+| `VICTORY_DSTORAGE_BATCH` | off | yes | Enqueues are staged in the queue behind its own lock; the scheduler's lock is taken only when the lane's last look runs out | the title's streaming thread | same line: enqueues without and with the lock |
+| `VICTORY_BIND_DIRTY` | off | yes | A root argument the host list holds already is not set again | the title's recording threads | captures; line counts arguments left out |
+| `VICTORY_BIND_SCRATCH` | off | yes | The vectors a bind fills are the list state's, emptied and filled again | the title's recording threads | line counts vectors reused |
+| `VICTORY_LISTED_KEEP` | off | yes | A thread keeps the views of its last four recordings, not only the last | the title's recording threads | line: views made, switches back to a kept recording |
+| `VICTORY_SWEEP_BESIDE` | off | yes | The 1.5 s sweep's settle runs on `victory-sweep`, not on the submission the title's thread prepares | the title's submitting thread | line "the sweep beside per frame"; no hitch every 1.5 s |
+| `VICTORY_DEFERRED_ROOM=adapt` (+ `_LIST_KB`, 1,024; `_MB`, 64) | off | yes (set `=adapt`; flips it with off) | Each table keeps what the list's last four recordings needed, within budgets; a title list is given the idle host list that fits its last recording | the title's recording threads | line "room kept by idle and recording host lists"; RAM line |
+| `VICTORY_GUARD_OPEN_KB=<KiB>` | off | yes (256) | A write fault opens its block and its read-only neighbours in the same aligned group of one view, with one protection change | the title's (fewer faults) | line "write faults per frame"; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_GUARD_ADAPT` | off | yes | The open's width per 4 MiB region doubles after faults in a row and halves after misses (up to `OPEN_KB`, else 1 MiB) | the title's | as above; "failed wide opens" near 0 |
+| `VICTORY_GUARD_BATCH` | off | yes | A re-guard over several views makes one change a view, not one failed call and one a block | ours (the asking thread, usually the title's submitting thread) | same line: changes saved |
+| `VICTORY_MAP_SAME_SKIP` | off | yes | Mapping pages a view already shows makes no unmap and no map; the view's guarded blocks are opened as a new view's would be | the title's streaming and submitting threads | line "the title's mapping calls"; freezes at scene cuts |
+| `VICTORY_MAP_KEEP_SPLITS` | off | yes | Placeholders are kept in a book of their own, so splits that fail on a whole placeholder are not tried | same | same line: splits left out |
+| `VICTORY_MAP_LOOKUPS` | off | yes | With `VICTORY_SOFT_VIEWS=copies`, a split that succeeded is taken as one placeholder: no `VirtualQuery` | same | only with soft views |
+| `VICTORY_MAP_BATCH` | off | yes | Notices to the GPU side merged into stretches; serial page-mapping copies and scatters under one lock per 64 pages | same | same line: lock takings saved |
+
+**Known gaps:**
+- `MAP_SAME_SKIP`: a view the title protected itself with `VirtualProtect` keeps that protection, where a new view
+  would be read-write.
+- `GUARD_OPEN_KB` and `GUARD_ADAPT`: a neighbour the title does not write is copied whole at each refresh while it
+  rests. They pay only if about half the neighbours opened get written.
+
+**New page:** [bind-audit.md](bind-audit.md), on what binding does per draw on the title's recording threads.
+
 ## Not done, or partial
 
 - **Fourth round:**

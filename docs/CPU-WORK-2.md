@@ -8,8 +8,9 @@ saving there reaches the frame; the title's own threads are nearly as long. So t
 - letting the two chains overlap.
 
 **State:** `CPU-WORK-2` is `CPU-WORK` (504d059), plus six packages (AA to AF), plus `main` at 5ce2ca0 (the measured
-merge), merged without conflicts. `main`'s eight defaults are in force here. Everything new is off by default.
-[cpu-switches.md](cpu-switches.md) section 11 lists every switch.
+merge), plus a second round of five packages (BA to BE) aimed at the calls the title's threads make. `main`'s eight
+defaults are in force here. Everything new is off by default. [cpu-switches.md](cpu-switches.md) sections 11 and 12
+list every switch.
 
 **Checked here, not in the title:**
 - the Windows-target type-check, with and without diagnostics and tests: warnings 14 / 7 / 8, as before;
@@ -24,11 +25,11 @@ The Windows-only tests compile but did not run.
 
 | # | Direction | Done | Partial or not done |
 |---|---|---|---|
-| 1 | Async submission | Audit ([async-submit-audit.md](async-submit-audit.md)); `ASK_SHARED` finished (floors audit, `ASK_WANTED`, `WARM`); `ASYNC_PRESENT` reviewed (one leak fixed); `RELEASE_BESIDE`, `FENCE_WAIT_EXACT` | The sweep's 1.5 s settle stays on the title's thread (noted) |
-| 2 | Heap churn | `DEFERRED_ROOM`, `SUBMIT_ROOM`, `tools/heap-churn/` | Buffers moved to other threads stay as they are. The fragmentation slowdown did not reproduce on Linux: run the tool on the PC |
+| 1 | Async submission | Audit ([async-submit-audit.md](async-submit-audit.md)); `ASK_SHARED` finished (floors audit, `ASK_WANTED`, `WARM`); `ASYNC_PRESENT` reviewed (one leak fixed); `RELEASE_BESIDE`, `FENCE_WAIT_EXACT` | The sweep's 1.5 s settle: moved by `SWEEP_BESIDE` (second round) |
+| 2 | Heap churn | `DEFERRED_ROOM` (and `=adapt`, second round), `SUBMIT_ROOM`, `tools/heap-churn/` | Buffers moved to other threads stay as they are. The fragmentation slowdown did not reproduce on Linux: run the tool on the PC |
 | 3 | Near-misses | `REFRESH_STAMPS`' two causes fixed (model: 83 of 15,810 differing to 0); the flaky watch test's race closed | The profiler fix was not on GitHub when this was made: a review checklist is in the AC merge's report (below) |
 | 4 | `WC_NO_BACK` risk | Every reader listed ([wc-no-back-reads.md](wc-no-back-reads.md)); `WC_READS` counts them; `WC_BACK_ON_READ` brings them back for our readers | A read guard for the title's own reads: not safe (faults on about 92,000 pages, waits for the card in the handler) |
-| 5 | HLE calls | Audit ([hle-hot-calls.md](hle-hot-calls.md)); `HLE_FAST_WAIT`, `HLE_FAST_THREAD`; small unconditional cleanups; `PAD_TITLE_SUBMIT_US`, `PAD_HLE` | Most per-frame calls go straight to Windows and cost us nothing. The bigger costs are listed for after the profile: `ReadFile` under the guards' lock, DirectStorage's per-request lock, `XMemMapPhysicalPages` |
+| 5 | HLE calls | Audit ([hle-hot-calls.md](hle-hot-calls.md)); `HLE_FAST_WAIT`, `HLE_FAST_THREAD`; small unconditional cleanups; `PAD_TITLE_SUBMIT_US`, `PAD_HLE` | Most per-frame calls go straight to Windows and cost us nothing. The three bigger costs it named are cut in the second round: `IO_UNLOCKED`, `DSTORAGE_BATCH`, the `MAP_*` switches |
 | 6 | Read-once checklists | [read-once-checklists.md](read-once-checklists.md), with lines added for six switches that logged nothing | |
 
 ## Findings to know before measuring
@@ -44,6 +45,37 @@ The Windows-only tests compile but did not run.
 - **Two switches act only partly under the launcher,** because it sets `VICTORY_CARD_BUFFERS_MB=2048`:
   - `CARD_ROOM_AUTO` then sets only the windows;
   - `SIZE_FROM_PC` sets only the helper count, which on a 7700 is the same 4.
+
+## Second round: the calls the title's threads make
+
+Five packages, each a merge commit (`Merge cpu6/BA` to `Merge cpu6/BE`). They take the costs the first round's
+audits named on the title's own threads, which is where a saving reaches the frame.
+
+| Package | Switches | What it cuts | Thread |
+|---|---|---|---|
+| BA | `IO_UNLOCKED`, `DSTORAGE_BATCH` | The guards' lock twice per file read into unguarded memory; the scheduler's lock on each of up to 4,095 enqueues a batch | the title's I/O and streaming threads |
+| BB | `MAP_SAME_SKIP`, `MAP_KEEP_SPLITS`, `MAP_LOOKUPS`, `MAP_BATCH` | Unmap and map of pages already shown (about 93 + 45 µs upstream), splits that fail, `VirtualQuery`, a lock and notice per page | the title's streaming thread; `CopyPageMappingsBatchX` on its submitting thread |
+| BC | `SWEEP_BESIDE`, `DEFERRED_ROOM=adapt` | The 1.5 s sweep's settle inside the title's `ExecuteCommandLists`; the big list's table growing at each recording | the title's submitting and recording threads |
+| BD | `GUARD_OPEN_KB`, `GUARD_ADAPT`, `GUARD_BATCH` | Write faults (8-10 µs each on the title's thread) by opening neighbours together; failed protection calls at re-guard | the title's (faults); the asking thread (batch) |
+| BE | `BIND_DIRTY`, `BIND_SCRATCH`, `LISTED_KEEP` | Root arguments set again unchanged; vectors made per draw; views made again when a thread records two lists in turn | the title's recording threads |
+
+**Findings of this round:**
+- **One write fault, in full,** is audited in the doc comment of `watch::fault_line`: the kernel's fault and
+  dispatch, our handler's lookups, one `VirtualProtect` (about 5 µs, one at a time per process), then a re-guard after
+  the 3 ms rest on whichever thread asks next. The old counters counted blocks, not calls; the new line counts calls.
+- **Binding** is audited in [bind-audit.md](bind-audit.md). A third of the recording threads' samples were in
+  `State::bind`, and 14 % in making views.
+- **Mapping:** remapping the same pages cost 2 kernel calls and 2 passes through the guards' lock. A view unmapped in
+  part costs 2 more splits and 2 more maps. How often the title does either is what the new line will show.
+- **Kept room alone does not help a pooled list:** the big recording mostly took a list that had kept little.
+  `=adapt` gives a title list the idle host list that fits its last recording. In `tools/heap-churn/` that took the
+  allocations per round from 522-556 to 263, with no growth and 1.5 MB kept instead of 28 MB.
+
+**Checked here:** the merges' only conflicts were additive, except BD against BA in `watch.rs`: BD split the alias
+guard into a look and a change, and BA's `KERNEL_NOW` look after the `PROTECTED` bit was put into both halves and
+into the batched re-guard. Warnings 14 / 7 / 8, clippy 25 (one needless borrow from BE fixed), the policy and the
+Linux tests pass. Each package also ran its pure logic on Linux: BA's slot handshake (200,000 rounds), BB's
+placeholder book (199 random sequences, never more calls), BD's bit protocol (1,000,000 interleavings).
 
 ## Suggested order in the title
 
@@ -70,7 +102,18 @@ draws a frame.
    - add `VICTORY_SEND_THREAD`; the review found the three can run together;
    - use `VICTORY_FRAMES_AHEAD=1` first if soft views are on.
 7. **The read-once switches:** one at a time, by [read-once-checklists.md](read-once-checklists.md).
-8. **The flaky test:** the watch module's tests 100 times on Windows. The fix should bring failures to 0.
+8. **The second round,** after 1 to 3 have named the chain:
+   - `VICTORY_AB=23,VICTORY_IO_UNLOCKED,VICTORY_DSTORAGE_BATCH` while the world streams;
+   - `VICTORY_AB=23,VICTORY_BIND_DIRTY,VICTORY_BIND_SCRATCH,VICTORY_LISTED_KEEP` with captures;
+   - `VICTORY_DEFERRED_ROOM=adapt VICTORY_AB=23,VICTORY_SWEEP_BESIDE,VICTORY_DEFERRED_ROOM`: the A/B flips room
+     between `adapt` and off. Watch the RAM line;
+   - `VICTORY_AB=23,VICTORY_GUARD_OPEN_KB,VICTORY_GUARD_ADAPT`, then `VICTORY_AB=23,VICTORY_GUARD_BATCH`, with
+     `VICTORY_REFRESH_CHECK=1` and captures: a stale copy means a neighbour was missed;
+   - `VICTORY_AB=23,VICTORY_MAP_SAME_SKIP,VICTORY_MAP_KEEP_SPLITS,VICTORY_MAP_BATCH` through scene cuts and world
+     loads, then `VICTORY_MAP_LOOKUPS` with `VICTORY_SOFT_VIEWS=copies`.
+
+   Check the debug output for access violations nobody handled, and that no file read is cut short.
+9. **The flaky test:** the watch module's tests 100 times on Windows. The fix should bring failures to 0.
 
 ## Profiler unwind: what the fix in `stacks.rs` must guarantee
 
@@ -104,11 +147,14 @@ This review was written against the description, since the fix was not on GitHub
 ## Merging
 
 `CPU-WORK-2` contains `main` at 5ce2ca0, so it merges into `main` as a fast-forward if `main` has not moved. Each
-package is a merge commit (`Merge cpu5/AA` to `Merge cpu5/AF`) with its own commits under it, so one can be taken
-alone with `git cherry-pick -m 1 <merge>`.
+package is a merge commit (`Merge cpu5/AA` to `Merge cpu5/AF`, `Merge cpu6/BA` to `Merge cpu6/BE`) with its own
+commits under it, so one can be taken alone with `git cherry-pick -m 1 <merge>`. BD's merge holds the resolution
+against BA in `watch.rs`: take BA before BD.
 
 ## Credit
 
 - **Direction 1:** VIctory-lap (ReZOnGithub, commits c403372 and 3dc581c) for `ask_wanted` and the warming thread.
+- **Second round:** Xenia's `shared_memory.cc` (`MemoryInvalidationCallback`) for opening neighbours at a write
+  fault; DXVK's dirty flags and vkd3d-proton's per-bind-point root parameter tracking for `BIND_DIRTY`.
 - **Direction 2:** the RAM pass's capped texture tables (979b7be) for `DEFERRED_ROOM`'s pattern.
 - **The directions themselves** come from the results page above.

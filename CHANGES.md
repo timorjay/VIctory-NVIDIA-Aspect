@@ -8,6 +8,25 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## CPU-WORK-2, second round: the calls the title's threads make (2026-11-29)
+
+Five packages (`Merge cpu6/BA` to `Merge cpu6/BE`) that cut what the title's own threads pay inside our calls:
+- **File reads and DirectStorage:** reads into unguarded memory take a lock-free slot instead of the guards' lock
+  (`IO_UNLOCKED`); enqueues stay in the queue until the scheduler's lock is needed (`DSTORAGE_BATCH`).
+- **Physical page mapping:** pages a view already shows are not unmapped and mapped again (`MAP_SAME_SKIP`);
+  placeholders are booked so no split fails (`MAP_KEEP_SPLITS`); fewer `VirtualQuery` calls (`MAP_LOOKUPS`); notices
+  and locks per stretch, not per page (`MAP_BATCH`).
+- **Recording threads:** unchanged root arguments are not set again (`BIND_DIRTY`), bind vectors are reused
+  (`BIND_SCRATCH`), a thread keeps the views of its last four recordings (`LISTED_KEEP`), and a list's tables keep
+  what its last recordings needed (`DEFERRED_ROOM=adapt`). An audit is in `docs/bind-audit.md`.
+- **Write faults:** a fault opens its read-only neighbours too (`GUARD_OPEN_KB`, `GUARD_ADAPT`); a re-guard over
+  several views makes one change a view (`GUARD_BATCH`). One fault's full cost is audited in `watch::fault_line`.
+- **The sweep:** its 1.5 s settle moved off the title's submitting thread (`SWEEP_BESIDE`).
+
+Every switch is off and can be flipped by `VICTORY_AB`; each has a frame line. **None was run in the title.** The
+Windows-target type-check and clippy keep `main`'s warning counts; the policy and Linux tests pass. Switches are
+listed in `docs/cpu-switches.md` section 12, and the order to test them in `docs/CPU-WORK-2.md`.
+
 ## CPU-WORK-2: the title's threads, heap churn, near-misses (2026-11-29)
 
 Six packages for the six directions of the results page (`docs/CPU-WORK-2.md`), plus `main` at 5ce2ca0 merged in.
