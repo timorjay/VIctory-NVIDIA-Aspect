@@ -153,9 +153,16 @@ struct Last {
 /// the title runs would make every texture look changed once (a detiling and
 /// an upload each, and those the guard had not seen turned hot for 1,024
 /// frames). Compare two runs instead. Nothing keeps a digest past the run.
+/// Said once in the log at the first digest (diagnostics): the texture
+/// checks' line names it only when another texture switch did something.
 fn wide_digest() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_XXH").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEXTURE_XXH").is_some_and(|v| v != "0");
+        #[cfg(feature = "diagnostics")]
+        tracing::info!(on, "texture digests: the XXH3-style one (VICTORY_TEXTURE_XXH) if on, else the old one");
+        on
+    })
 }
 
 /// Whether a hot texture ([`hot_textures`]) is hashed once a frame instead
