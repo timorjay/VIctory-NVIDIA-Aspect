@@ -916,24 +916,28 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// A copy's offsets that [`card_dirty`] took, in order and joined: shared
+/// with the copy's [`SentRuns`] with [`card_dirty_shared`].
+pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
+
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
-struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+struct SentRuns(Vec<(u64, DirtyRanges)>);
 
 impl SentRuns {
     #[cfg(test)]
     fn note(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
-        self.note_joined(number, joined(ranges));
+        self.note_joined(number, Arc::new(joined(ranges)));
     }
 
     /// `ranges` are in order and joined.
-    fn note_joined(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
+    fn note_joined(&mut self, number: u64, ranges: DirtyRanges) {
         if ranges.is_empty() {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => *all = Arc::new(joined([all.as_slice(), ranges.as_slice()].concat())),
             None => self.0.push((number, ranges)),
         }
     }
@@ -972,11 +976,12 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     let flags = dirty_flags();
+    let shared = card_dirty_shared();
     carded.retain(|(weak, touched)| {
         // (The asking below would find the same mark down and take nothing.)
         if flags && !touched.load(Ordering::Acquire) {
@@ -991,11 +996,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
+                    // (The same ranges, or a copy of them as before.)
+                    sent.note_joined(sent_as, if shared { ranges.clone() } else { Arc::new(ranges.to_vec()) });
                 }
                 // The masks with them, numbered as they are (a copy with
                 // masks alone is there with no range): the send takes their
@@ -1011,6 +1017,23 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         true
     });
     out
+}
+
+/// Whether the ranges [`card_dirty`] takes are shared by `Arc` with the
+/// copy's notes of what went up ([`SentRuns`]) instead of copied for them
+/// (with the relay, every send: thousands of ranges a copy), and two smaller
+/// steps of the same pull request: the hash passes over the ranges sent up
+/// do not work out the pieces again of a range that lies in the piece the
+/// last one did (`host::card_rec`), and `Batch::flush_one` with no refresh
+/// pending looks nothing up (`VICTORY_CARD_DIRTY_SHARED=1`, off by default;
+/// with `VICTORY_AB` naming it, on and off while the title runs). The same
+/// ranges, passes and refreshes either way (the tests in `card_rec`).
+/// trustno1-coder/VIctory-NVIDIA#1345 (qlfu), with the rest of it (in this
+/// tree as `VICTORY_DECLARE_ACROSS_LISTS`, `VICTORY_BATCH_DECLARED` and
+/// `VICTORY_SEND_ONE_PASS`): "copies in the card's memory" 11.7-12.6 ms to
+/// 8.7-11.4 ms, 1.6 % more frames.
+pub(crate) fn card_dirty_shared() -> bool {
+    crate::asked!("VICTORY_CARD_DIRTY_SHARED")
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -1385,9 +1408,95 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     (lo & !15, hi.next_multiple_of(16))
 }
 
+/// The hash passes' runs over offsets `each` of a copy of `len` bytes of
+/// title memory from `start` on, as [`Shadow::card_run`] makes them, the
+/// next of the same pieces folded in (`host::card_rec`'s folding with
+/// `joins`, before the same pieces are joined): with
+/// [`card_dirty_shared`], a range that lies in the one piece of the run
+/// before it only widens that run, and its pieces are not worked out again
+/// (tens of thousands of ranges a frame, mostly a few words each, beside
+/// one another). trustno1-coder/VIctory-NVIDIA#1345 (qlfu).
+fn card_runs_folded_of(start: usize, len: usize, each: impl Iterator<Item = (usize, usize)>) -> Vec<CardSpan> {
+    let mut runs: Vec<CardSpan> = Vec::new();
+    // The offsets of the last run's piece, if it has one alone.
+    let mut piece: Option<(usize, usize)> = None;
+    for (a, b) in each {
+        let to = b.min(len);
+        if let (Some((lo, hi)), Some(last)) = (piece, runs.last_mut()) {
+            // (`card_run`'s cut, and its one piece is the last run's.)
+            let from = a.min(to.saturating_sub(1));
+            if from < to && lo <= from && to <= hi {
+                last.to = last.to.max(to as u32);
+                continue;
+            }
+        }
+        let run = card_span_of(start, a.min(to.saturating_sub(1)), to);
+        match runs.last_mut() {
+            Some(last) if (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+            _ => {
+                piece = (run.pieces == 1).then(|| piece_at(start, len, run.first as usize));
+                runs.push(run);
+            }
+        }
+    }
+    runs
+}
+
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_here, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_runs_folded_of, card_span_of, joined, joined_here, joined_piece_runs};
+
+    /// The runs folded without working out again the pieces of a range in
+    /// the last run's one piece are those of working out every range's
+    /// (`card_run`) and folding the next of the same pieces in, as
+    /// `host::card_rec` does: ranges in order, few words beside one another,
+    /// over piece ends, past the copy's end, out of order (the masked
+    /// pages' ranges come after the others), at starts inside a piece.
+    #[test]
+    fn folded_runs_are_those_of_every_range() {
+        let folded = |start: usize, len: usize, ranges: &[(usize, usize)]| {
+            let mut runs: Vec<CardSpan> = Vec::new();
+            for &(a, b) in ranges {
+                let to = b.min(len);
+                let run = card_span_of(start, a.min(to.saturating_sub(1)), to);
+                match runs.last_mut() {
+                    Some(last) if (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                    _ => runs.push(run),
+                }
+            }
+            runs
+        };
+        let mut seed = 31u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for round in 0..500 {
+            let start = 0x1000_0000 + 16 * (random() % (2 * PIECE / 16));
+            let len = 1 + random() % (6 * PIECE);
+            let mut ranges = Vec::new();
+            let mut at = random() % 64;
+            while at < len + PIECE && ranges.len() < 400 {
+                let n = match random() % 6 {
+                    0 => PIECE / 2 + random() % (2 * PIECE),
+                    1 => 1 + random() % 300,
+                    _ => 4 * (1 + random() % 16),
+                };
+                ranges.push((at, at + n));
+                at += n + random() % (PIECE / 4);
+            }
+            // Some out of order after them, as the masked pages' are.
+            for _ in 0..random() % 4 {
+                let a = random() % (len + 64);
+                ranges.push((a, a + 1 + random() % (PIECE + 64)));
+            }
+            assert_eq!(card_runs_folded_of(start, len, ranges.iter().copied()), folded(start, len, &ranges), "round {round}");
+        }
+        // Each range in the last one's piece, and one back in the piece
+        // before after them.
+        let ranges = [(8, 16), (20, 40), (PIECE - 4, PIECE), (PIECE + 8, PIECE + 12), (PIECE - 8, PIECE - 4)];
+        assert_eq!(card_runs_folded_of(0x2000_0000, 4 * PIECE, ranges.iter().copied()), folded(0x2000_0000, 4 * PIECE, &ranges));
+    }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -6692,7 +6801,7 @@ impl Shadow {
         let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
         sent.forget(RELAY_FETCHED.load(Ordering::Acquire));
-        sent.note_joined(sent_as, ranges.to_vec());
+        sent.note_joined(sent_as, Arc::new(ranges.to_vec()));
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -6753,6 +6862,12 @@ impl Shadow {
     pub(crate) fn card_span(&self, address: usize, end: usize) -> Option<CardSpan> {
         let (from, to) = self.inside(address, end.saturating_sub(address));
         (from < to).then(|| card_span_of(self.start as usize, from, to))
+    }
+
+    /// [`Shadow::card_run`] of each of `each`, the next of the same pieces
+    /// folded in ([`card_runs_folded_of`]).
+    pub(crate) fn card_runs_folded(&self, each: impl Iterator<Item = (usize, usize)>) -> Vec<CardSpan> {
+        card_runs_folded_of(self.start as usize, self.len as usize, each)
     }
 
     /// The pieces that hold offsets `[from, to)` of the copy (cut to it),

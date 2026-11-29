@@ -328,7 +328,7 @@ struct Plan {
 
 /// [`Plan`] as [`take`] made it before [`one_pass`]: the runs, then the
 /// words of each copy, then the pieces of work, each a walk of the ranges.
-fn plan_before<A>(dirty: &[(A, Vec<(usize, usize)>)]) -> Plan {
+fn plan_before<A>(dirty: &[(A, crate::shadow::DirtyRanges)]) -> Plan {
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -366,7 +366,7 @@ fn plan_before<A>(dirty: &[(A, Vec<(usize, usize)>)]) -> Plan {
 /// placed as it comes, the words are counted by piece of work, and the
 /// pieces, whose pairs lie behind the copy's runs, are moved there once the
 /// runs are all placed.
-fn plan_one_pass<A>(dirty: &[(A, Vec<(usize, usize)>)]) -> Plan {
+fn plan_one_pass<A>(dirty: &[(A, crate::shadow::DirtyRanges)]) -> Plan {
     let mut plan = Plan { copies: Vec::with_capacity(dirty.len()), work: Vec::new(), size: 0, bytes: 0, runs: 0, words: 0 };
     let mut at = 0u64;
     for (c, (_, ranges)) in dirty.iter().enumerate() {
@@ -402,7 +402,7 @@ fn plan_one_pass<A>(dirty: &[(A, Vec<(usize, usize)>)]) -> Plan {
 
 /// Takes what `dirty` sends up out of the CPU sides, and the words of the
 /// masked pages that the send numbered `sent_as` took ([`crate::masked`]).
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], sent_as: u64) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)], sent_as: u64) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     let mut plan = if one_pass() { plan_one_pass(dirty) } else { plan_before(dirty) };
@@ -625,7 +625,7 @@ static FUSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::At
 /// [`take`]'s part of [`fused`]: takes the arena (its generation moves on),
 /// and each run of `copies` that the copy's notes of that generation cover
 /// goes from `runs` to `fused`. The arena's memory, for the submission.
-fn fuse(dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], copies: &mut [Copy]) -> Vec<Memory> {
+fn fuse(dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)], copies: &mut [Copy]) -> Vec<Memory> {
     let (generation, chunks) = {
         let mut arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
         let generation = arena.generation;
@@ -832,7 +832,7 @@ mod engine {
     pub(super) fn copy(
         host: &Host,
         memory: &mut Memory,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         copies: &[Copy],
         by_engine: &[bool],
     ) -> Option<u64> {
@@ -986,7 +986,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
         hashed: impl Fn(usize) -> bool,
     ) {
@@ -1180,7 +1180,7 @@ mod tests {
     /// Copies' ranges, in order and apart, of every kind: runs of some
     /// words, runs of bytes, long runs; copies with none of some kind, and
     /// with more ranges than a piece of work holds.
-    fn copies(seed: u32) -> Vec<((), Vec<(usize, usize)>)> {
+    fn copies(seed: u32) -> Vec<((), crate::shadow::DirtyRanges)> {
         let mut seed = seed;
         let mut random = move || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1212,7 +1212,7 @@ mod tests {
                 ranges.push((at, at + len));
                 at += len + 1 + random() % 300;
             }
-            all.push(((), ranges));
+            all.push(((), std::sync::Arc::new(ranges)));
         }
         all
     }
@@ -1228,7 +1228,7 @@ mod tests {
             assert_eq!(before, one, "seed {seed}");
         }
         assert_eq!(plan_before::<()>(&[]), plan_one_pass::<()>(&[]));
-        let nothing = [((), Vec::new()), ((), Vec::new())];
+        let nothing = [((), crate::shadow::DirtyRanges::default()), ((), crate::shadow::DirtyRanges::default())];
         assert_eq!(plan_one_pass(&nothing).size, 0);
         assert_eq!(plan_before(&nothing), plan_one_pass(&nothing));
     }

@@ -93,6 +93,10 @@ pub(super) type MemoryBack = Arc<Mutex<Option<send::Memory>>>;
 fn hash_runs(shadow: &Shadow, ranges: &[(usize, usize)], masked: &[(usize, usize)], whole: bool, joins: bool) -> Vec<CardSpan> {
     if whole {
         fold_runs(std::iter::once(shadow.card_run(0, usize::MAX)), joins)
+    } else if joins && crate::shadow::card_dirty_shared() {
+        // The same runs, without the pieces of a range in the last run's
+        // one piece worked out again (`VICTORY_CARD_DIRTY_SHARED`).
+        crate::shadow::joined_piece_runs(shadow.card_runs_folded(ranges.iter().chain(masked).copied()))
     } else {
         fold_runs(ranges.iter().chain(masked).map(|&(a, b)| shadow.card_run(a, b)), joins)
     }
@@ -118,7 +122,7 @@ pub(super) struct SyncList {
     /// The plan's own list (a second reference).
     list: Prelude,
     /// The copies whose CPU side changed, with the changed offsets.
-    dirty: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>,
+    dirty: Vec<(Arc<Shadow>, crate::shadow::DirtyRanges)>,
     /// Per copy of `dirty`, its card sides as the plan found them: the CPU
     /// side, and the hashes of its pieces if it has them.
     sides: Vec<Option<(ID3D12Resource, Option<ID3D12Resource>)>>,
@@ -149,7 +153,7 @@ impl SyncList {
     pub(super) fn new(
         work: &CardWork,
         list: Prelude,
-        dirty: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>,
+        dirty: Vec<(Arc<Shadow>, crate::shadow::DirtyRanges)>,
         whole: &[Arc<Shadow>],
         lazy_min: Option<u64>,
         own: Option<send::Own>,
@@ -218,7 +222,7 @@ impl SyncList {
                     continue;
                 };
                 if self.own.is_none() {
-                    for &(a, b) in ranges {
+                    for &(a, b) in ranges.iter() {
                         list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                     }
                 }

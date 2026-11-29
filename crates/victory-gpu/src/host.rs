@@ -5447,7 +5447,7 @@ impl Host {
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                    dirty.push((shadow.clone(), Arc::default()));
                 }
             }
         }
@@ -10143,6 +10143,11 @@ impl Batch {
         if !self.front {
             self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
             self.last_ahead = (0, 0, 0);
+        }
+        // Nothing pending, nothing to look up (`VICTORY_CARD_DIRTY_SHARED`;
+        // the index holds the refreshes' copies and no other).
+        if self.refreshes.is_empty() && crate::shadow::card_dirty_shared() {
+            return;
         }
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
