@@ -4273,6 +4273,13 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether the memory behind the copy is known to be write-watched by the
+    /// kernel: not view memory (guarded), not unknown, not unwatched
+    /// (`crate::host::warming`).
+    pub(crate) fn plainly_watched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == 1
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).

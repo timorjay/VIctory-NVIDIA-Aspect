@@ -203,7 +203,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false);
+    release_after_call();
 }
 
 /// A submission to a queue that honours waits, list by list ([`split`]).
@@ -291,7 +291,7 @@ fn submit_split(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
-    release_held(false);
+    release_after_call();
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -436,6 +436,68 @@ pub(crate) fn release_held(all: bool) {
             break;
         }
     }
+}
+
+/// Whether what a title thread's submit, wait or CPU signal frees of what
+/// queues hold is sent by the thread that settles flights
+/// (`crate::host`'s `late_helper`, `victory-late-wait`) instead of by the
+/// title's thread inside its call (`VICTORY_RELEASE_BESIDE=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// With the launcher's settings (relay, cut lists, `VICTORY_ASYNC_SUBMIT`
+/// off) a submission's parts that wait for memory values are held by their
+/// queue ([`submit_cut`]), and every later submit, queue wait or fence
+/// signal of the title's looks at what all queues hold ([`release_held`]) and
+/// prepares and sends whatever became free, on the title's thread: the
+/// preparing of other queues' parts, on the thread the title needs back
+/// (`docs/async-submit-audit.md`). With the switch the call returns, and the
+/// helper, idle with the relay, looks instead, as it already does after
+/// flights were settled. What does not change: each queue's order (what a
+/// queue holds is taken out and sent under the queue's lock, and a submit to
+/// a queue that holds anything goes behind it); a present still looks first,
+/// on the title's thread, and forces what stands at a wait, before its copy
+/// is sent; a blocking fence wait looks first too (`crate::fence`). What
+/// does: a part freed by this call goes to the card a moment later, from
+/// another thread. Without that thread (it is made at the first submission
+/// sent ahead), as before.
+#[cfg(windows)]
+pub(crate) fn release_beside() -> bool {
+    crate::asked!("VICTORY_RELEASE_BESIDE")
+}
+
+/// Since the last frame line: looks at what queues hold after a title
+/// thread's call, those handed to the helper ([`release_beside`]), and the
+/// microseconds of the others on the title's thread.
+#[cfg(windows)]
+static RELEASES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`release_held`] after a title thread's submit, queue wait or fence
+/// signal: by the helper with [`release_beside`], else here.
+#[cfg(windows)]
+pub(crate) fn release_after_call() {
+    RELEASES[0].fetch_add(1, Ordering::Relaxed);
+    // (Nothing held: nothing to look at, here or there.)
+    if !behind::on() && release_beside() && !lock(&WAITING).is_empty() && crate::host::release_beside() {
+        RELEASES[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let began = std::time::Instant::now();
+    release_held(false);
+    RELEASES[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// For the frame line (`crate::host`'s warming line): [`release_after_call`].
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn beside_line(frames: f64) {
+    let n: [f64; 3] = std::array::from_fn(|i| RELEASES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "what queues hold, looked at after the title's calls per frame (VICTORY_RELEASE_BESIDE is {}): {:.1} looks, {:.1} by \
+         the helper, {:.2} ms on the title's threads",
+        if release_beside() { "on" } else { "off" },
+        n[0],
+        n[1],
+        n[2] / 1e3,
+    );
 }
 
 /// Before a submission of ours that is waited for, or a wait for flights by
@@ -648,7 +710,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false);
+        release_after_call();
         return;
     }
     let _ = this;
@@ -763,7 +825,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 }
             }
             // The fence may have got there meanwhile.
-            release_held(false);
+            release_after_call();
         }
     }
     let _ = (this, value);
@@ -816,6 +878,12 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        // (`VICTORY_ASK_SHARED`: a CPU write of ours into title memory after
+        // a list ran, told the journal nowhere: a floor where it lies, now
+        // that the bytes are in. Every bottom-of-pipe write comes here: a
+        // landing, a settle, a waited submission, a list without a host.)
+        #[cfg(windows)]
+        crate::watch::we_wrote(at as usize, bytes);
     }
 }
 

@@ -706,9 +706,9 @@ mod stamps;
 /// of which found nothing (0x960710000 + 45 MB asked 7.9 times a frame, 0.0
 /// pages found, 0.98 ms). Its commit gives no figure after; with marks alone
 /// (am1) 166 of 219 runs a frame were left out and the preparing thread took
-/// as long as before. Not ported: lap's early thread asking what marks
-/// wanted (`ask_wanted`), its warming thread, and the renderer port's
-/// journal.
+/// as long as before. Lap's asking of what marks wanted (`ask_wanted`) is
+/// [`ask_wanted_on`] here, its warming thread `crate::host::warming`, both
+/// switches of their own; the renderer port's journal is not ported.
 ///
 /// Why nothing is missed. The submission's one asking ([`once`]) already
 /// stands on this: what a submission's lists read the title wrote before it
@@ -727,10 +727,12 @@ mod stamps;
 /// ([`we_wrote`], [`we_write`]: copies of the title's, what shaders wrote
 /// put back, our steps' writes), or everywhere ([`wrote_unnoted`]: a step of
 /// ours, `Step::Run`, that does not say where); only an asking above the
-/// floor serves. What would have to be checked in the title: other writes
-/// of ours into title memory that tell neither (values written by the CPU
-/// when a list has run were not gone through), with
-/// `VICTORY_REFRESH_CHECK=1` in an A/B run.
+/// floor serves. Every such writer of ours, gone through in
+/// `docs/async-submit-audit.md`: the relay's and the waited copy-back,
+/// read-backs of textures and of buffers, bottom-of-pipe and value writes
+/// (`crate::queue::Written::write`), `Step::Run` ([`run_wrote`]) and the
+/// title's buffer copies. To check in the title: `VICTORY_REFRESH_CHECK=1` in
+/// an A/B run.
 fn ask_shared() -> bool {
     crate::asked!("VICTORY_ASK_SHARED")
 }
@@ -870,8 +872,254 @@ fn asked_since(first: usize, last: usize, mark: u64) -> bool {
     if mark == 0 || first >= last {
         return false;
     }
-    let above = mark.max(FLOORS.lock().unwrap_or_else(|e| e.into_inner()).of(first, last, EARLY_PIECE));
-    STAMPS.read().unwrap_or_else(|e| e.into_inner()).above(first, last, above)
+    let floors = FLOORS.lock().unwrap_or_else(|e| e.into_inner());
+    stamps::serves(&STAMPS.read().unwrap_or_else(|e| e.into_inner()), &floors, first, last, mark, EARLY_PIECE)
+}
+
+/// [`asked_since`] for a submission's asking: where it is not, a submission
+/// with a mark asks the pages itself, and they are wanted ([`ask_wanted_on`]).
+fn asked_since_or_want(first: usize, last: usize, mark: u64) -> bool {
+    if asked_since(first, last, mark) {
+        return true;
+    }
+    if mark != 0 {
+        want(first, last);
+    }
+    false
+}
+
+thread_local! {
+    /// Whether the step of ours running on this thread told what it wrote
+    /// ([`run_wrote`]).
+    static RUN_TOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A step of ours that may write title memory (`Step::Run`) begins on this
+/// thread.
+pub(crate) fn run_begins() {
+    RUN_TOLD.set(false);
+}
+
+/// The step of ours running wrote title memory `[at, at + len)` and nothing
+/// else (its one kind: the title's `CopyMemoryToMemoryX` when it is not made
+/// a buffer copy, `crate::list`), the bytes are in: the floors there go up
+/// ([`we_wrote`]), not every submission's ([`wrote_unnoted`]), which such a
+/// step raised 49-50 times a frame in lap's run q2 ("49 runs"). The journal
+/// learns of it as before: the submission's one asking ends after the step.
+/// Ported from ReZOnGithub/VIctory-lap 3dc581ca (`run_begins`, `run_wrote`,
+/// `run_ends`).
+pub(crate) fn run_wrote(at: usize, len: usize) {
+    we_wrote(at, len);
+    RUN_TOLD.set(true);
+}
+
+/// The step of ours is done: whether it told what it wrote.
+pub(crate) fn run_ends() -> bool {
+    RUN_TOLD.replace(false)
+}
+
+/// Whether a thread of its own asks the kernel, between submissions, about
+/// the pieces that submissions with a mark lately had to ask themselves
+/// (`VICTORY_ASK_WANTED=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs; it acts only with [`ask_shared`] on, so only
+/// with `VICTORY_ASYNC_SUBMIT=1`).
+///
+/// [`ask_shared`] leaves out of a submission's asking only what some thread
+/// asked about after the submission was queued. The title queues some 15
+/// submissions ahead of the one prepared, so an asking made now, of the
+/// pieces the last ones had to ask themselves, comes after the marks of
+/// those queued and serves them. Ported from ReZOnGithub/VIctory-lap
+/// 3dc581ca (`want`, `ask_wanted`, `ask_wanted_run`: there on lap's early
+/// thread with `VICTORY_ASK_MARKS`, every 2 ms). Lap gives no figure for it
+/// alone; what ASK_SHARED was made for there: of the submitting thread's
+/// 7.4 ms asking, 5.1 ms were 113 ranges asked alone that found nothing (q2).
+/// What differs: a thread of its own, made at the first piece wanted (lap's
+/// early thread is ours only with `VICTORY_ASK_EARLY`), that waits while
+/// nothing is wanted. It moves asking off the preparing thread and costs as
+/// much kernel time on another (more where the title writes the pieces again
+/// before the submission comes): [`wanted_line`] says how much, against the
+/// left-out counts of the ASK_SHARED line ([`hot_log`]).
+///
+/// What it asks is noted as any thread's asking is ([`writes`]), and a
+/// submission still asks what was not asked after its mark and its floors:
+/// nothing is seen later than before.
+fn ask_wanted_on() -> bool {
+    crate::asked!("VICTORY_ASK_WANTED")
+}
+
+/// [`stamps::Wanted`], by piece of [`EARLY_PIECE`] pages.
+static WANTED: Mutex<stamps::Wanted> = Mutex::new(stamps::Wanted::new());
+/// Told when a piece is wanted.
+static WANTED_MOVED: Condvar = Condvar::new();
+
+/// Since the last frame line ([`wanted_line`]): rounds, kernel askings,
+/// pieces of 2 MiB asked, microseconds of it, runs refused and asked by
+/// halves.
+#[cfg(feature = "diagnostics")]
+static WANTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(feature = "diagnostics")]
+fn wants(what: usize, n: u64) {
+    WANTS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn wants(_: usize, _: u64) {}
+
+/// A submission with a mark asked pages `[first, last)` itself.
+fn want(first: usize, last: usize) {
+    if !ask_wanted_on() {
+        return;
+    }
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).want(first, last, EARLY_PIECE);
+    WANTED_MOVED.notify_one();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-ask-wanted".into()).spawn(ask_wanted_thread);
+    });
+}
+
+/// [`ask_wanted_on`]'s thread: a round every 2 ms (lap's early rounds), and
+/// a wait while nothing is wanted.
+fn ask_wanted_thread() {
+    crate::cores::keep_on_fast_cores("victory-ask-wanted");
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        {
+            let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+            while wanted.is_empty() {
+                wanted = WANTED_MOVED.wait(wanted).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if !ask_wanted_on() || !ask_shared() {
+            continue;
+        }
+        ask_wanted();
+    }
+}
+
+/// One round of [`ask_wanted_on`]'s thread: asks the kernel about the
+/// pieces wanted lately, those close together in one asking.
+fn ask_wanted() {
+    let began = std::time::Instant::now();
+    let runs = WANTED.lock().unwrap_or_else(|e| e.into_inner()).round(AHEAD_GAP / EARLY_PIECE, AHEAD_MAX / EARLY_PIECE);
+    wants(0, 1);
+    for (first, last) in runs {
+        ask_wanted_run(first, last);
+    }
+    wants(3, began.elapsed().as_micros() as u64);
+}
+
+/// [`ask_wanted`] for pieces `[first, last)`: by halves where the kernel
+/// refuses the whole (two reservations, memory not write-watched).
+fn ask_wanted_run(first: usize, last: usize) {
+    /// Runs the kernel refused whole: by halves at once the next time.
+    static REFUSED: Mutex<std::collections::BTreeSet<(usize, usize)>> = Mutex::new(std::collections::BTreeSet::new());
+    let (start, end) = (first * EARLY_PIECE * PAGE, last * EARLY_PIECE * PAGE);
+    // (A submission's asking stands: answered from the journal.)
+    if published(start, end) {
+        return;
+    }
+    let refused = last - first >= 2 && REFUSED.lock().unwrap_or_else(|e| e.into_inner()).contains(&(first, last));
+    if !refused {
+        wants(1, 1);
+        // (Its pages noted, its range is known as asked: `writes`.)
+        if writes(start, end, false).is_some() {
+            wants(2, (last - first) as u64);
+            return;
+        }
+        STAMPED.with(|s| s.borrow_mut().clear());
+        if last - first < 2 {
+            // Not memory the kernel watches: nothing to ask for.
+            WANTED.lock().unwrap_or_else(|e| e.into_inner()).forget(first);
+            return;
+        }
+        wants(4, 1);
+        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        if refused.len() > 4096 {
+            refused.clear();
+        }
+        refused.insert((first, last));
+    }
+    let half = first + (last - first) / 2;
+    ask_wanted_run(first, half);
+    ask_wanted_run(half, last);
+}
+
+/// For the frame line (`crate::host`'s `split_line`): [`ask_wanted_on`]'s
+/// rounds, while ASK_SHARED's numbers are kept.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn wanted_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !shared_kept() {
+        return;
+    }
+    let n: [f64; 5] = std::array::from_fn(|i| WANTS[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "pieces wanted by submissions with a mark, asked ahead per frame (VICTORY_ASK_WANTED is {}): {:.1} rounds, {:.1} \
+         kernel askings, {:.0} pieces of 2 MiB asked, {:.2} ms of its thread, {:.1} runs refused and asked by halves",
+        if ask_wanted_on() { "on" } else { "off" },
+        n[0],
+        n[1],
+        n[2],
+        n[3] / 1000.0,
+        n[4],
+    );
+}
+
+thread_local! {
+    /// Pages `[first, last)` this thread asked the kernel about just now for
+    /// what it refreshes next ([`warm_ask`]).
+    static WARM_ASKED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The warming thread's asking (`crate::host`'s `warming`, `VICTORY_WARM`)
+/// for `ranges` (start, end) of title memory: what lies close together in
+/// one asking, of whole 2 MiB pieces, as a submission's own asking joins
+/// them; by halves where the kernel refuses. Noted as any thread's asking
+/// is, and known as asked from then on ([`ask_shared`]). Ported from
+/// ReZOnGithub/VIctory-lap 3dc581ca (`warm_ask`, `warm_ask_run`).
+pub(crate) fn warm_ask(ranges: &[(usize, usize)]) {
+    let mut pieces: Vec<usize> = Vec::new();
+    for &(start, end) in ranges {
+        if start >= end || published(start, end) {
+            continue;
+        }
+        pieces.extend(start / PAGE / EARLY_PIECE..end.div_ceil(PAGE).div_ceil(EARLY_PIECE));
+    }
+    pieces.sort_unstable();
+    pieces.dedup();
+    for (first, last) in stamps::runs(pieces, AHEAD_GAP / EARLY_PIECE, AHEAD_MAX / EARLY_PIECE) {
+        warm_ask_run(first, last);
+    }
+}
+
+/// [`warm_ask`] for pieces `[first, last)`.
+fn warm_ask_run(first: usize, last: usize) {
+    let (start, end) = (first * EARLY_PIECE * PAGE, last * EARLY_PIECE * PAGE);
+    if writes(start, end, false).is_some() {
+        WARM_ASKED.with(|w| w.borrow_mut().push((first * EARLY_PIECE, last * EARLY_PIECE)));
+        return;
+    }
+    STAMPED.with(|s| s.borrow_mut().clear());
+    if last - first < 2 {
+        return;
+    }
+    let half = first + (last - first) / 2;
+    warm_ask_run(first, half);
+    warm_ask_run(half, last);
+}
+
+/// Whether this thread's [`warm_ask`] holds title memory `[start, end)`.
+pub(crate) fn warm_holds(start: usize, end: usize) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    WARM_ASKED.with(|w| w.borrow().iter().any(|&(a, b)| a <= first && last <= b))
+}
+
+/// The warming thread's refreshes are done.
+pub(crate) fn warm_done() {
+    WARM_ASKED.with(|w| w.borrow_mut().clear());
+    stamps_publish();
 }
 
 /// Ranges of one submission closer than this are asked about together:
@@ -932,7 +1180,7 @@ fn ask_ahead_marked(ranges: &[(usize, usize)], mark: u64) {
         }
         // (`ask_shared`: everything the title wrote before the submission
         // was queued is in the journal for a run asked about since.)
-        if k > i + 1 && asked_since(first, last, mark) {
+        if k > i + 1 && asked_since_or_want(first, last, mark) {
             asked.push((first, last));
             shared_count(0, 1);
             shared_count(2, (last - first) as u64);
@@ -1348,7 +1596,7 @@ fn ask_reservations(ranges: &[(usize, usize)], mark: u64) {
             reserved(4, 1);
             continue;
         }
-        if asked_since(group.first, group.last, mark) {
+        if asked_since_or_want(group.first, group.last, mark) {
             reserved(7, 1);
             shared_count(0, 1);
             shared_count(2, (group.last - group.first) as u64);
@@ -1436,7 +1684,7 @@ fn ask_rest(ranges: &[(usize, usize)], mark: u64) {
             ahead.ranges.iter().any(|&(a, b)| a <= first && last <= b)
         };
         // (`ask_shared`: as for the runs left out ahead.)
-        let shared = !held && asked_since(first, last, mark);
+        let shared = !held && asked_since_or_want(first, last, mark);
         if shared {
             shared_count(1, 1);
             shared_count(2, (last - first) as u64);
