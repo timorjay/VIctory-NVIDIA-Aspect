@@ -303,6 +303,30 @@ pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// [`switch_counts`]' places: a waterfall loop proven by its shape ([`waterfall_shape`]), a
+/// host-wave meeting before an LDS access left out as the writes cannot meet
+/// ([`disjoint_barriers`]) or as its order does not count ([`wave_meetings_lean`]; one both
+/// leave out is counted here), a wave64 program taken with two console lanes a host lane
+/// ([`wave64_paired`]).
+pub(crate) const SHAPED: usize = 0;
+pub(crate) const DISJOINT: usize = 1;
+pub(crate) const UNORDERED: usize = 2;
+pub(crate) const PAIRED: usize = 3;
+
+static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn switch_counted(what: usize) {
+    SWITCH_COUNTS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What the translation's card-side switches did since the start, by [`SHAPED`],
+/// [`DISJOINT`], [`UNORDERED`] and [`PAIRED`]: the one way a run can show that they acted,
+/// as the card's time alone cannot. Translations served from the shader cache are not
+/// counted, and a program emitted in several forms before one is kept counts in each.
+pub fn switch_counts() -> [u64; 4] {
+    SWITCH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Whether the host waves of a console wave64 program run as two host waves of 32 (NVIDIA,
 /// `split_lds` in `lower.rs`) leave out their meetings before the LDS accesses whose order
 /// against the other half does not count (`lds_order` in `lower.rs`): no plain
@@ -622,6 +646,7 @@ fn emit_with_paired(
             }
         }
         if let Ok((shader, Some(32))) = again {
+            switch_counted(PAIRED);
             return Ok(shader);
         }
     }

@@ -768,20 +768,6 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    #[cfg(feature = "diagnostics")]
-    {
-        let l = [0, 1, 2, 3, 4].map(|i| host::LISTED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
-        if l[0] > 0.0 {
-            tracing::info!(
-                "views of lists' tables per frame: {:.0} looks, {:.0} answered within the recording, {:.0} made; of those {:.0} the                  thread's last recording made from the same record as the same view, {:.0} of them showing the same host resource",
-                l[0],
-                l[1],
-                l[2],
-                l[3],
-                l[4]
-            );
-        }
-    }
     if twins > 0 {
         tracing::info!(
             "raw twins of buffer views made per frame (VICTORY_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
@@ -897,6 +883,28 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
+    }
+}
+
+/// [`release_dynamic`] of a list's tables (title heap, first, count), the
+/// tables of one heap in a row under one take of its slots' lock
+/// (`VICTORY_DYN_BLOCKS`, [`host::dyn_blocks`]).
+#[cfg(windows)]
+pub(crate) fn release_dynamic_all(tables: &[(usize, u32, u32)]) {
+    if tables.is_empty() {
+        return;
+    }
+    host::BLOCKS[5].add(1);
+    host::BLOCKS[6].add(tables.len() as u64);
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for run in tables.chunk_by(|a, b| a.0 == b.0) {
+        let heap = run[0].0;
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_all(run.iter().map(|&(_, first, n)| (first, n)));
+        }
     }
 }
 

@@ -111,7 +111,12 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         if crate::host::late() {
             drop(waiters);
             crate::queue::before_sync();
-            crate::host::settle_for_fence();
+            // (`VICTORY_FENCE_WAIT_EXACT`, `VICTORY_RELEASE_BESIDE`: a signal
+            // a queue still holds goes into the line of flights first.)
+            if crate::host::warming::fence_exact() || crate::queue::release_beside() {
+                crate::queue::release_held(false);
+            }
+            crate::host::warming::fence_waits(|| fence.value.load(Ordering::Acquire) >= value);
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
@@ -144,9 +149,10 @@ pub(crate) fn set(this: This, value: u64) {
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
     set(this, value);
-    // A queue may have waited for it: what it held runs now.
+    // A queue may have waited for it: what it held runs now (or by the
+    // helper, `VICTORY_RELEASE_BESIDE`).
     #[cfg(windows)]
-    crate::queue::release_held(false);
+    crate::queue::release_after_call();
     S_OK
 }
 

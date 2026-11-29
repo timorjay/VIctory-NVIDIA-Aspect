@@ -13,6 +13,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+pub(crate) mod copies;
+mod keep;
+mod stamped;
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -179,6 +183,15 @@ pub(crate) struct HostHeap {
     /// 45), under the lock all of them need. (A free run that lies across
     /// the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
+    /// The blocks of dynamic slots the recording threads hand their tables
+    /// out of ([`dyn_blocks`]), one a thread by its turn
+    /// ([`crate::striped::slot`]; view heaps only): the slots of each still
+    /// to hand out, `[first, end)` among the dynamic ones. They are taken in
+    /// `next`'s set while a block holds them.
+    blocks: Box<[Mutex<(u32, u32)>]>,
+    /// How many slots the blocks hold all together (changed under a block's
+    /// lock): at most [`BLOCK_STRIPES`] blocks of [`BLOCK`].
+    idle: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -1569,7 +1582,12 @@ fn view_home(
     if !off_elements(offset, stride, raw, element) {
         return shadow;
     }
-    crate::shadow::exact(start, len).unwrap_or(shadow)
+    crate::shadow::exact(start, len).unwrap_or_else(|| {
+        // Made on its buffer's copy, where a later make may find one of
+        // its own: not kept across recordings ([`make_stamped`]).
+        NOT_EXACT.set(true);
+        shadow
+    })
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -1894,6 +1912,84 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// Whether the recording threads take dynamic slots for their tables a
+/// block at a time (`VICTORY_DYN_BLOCKS=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// Every fresh table took the heap's one lock of its dynamic slots
+/// ([`HostHeap::dynamic`]), shared by every recording thread, and every
+/// table given back took it again (docs/bind-audit.md, "Not done"). With
+/// the switch a thread takes [`BLOCK`] slots at once and hands its tables
+/// of up to [`BLOCK_TABLE`] slots out of them under a lock of its own (one
+/// of [`BLOCK_STRIPES`], by the thread's turn, [`crate::striped::slot`]);
+/// the heap's lock is taken once a block. A list's tables go back under
+/// one take of it ([`HostHeap::release_all`]).
+///
+/// Exact as to slots: a table's slots go back when its list has run, as
+/// before, a table at a time (no count per block is needed: a block's
+/// slots are taken in the heap's set from the start, those it hands out
+/// are the table's, and what it did not hand out goes back when it is
+/// given up). What changes is where a table lies in the heap (the same
+/// descriptors in other slots). Room: the blocks hold at most
+/// `BLOCK_STRIPES * BLOCK` slots no table took (8,192 of the 262,144 or
+/// more); no block is taken while fewer than one slot in [`BLOCK_ROOM`] is
+/// free, and before a table would be refused every block gives back what
+/// it holds and the search is made again, so a table is refused only when
+/// the slots without any block would have refused it too (up to where
+/// earlier tables lie). Counted on the frame line ([`blocks_line`]).
+pub(crate) fn dyn_blocks() -> bool {
+    crate::asked!("VICTORY_DYN_BLOCKS")
+}
+
+/// Dynamic slots a thread takes at once ([`dyn_blocks`]).
+const BLOCK: u32 = 512;
+
+/// The longest table handed out of a block; longer ones are placed the old
+/// way (a block ends with less than this unused when the next table does
+/// not fit).
+const BLOCK_TABLE: u32 = BLOCK / 4;
+
+/// Blocks a heap holds at once, one a thread by its turn.
+const BLOCK_STRIPES: usize = 16;
+
+/// No block is taken while fewer than one dynamic slot in this many is free.
+const BLOCK_ROOM: u32 = 8;
+
+/// Since the last frame line ([`dyn_blocks`]): tables handed out of a
+/// block, blocks taken, tables placed the old way with the switch on, slots
+/// of blocks given back unused, times every block gave its slots back
+/// before a table would have been refused; lists whose tables went back
+/// under one take of the lock, and their tables.
+pub(crate) static BLOCKS: [crate::striped::Striped; 7] = [const { crate::striped::Striped::new() }; 7];
+
+/// `n` slots out of `block` (`[first, end)`), if it has them: the first's
+/// place.
+fn hand_out(block: &mut (u32, u32), n: u32) -> Option<u32> {
+    let (first, end) = *block;
+    (end - first >= n).then(|| {
+        block.0 += n;
+        first
+    })
+}
+
+/// For the frame-rate line (`split_line`), once blocks were used.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn blocks_line(frames: f64) {
+    let [handed, taken, old, tails, closed, lists, tables] = std::array::from_fn(|i| BLOCKS[i].take() as f64 / frames);
+    if !dyn_blocks() && handed + taken + old + tails + closed + lists == 0.0 {
+        return;
+    }
+    let idle: u32 = super::with_view_heap(|host| host.idle.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+    tracing::info!(
+        "dynamic descriptor slots per frame (VICTORY_DYN_BLOCKS {}): {handed:.0} tables handed out of a thread's block \
+         (without the heap's lock), {taken:.0} blocks of {BLOCK} taken, {old:.0} tables placed the old way (longer than \
+         {BLOCK_TABLE}, or no room for a block); {tails:.0} slots of blocks given back unused, {closed:.0} times every \
+         block gave its slots back before a table would have been refused; {lists:.0} lists gave back {tables:.0} \
+         tables under one take of the lock; {idle} slots in blocks of the largest heap now",
+        if dyn_blocks() { "on" } else { "off" }
+    );
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2006,6 +2102,8 @@ impl HostHeap {
             next: Mutex::new((0, Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            blocks: (0..if sampler { 0 } else { BLOCK_STRIPES }).map(|_| Mutex::new((0, 0))).collect(),
+            idle: std::sync::atomic::AtomicU32::new(0),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -2113,6 +2211,7 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2120,8 +2219,46 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
+        let blocks = dyn_blocks();
+        let mut found = if blocks && n <= BLOCK_TABLE && !self.blocks.is_empty() {
+            self.out_of_block(n)
+        } else {
+            if blocks {
+                BLOCKS[2].add(1);
+            } else if self.idle.load(Relaxed) > 0 {
+                // (Switched off while blocks hold slots: they go back.)
+                self.close_blocks();
+            }
+            self.search(&mut self.next.lock().unwrap_or_else(|e| e.into_inner()), n)
+        };
+        // Before a table is refused, the slots the blocks hold that no table
+        // took go back, and the search is made again: blocks never refuse a
+        // table for want of slots they hold unused.
+        if found.is_none() && self.idle.load(Relaxed) > 0 {
+            self.close_blocks();
+            BLOCKS[4].add(1);
+            found = self.search(&mut self.next.lock().unwrap_or_else(|e| e.into_inner()), n);
+        }
+        let Some(first) = found else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            }
+            return None;
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        Some(self.count + first)
+    }
+
+    /// Under `next`'s lock (`guard`): `n` free slots in a row, taken; the
+    /// first's place among the dynamic slots.
+    fn search(&self, guard: &mut (u32, Taken), n: u32) -> Option<u32> {
+        let (next, taken) = guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
@@ -2137,22 +2274,69 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
             return None;
         };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken.set(first, first + n, true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        Some(first as u32)
+    }
+
+    /// [`HostHeap::dynamic`] with [`dyn_blocks`]: `n` slots (at most
+    /// [`BLOCK_TABLE`]) out of this thread's block, without `next`'s lock.
+    /// A block that has fewer left gives the rest back, and a new one of
+    /// [`BLOCK`] is taken under the lock while more than one slot in
+    /// [`BLOCK_ROOM`] is free; else the table is placed the old way, under
+    /// the same take of the lock. The first's place among the dynamic slots.
+    fn out_of_block(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut block = self.blocks[crate::striped::slot() % self.blocks.len()].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(first) = hand_out(&mut block, n) {
+            self.idle.fetch_sub(n, Relaxed);
+            BLOCKS[0].add(1);
+            return Some(first);
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        self.give_tail(&mut guard, &mut block);
+        if self.free.load(Relaxed) >= self.dynamic / BLOCK_ROOM
+            && let Some(at) = self.search(&mut guard, BLOCK)
+        {
+            *block = (at, at + BLOCK);
+            self.idle.fetch_add(BLOCK, Relaxed);
+            BLOCKS[1].add(1);
+            let first = hand_out(&mut block, n);
+            self.idle.fetch_sub(n, Relaxed);
+            BLOCKS[0].add(1);
+            return first;
+        }
+        BLOCKS[2].add(1);
+        self.search(&mut guard, n)
+    }
+
+    /// Under `next`'s lock (`guard`) and the block's: what `block` holds
+    /// that no table took goes back; it is empty then.
+    fn give_tail(&self, guard: &mut (u32, Taken), block: &mut (u32, u32)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (first, end) = std::mem::take(block);
+        if first < end {
+            let given = guard.1.set(first as usize, end as usize, false) as u32;
+            self.free.fetch_add(given, Relaxed);
+            self.too_long.store(u32::MAX, Relaxed);
+            self.idle.fetch_sub(end - first, Relaxed);
+            BLOCKS[3].add(u64::from(end - first));
+        }
+    }
+
+    /// Every block's slots that no table took go back (each block's lock,
+    /// then `next`'s, the order [`HostHeap::out_of_block`] takes them in).
+    fn close_blocks(&self) {
+        for block in &self.blocks {
+            let mut block = block.lock().unwrap_or_else(|e| e.into_inner());
+            if block.0 < block.1 {
+                let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                self.give_tail(&mut guard, &mut block);
+            }
+        }
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3286,6 +3470,28 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::release`] of several tables (first, count) under one
+    /// take of `next`'s lock ([`dyn_blocks`]): the same slots go back, and
+    /// the counts change by the same.
+    pub(crate) fn release_all(&self, tables: impl Iterator<Item = (u32, u32)>) {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut given, mut any) = (0u32, false);
+        for (first, n) in tables {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            if (at as usize) <= end {
+                given += guard.1.set(at as usize, end, false) as u32;
+                any = true;
+            }
+        }
+        if any {
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
@@ -3317,35 +3523,8 @@ impl HostHeap {
         }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(ListViews::new()?);
-            }
-            let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                // (Every view the thread made lately, not just its last
-                // recording's: a thread records several lists a frame. Costly
-                // on the threads the frame waits for: only when asked.)
-                #[cfg(feature = "diagnostics")]
-                if listed_repeats() {
-                    let made = std::mem::take(&mut views.made);
-                    if views.last.len() > 200_000 {
-                        views.last.clear();
-                    }
-                    views.last.extend(made.into_iter().map(|(w, m)| {
-                        let shown = m.kept.as_ref().map_or(0, |k| windows::core::Interface::as_raw(k) as usize);
-                        (w, (m.view, shown))
-                    }));
-                }
-                views.made.clear();
-            }
+            let views = ListViews::of(&mut views, recording)?;
             let twins = self.twins.get(index as usize).is_some();
-            #[cfg(feature = "diagnostics")]
-            LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            if views.made.contains_key(&words) {
-                LISTED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
@@ -3354,21 +3533,7 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                #[cfg(feature = "diagnostics")]
-                {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    LISTED[2].fetch_add(1, Relaxed);
-                    if listed_repeats()
-                        && let Some((was, shown)) = views.last.get(&words)
-                        && *was == view
-                    {
-                        LISTED[3].fetch_add(1, Relaxed);
-                        if *shown == kept.as_ref().map_or(0, |k| windows::core::Interface::as_raw(k) as usize) {
-                            LISTED[4].fetch_add(1, Relaxed);
-                        }
-                    }
-                }
+                let (kept, _copied) = make_stamped(&view, words, views.slot(at), views.slot(at + 1))?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3376,11 +3541,29 @@ impl HostHeap {
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, kept, listed });
+                #[cfg(feature = "diagnostics")]
+                if !_copied {
+                    listed_made(words);
+                }
             }
+            #[cfg(feature = "diagnostics")]
+            LISTED[1].add(1);
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+            let twin = made.twin && twins;
+            // (`VICTORY_TABLE_COPY_ONE`: written with the table's others.)
+            let pair = twin.then(|| (self.cpu(self.raw + index).ptr, views.slot(made.at + 1).ptr));
+            if copies::gathered(self.step as usize, self.cpu(index).ptr, views.slot(made.at).ptr, pair) {
+                self.note_written(index);
+                if twin {
+                    self.note_written(self.raw + index);
+                }
+            } else {
+                self.copy_from(index, views.slot(made.at));
+                if twin {
+                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                }
+            }
+            if twin {
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
@@ -3401,13 +3584,20 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.note_written(to);
+        let Some(host) = host() else { return };
+        // SAFETY: a slot of our heap, and one of this thread's heap.
+        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+
+    /// When slot `to` was written ([`HostHeap::written`]).
+    fn note_written(&self, to: u32) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
-        let Some(host) = host() else { return };
-        // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = to;
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -4414,6 +4604,51 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+/// The host copy a buffer view is found on, and the one it is made on.
+type Copies = (std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<crate::shadow::Shadow>);
+
+/// The host copy [`buffer_srv`] finds for the view `desc` of title memory
+/// at `address` (`len` bytes), and the one it makes the view on
+/// ([`view_home`]); their ids are noted in [`MADE_ON`].
+fn srv_copies(address: u64, len: u64, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<Copies> {
+    let shadow = crate::shadow::find(address, len)?;
+    let unit = element_size(desc);
+    // SAFETY: a buffer view's union member.
+    let own = unsafe { desc.Anonymous.Buffer };
+    let start = address + own.FirstElement * unit;
+    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    MADE_ON.set(Some((shadow.id(), home.id())));
+    Some((shadow, home))
+}
+
+/// The bytes of an element of the unordered buffer view `desc` as
+/// [`buffer_uav`] counts its first one (0: not known).
+fn uav_unit(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    if b.StructureByteStride > 0 {
+        u64::from(b.StructureByteStride)
+    } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+        4
+    } else {
+        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+    }
+}
+
+/// [`srv_copies`] for [`buffer_uav`].
+fn uav_copies(address: u64, len: u64, desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<Copies> {
+    let shadow = crate::shadow::find(address, len)?;
+    let unit = uav_unit(desc);
+    // SAFETY: a buffer view's union member.
+    let own = unsafe { desc.Anonymous.Buffer };
+    let start = address + own.FirstElement * unit;
+    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    MADE_ON.set(Some((shadow.id(), home.id())));
+    Some((shadow, home))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -4421,14 +4656,10 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let (mut shadow, home) = srv_copies(address, len, &desc)?;
     let mut offset = shadow.offset(address);
-    let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
-    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4528,23 +4759,11 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let unit = {
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { desc.Anonymous.Buffer };
-        if b.StructureByteStride > 0 {
-            u64::from(b.StructureByteStride)
-        } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-            4
-        } else {
-            crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-        }
-    };
+    let (mut shadow, home) = uav_copies(address, len, &desc)?;
+    let unit = uav_unit(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
-    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -6896,6 +7115,42 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
     }
+
+    #[test]
+    fn tables_out_of_blocks_give_every_slot_back() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let all = heap.free.load(Relaxed);
+        // Thirty tables of 30 on one thread: 17 fit a block (two slots of it
+        // go back when the 18th does not), 13 the next.
+        let tables: Vec<u32> = (0..30).map(|_| heap.out_of_block(30).unwrap()).collect();
+        assert_eq!(&tables[..3], &[0, 30, 60], "handed out in a row");
+        assert_eq!(tables[17], BLOCK, "the next block");
+        assert_eq!(all - heap.free.load(Relaxed), 17 * 30 + BLOCK);
+        assert_eq!(heap.idle.load(Relaxed), BLOCK - 13 * 30);
+        // Given back as the list's tables, the block's unused slots stay
+        // taken until it is given up.
+        heap.release_all(tables.iter().map(|&t| (heap.count + t, 30)));
+        assert_eq!(all - heap.free.load(Relaxed), BLOCK - 13 * 30);
+        heap.close_blocks();
+        assert_eq!((heap.free.load(Relaxed), heap.idle.load(Relaxed)), (all, 0));
+        // With fewer than one slot in BLOCK_ROOM free no block is taken.
+        let most = heap.dynamic(heap.dynamic - heap.dynamic / BLOCK_ROOM + 1).unwrap();
+        assert!(heap.out_of_block(10).is_some());
+        assert_eq!(heap.idle.load(Relaxed), 0);
+        heap.release(most, heap.dynamic - heap.dynamic / BLOCK_ROOM + 1);
+    }
+
+    #[test]
+    fn blocks_hand_out_what_they_hold() {
+        let mut block = (100, 100 + BLOCK);
+        assert_eq!(hand_out(&mut block, 30), Some(100));
+        assert_eq!(hand_out(&mut block, BLOCK - 30), Some(130));
+        assert_eq!(hand_out(&mut block, 1), None);
+        assert_eq!(block, (100 + BLOCK, 100 + BLOCK));
+    }
 }
 
 /// What is known of a record a list's tables hold, in that recording of the
@@ -6936,31 +7191,35 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// Diagnostics: what the thread's last recording made, by record: the
-    /// view and the host resource it showed ([`LISTED`]'s repeats).
-    #[cfg(feature = "diagnostics")]
-    last: std::collections::HashMap<[u32; 3], (View, usize), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
-
-/// Diagnostics: whether [`LISTED`] counts the views a thread made again as it
-/// made them before (`VICTORY_LISTED_REPEATS=1`; it keeps a map of every view
-/// the thread made lately, which costs the recording threads time).
-#[cfg(feature = "diagnostics")]
-fn listed_repeats() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_LISTED_REPEATS"))
-}
-
-/// Diagnostics, since the last frame line: [`HostHeap::make_listed`]'s
-/// looks, those answered by the recording's own view, views made, and of
-/// those the ones the thread's last recording made from the same record as
-/// the same view, and of those showing the same host resource (what a cache
-/// across recordings could keep).
-#[cfg(feature = "diagnostics")]
-pub(crate) static LISTED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 impl ListViews {
     const SLOTS: u32 = 8192;
+
+    /// The recordings a thread keeps views for with `VICTORY_LISTED_KEEP`.
+    const KEEP: usize = 4;
+
+    /// This thread's views for `recording`, first of `kept`: the ones it
+    /// keeps for it, else the first emptied for it (with
+    /// [`listed_keep`], the one used longest ago of up to [`Self::KEEP`]).
+    /// `None` if no heap for them could be made.
+    fn of(kept: &mut Vec<ListViews>, recording: u64) -> Option<&mut ListViews> {
+        if kept.first().is_none_or(|v| v.recording != recording) {
+            // Copies gathered from these views are written before they may
+            // be emptied (`VICTORY_TABLE_COPY_ONE`).
+            copies::flush();
+            #[cfg(feature = "diagnostics")]
+            listed_switch(recording);
+        }
+        // (Switched off: one, and the others' resources let go.)
+        let most = if listed_keep() { Self::KEEP } else { 1 };
+        if keep::bring_first(kept, recording, most, |v| v.recording, ListViews::new)? == keep::Found::Emptied {
+            let views = &mut kept[0];
+            views.recording = recording;
+            views.made.clear();
+        }
+        kept.first_mut()
+    }
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -6982,8 +7241,6 @@ impl ListViews {
                 step,
                 start,
                 made: Default::default(),
-                #[cfg(feature = "diagnostics")]
-                last: Default::default(),
             })
         }
     }
@@ -6995,14 +7252,16 @@ impl ListViews {
 }
 
 thread_local! {
-    static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// The views of the recording this thread made views for last, first
+    /// (with [`listed_keep`], of the ones before it too).
+    static LIST_VIEWS: std::cell::RefCell<Vec<ListViews>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        let views = views.iter().find(|v| v.recording == recording)?;
         views.made.get(&words).map(|m| m.view.clone())
     })
 }
@@ -7010,12 +7269,105 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
+        if let Some(views) = views.borrow_mut().iter_mut().find(|v| v.recording == recording)
             && let Some(made) = views.made.get_mut(&words)
         {
             made.listed = listed;
         }
     });
+}
+
+/// Whether a thread keeps the views it made for the last four recordings
+/// of lists it recorded into, not only the last one (`VICTORY_LISTED_KEEP=1`;
+/// off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs).
+///
+/// A thread's views ([`ListViews`], [`HostHeap::make_listed`]) were emptied
+/// whenever it made one for another recording than the last: a thread that
+/// records into two lists in turn made every view of each again at each
+/// turn (a buffer view: its host copy found, its home looked up, two views
+/// created; `buffer_srv` and `make_listed` were 14 % of the title's
+/// recording threads' samples, CHANGES.md "CPU list, first round").
+/// Kept, a recording that comes back finds the views it made itself.
+///
+/// The same as before for what the card sees: a view is still only ever
+/// copied into slots of the recording that made it, from the record words
+/// it was made from, as one recording that is not interrupted reuses its
+/// views now. What differs is how long such a view may stand: from its
+/// first use in the recording to the recording's last, with other
+/// recordings between (before: without). A host copy replaced or a texture
+/// given more levels in between is seen by the recording's next draws the
+/// way it is seen now when the change falls inside one recording's run.
+/// The heaps and the resources the views hold (`Kept`) stay until the
+/// thread needs the room for another recording, or the switch is off
+/// again. Whether threads switch recordings at all is on the frame line
+/// ([`listed_line`]: switches, and returns to one of the last four, counted
+/// with the switch off too).
+fn listed_keep() -> bool {
+    crate::asked!("VICTORY_LISTED_KEEP")
+}
+
+/// Since the last frame line: views a thread made for a recording, views
+/// copied from those, switches of a thread to another recording, those back
+/// to one of its last [`ListViews::KEEP`], and views made that the thread
+/// had made already in an earlier recording of the same frame (what a cache
+/// across recordings would save).
+#[cfg(feature = "diagnostics")]
+static LISTED: [crate::striped::Striped; 5] = [const { crate::striped::Striped::new() }; 5];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The last recordings this thread made views for, newest first.
+    static RECENT: std::cell::Cell<[u64; ListViews::KEEP]> = const { std::cell::Cell::new([0; ListViews::KEEP]) };
+    /// The frame, and the records this thread made views of in it.
+    static MADE_IN_FRAME: std::cell::RefCell<(u64, std::collections::HashSet<[u32; 3], std::hash::BuildHasherDefault<crate::host::AddressHash>>)> =
+        std::cell::RefCell::new((u64::MAX, Default::default()));
+}
+
+/// Counts a switch of this thread to `recording` ([`LISTED`]).
+#[cfg(feature = "diagnostics")]
+fn listed_switch(recording: u64) {
+    LISTED[2].add(1);
+    let mut recent = RECENT.get();
+    if let Some(at) = recent.iter().position(|&r| r == recording) {
+        LISTED[3].add(1);
+        recent[..=at].rotate_right(1);
+    } else {
+        recent.rotate_right(1);
+        recent[0] = recording;
+    }
+    RECENT.set(recent);
+}
+
+/// Counts a view this thread made of `words` ([`LISTED`]).
+#[cfg(feature = "diagnostics")]
+fn listed_made(words: [u32; 3]) {
+    LISTED[0].add(1);
+    let frame = crate::frame::current();
+    MADE_IN_FRAME.with_borrow_mut(|(at, made)| {
+        if *at != frame {
+            *at = frame;
+            made.clear();
+        }
+        if !made.insert(words) {
+            LISTED[4].add(1);
+        }
+    });
+}
+
+/// For the frame-rate line (`split_line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn listed_line(frames: f64) {
+    let [made, copied, switches, back, again] = std::array::from_fn(|i| LISTED[i].take() as f64 / frames);
+    if made + copied == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "views of lists' tables per frame (VICTORY_LIST_VIEWS): {made:.0} made, {copied:.0} copied into tables; {switches:.0} \
+         switches of a thread to another recording, {back:.0} back to one of its last four (VICTORY_LISTED_KEEP {}: kept for them); \
+         {again:.0} made that the thread had made in an earlier recording of the frame",
+        if listed_keep() { "on" } else { "off" }
+    );
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
@@ -7041,3 +7393,336 @@ pub(crate) fn list_holds() -> bool {
     crate::asked!("VICTORY_LIST_HOLDS")
 }
 
+/// Whether a thread keeps the views it made for lists' tables from one
+/// recording to the next, each with a stamp of what it was made from, and
+/// copies one again only while that stamp holds (`VICTORY_VIEW_STAMPS=1`;
+/// off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs: switched off, a thread lets its views go at its next view).
+///
+/// `VICTORY_LISTED_KEEP` keeps a recording's own views; a view a thread
+/// made for one recording was made again for the next (a buffer view: its
+/// host copy found, its home looked up, two views created; `buffer_srv` and
+/// `make_listed` were 14 % of the title's recording threads' samples,
+/// CHANGES.md "CPU list, first round"), and the frame line counts how many
+/// it had made in an earlier recording of the same frame. Such a view is
+/// not the same for every recording as it stands (docs/bind-audit.md, "A
+/// cache of views across recordings"): it is made from the host copy
+/// `shadow::find` gives for its range and the copy of its own bytes it may
+/// have (`view_home`), or from a texture's host copy, its base level and
+/// the first level of it with memory (`first_shown`), and any of these may
+/// change in between.
+///
+/// So each view kept has a [`Stamp`] of exactly those, and is copied only
+/// while the stamp holds; else it is made as before and kept anew:
+/// - buffer views (of resources, and of memory): [`crate::shadow::views_moved`],
+///   which every change of the tables `find` and `exact` answer from moves,
+///   while it holds; when it moved, the two copies are looked up again
+///   (with the code `buffer_srv` and `buffer_uav` look them up with) and
+///   the view is the same if they are the same copies (by id: a copy let go
+///   and another made never share one). A view is the same function of its
+///   record and those two copies wherever it is made;
+/// - texture views (of resources, and of textures placed in memory): the
+///   host copy's serial (a copy let go, grown, evicted or made again is
+///   another one; its base level and colour twin are its own) and, for a
+///   copy made level by level, how often the first level a view may show
+///   changed ([`crate::tiles::Tiled::shown_moves`]). Looked up as the old
+///   path does: `made_copy` notes the use as `host_copy` does, and for a
+///   placed texture `placed_texture` tells the texture the level the view
+///   starts at before the copy is looked at.
+///
+/// A view of a resource the title released is not handed out: the record's
+/// generation goes with the resource, so `view_at` finds no view for it and
+/// nothing is looked up. The host resource a kept view names is held by the
+/// entry (`Kept`), as `ListViews` holds it, so it lives while the
+/// descriptor is kept; the slots a view is copied into take their own
+/// reference (`keep_ref`). Every stamp is read before the view is made; the
+/// tables' counts move under the writer's lock of the table (which the
+/// lookups take) and the first level's after its change, so a change made
+/// while a view is made moves the stamp it is kept with. A buffer view's
+/// copies are the ones its make noted ([`MADE_ON`]), not looked up apart.
+///
+/// Left on the old path (made, not kept): a view whose texture had no host
+/// copy yet before it was made (the make makes one: the next recording
+/// keeps it), a buffer view whose own-bytes copy could not be had
+/// (`view_home` then makes it on its buffer's copy), and every kind the
+/// make path does not make (constant buffers, samplers: as before).
+///
+/// What it holds: per recording thread a heap the card does not see, of
+/// [`StampedViews::MOST`] views and their raw twins (8,192 descriptors,
+/// 256 KiB at 32 bytes each), and its table (some 100 bytes a view): no
+/// slot of the heaps the card sees. Views no recording of the thread used
+/// for [`stamped::AGE`] frames are let go, and when the heap is full the
+/// ones of earlier frames; the resources they hold live that much longer
+/// (a window or a texture is let go as idle only once nothing holds it).
+/// Saves on the title's recording threads, inside its list calls.
+fn view_stamps() -> bool {
+    crate::asked!("VICTORY_VIEW_STAMPS")
+}
+
+/// What a view kept across recordings was made from ([`view_stamps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stamp {
+    /// A buffer view: [`crate::shadow::views_moved`] when its copies were
+    /// last found, and the copy found for its range and the one it is made
+    /// on ([`Copies`]), by [`crate::shadow::Shadow::id`].
+    Buffer { moved: u64, found: u64, home: u64 },
+    /// A texture view: the title texture, its host copy's serial, and for
+    /// a copy made level by level [`crate::tiles::Tiled::shown_moves`].
+    Texture { resource: usize, serial: u64, shown: u64 },
+}
+
+thread_local! {
+    /// The copies ([`crate::shadow::Shadow::id`]) the last buffer view this
+    /// thread made was found on and made on ([`srv_copies`]).
+    static MADE_ON: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    /// Set when a view this thread made since it was cleared lies on a copy
+    /// a later make may not choose ([`view_home`]).
+    static NOT_EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The stamp of `view` before it is made: of a buffer view the count only
+/// (its copies are known once made); `None` if it is not kept.
+fn stamp_before(view: &View) -> Option<Stamp> {
+    const BUFFER: u32 = 1;
+    let buffer = || Stamp::Buffer { moved: crate::shadow::views_moved(), found: 0, home: 0 };
+    match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            let this = *r as crate::object::This;
+            if crate::resource::buffer_bytes(this).is_some() {
+                Some(buffer())
+            } else {
+                texture_stamp(this)
+            }
+        }
+        View::Placed(_, resource, _) if resource[0] == BUFFER => Some(buffer()),
+        View::Placed(false, ..) => match placed_texture(view)? {
+            View::Shader(texture, _) => texture_stamp(texture as crate::object::This),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// [`Stamp::Texture`] of title texture `this`, if it has a host copy.
+fn texture_stamp(this: crate::object::This) -> Option<Stamp> {
+    let copy = crate::resource::made_copy(this)?;
+    let shown = copy.tiled.as_ref().map_or(0, crate::tiles::Tiled::shown_moves);
+    Some(Stamp::Texture { resource: this as usize, serial: copy.serial, shown })
+}
+
+/// The ids of the copies a buffer view `view` is found on and made on now
+/// (as [`make_twinned`] finds them).
+fn buffer_copies(view: &View) -> Option<(u64, u64)> {
+    const BUFFER: u32 = 1;
+    let (found, home) = match view {
+        View::Shader(r, Some(desc)) => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            srv_copies(data as u64, len, &srv_desc(desc))?
+        }
+        View::Unordered(r, _, Some(desc)) => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            uav_copies(data as u64, len, &uav_desc(desc))?
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == BUFFER => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            if len == 0 {
+                return None;
+            }
+            if *unordered {
+                uav_copies(address, len, &uav_desc(words))?
+            } else {
+                srv_copies(address, len, &srv_desc(words))?
+            }
+        }
+        _ => return None,
+    };
+    Some((found.id(), home.id()))
+}
+
+/// Whether the view `view` kept with `stamp` is the one the make path
+/// makes now; a buffer view's stamp is renewed when its copies are found
+/// the same again.
+fn stamp_holds(view: &View, stamp: &mut Stamp, held: &mut stamped::Held) -> bool {
+    use stamped::Held;
+    match *stamp {
+        Stamp::Buffer { moved, found, home } => {
+            NOT_EXACT.set(false);
+            let (holds, now) = stamped::copies_hold(moved, crate::shadow::views_moved(), (found, home), || {
+                buffer_copies(view).filter(|_| !NOT_EXACT.get())
+            });
+            *held = holds;
+            *stamp = Stamp::Buffer { moved: now, found, home };
+            holds != Held::BufferMoved
+        }
+        Stamp::Texture { .. } => {
+            let same = stamp_before(view) == Some(*stamp);
+            if !same {
+                *held = Held::TextureMoved;
+            }
+            same
+        }
+    }
+}
+
+/// A thread's views kept across recordings ([`view_stamps`]), in a heap
+/// the card does not see: entry `i` at slots `2i` (the view) and `2i + 1`
+/// (its raw twin, if it has one).
+struct StampedViews {
+    cache: stamped::Cache<[u32; 3], Stamp, (bool, Kept), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    heap: ID3D12DescriptorHeap,
+    step: usize,
+    start: usize,
+}
+
+impl StampedViews {
+    /// The views a thread keeps.
+    const MOST: u32 = 4096;
+
+    fn new() -> Option<StampedViews> {
+        let host = host()?;
+        // SAFETY: plain object creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2 * Self::MOST,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(StampedViews { cache: stamped::Cache::new(Self::MOST), heap, step, start })
+        }
+    }
+
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(i < 2 * Self::MOST && !windows::core::Interface::as_raw(&self.heap).is_null());
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for StampedViews {
+    fn drop(&mut self) {
+        STAMPED_HELD.fetch_sub(self.cache.len() as i64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// This thread's views kept across recordings, once made.
+    static STAMPED_VIEWS: std::cell::RefCell<Option<StampedViews>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One descriptor from `from` to `to`, both in heaps the card does not see.
+fn copy_one(to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    // SAFETY: slots of this thread's heaps.
+    unsafe { host.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+}
+
+/// [`make_twinned`] of `view`, the view the record `words` names, at `at`
+/// with its raw twin at `twin` (a thread's slots for a recording,
+/// [`ListViews`]); with [`view_stamps`], copied from the view this thread
+/// kept of the record while its stamp holds, else made and kept. Whether it
+/// was copied so.
+fn make_stamped(view: &View, words: [u32; 3], at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, bool)> {
+    if !view_stamps() {
+        // Switched off: what was kept goes.
+        STAMPED_VIEWS.with(|cell| {
+            if cell.borrow().is_some() {
+                cell.borrow_mut().take();
+            }
+        });
+        return make_twinned(view, at, Some(twin)).map(|kept| (kept, false));
+    }
+    STAMPED_VIEWS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = StampedViews::new();
+        }
+        let Some(views) = cell.as_mut() else {
+            return make_twinned(view, at, Some(twin)).map(|kept| (kept, false));
+        };
+        #[cfg(feature = "diagnostics")]
+        let had = views.cache.len() as i64;
+        let frame = crate::frame::current();
+        let mut held = stamped::Held::Same;
+        let looked = views
+            .cache
+            .look(&words, frame, |stamp| stamp_holds(view, stamp, &mut held))
+            .map(|(place, (twinned, kept))| (place, *twinned, kept.clone()));
+        #[cfg(feature = "diagnostics")]
+        STAMPED[stamped::counted(looked.as_ref().map(|_| ()).map_err(|&m| m), held)].add(1);
+        if let Ok((place, twinned, kept)) = looked {
+            copy_one(at, views.slot(2 * place));
+            if twinned {
+                copy_one(twin, views.slot(2 * place + 1));
+            }
+            #[cfg(feature = "diagnostics")]
+            STAMPED_HELD.fetch_add(views.cache.len() as i64 - had, std::sync::atomic::Ordering::Relaxed);
+            return Some((kept, true));
+        }
+        MADE_ON.set(None);
+        NOT_EXACT.set(false);
+        let before = stamp_before(view);
+        let kept = make_twinned(view, at, Some(twin));
+        let stamp = match before {
+            Some(Stamp::Buffer { moved, .. }) => MADE_ON.take().map(|(found, home)| Stamp::Buffer { moved, found, home }),
+            other => other,
+        };
+        let stamp = stamp.filter(|_| !NOT_EXACT.get());
+        if let Some(made) = &kept {
+            let twinned = twinned(view);
+            let place = stamp.map(|stamp| views.cache.store(words, stamp, (twinned, made.clone()), frame));
+            if let Some(Some(place)) = place {
+                copy_one(views.slot(2 * place), at);
+                if twinned {
+                    copy_one(views.slot(2 * place + 1), twin);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            match place {
+                None => STAMPED[6].add(1),
+                Some(None) => STAMPED[7].add(1),
+                Some(Some(_)) => {}
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        STAMPED_HELD.fetch_add(views.cache.len() as i64 - had, std::sync::atomic::Ordering::Relaxed);
+        kept.map(|kept| (kept, false))
+    })
+}
+
+/// Since the last frame line ([`view_stamps`], [`stamped::counted`]):
+/// views copied with their stamp the same, copied after their copies were
+/// found the same again; made because a buffer view's copies changed,
+/// because a texture view's host copy or first level changed, because none
+/// was kept, because the one kept was let go for room or age; made and not
+/// kept (no host copy before, or on a copy another make may not choose),
+/// not kept for want of room.
+#[cfg(feature = "diagnostics")]
+static STAMPED: [crate::striped::Striped; 8] = [const { crate::striped::Striped::new() }; 8];
+
+/// Views kept by all threads now.
+#[cfg(feature = "diagnostics")]
+static STAMPED_HELD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// For the frame-rate line (`split_line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamped_line(frames: f64) {
+    let [same, renewed, buffer, texture, missing, evicted, unkept, full] = std::array::from_fn(|i| STAMPED[i].take() as f64 / frames);
+    if same + renewed + buffer + texture + missing + evicted == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "views kept across recordings per frame (VICTORY_VIEW_STAMPS {}): {same:.0} copied, {renewed:.0} copied after their copies \
+         were found the same; made: {buffer:.0} for a buffer view's copies changed, {texture:.0} for a texture's host copy or first \
+         level changed, {missing:.0} none kept, {evicted:.0} let go for room or age; {unkept:.0} made and not kept, {full:.0} not kept \
+         for room; {} kept now",
+        if view_stamps() { "on" } else { "off" },
+        STAMPED_HELD.load(std::sync::atomic::Ordering::Relaxed)
+    );
+}

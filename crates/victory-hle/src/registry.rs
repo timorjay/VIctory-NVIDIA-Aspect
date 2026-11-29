@@ -25,13 +25,21 @@ pub struct HleModule {
 
 impl HleModule {
     pub fn serves(&self, dll: &str) -> bool {
-        let dll = dll.to_ascii_lowercase();
-        self.dlls
-            .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
-            })
+        self.dlls.iter().any(|pattern| dll_matches(pattern, dll))
+    }
+}
+
+/// Whether `dll`, in lower case, is `pattern`, or starts with it if it ends
+/// in `*`. Without a lower-case copy of the name: the title's calls that
+/// name a DLL (`GetModuleHandle`, `GetProcAddress`, `LoadLibrary`) ask this
+/// of every module and pattern we have.
+pub(crate) fn dll_matches(pattern: &str, dll: &str) -> bool {
+    let lower_is = |dll: &[u8], pattern: &[u8]| {
+        dll.len() == pattern.len() && dll.iter().zip(pattern).all(|(d, p)| d.to_ascii_lowercase() == *p)
+    };
+    match pattern.strip_suffix('*') {
+        Some(prefix) => dll.len() >= prefix.len() && lower_is(&dll.as_bytes()[..prefix.len()], prefix.as_bytes()),
+        None => lower_is(dll.as_bytes(), pattern.as_bytes()),
     }
 }
 
@@ -91,5 +99,27 @@ mod tests {
         };
         assert!(m.serves("API-MS-WIN-CORE-LIBRARYLOADER-L1-2-0.dll"));
         assert!(!m.serves("api-ms-win-core-file-l1-1-0.dll"));
+    }
+
+    /// As a lower-case copy of the name compared with the pattern was.
+    #[test]
+    fn dll_names_match_as_their_lower_case() {
+        let old = |pattern: &str, dll: &str| {
+            let dll = dll.to_ascii_lowercase();
+            match pattern.strip_suffix('*') {
+                Some(prefix) => dll.starts_with(prefix),
+                None => dll == pattern,
+            }
+        };
+        let patterns = ["kernel32.dll", "api-ms-win-core-*", "vcruntime140*", "*", "", "Upper.dll", "Upper*", "\u{e9}t\u{e9}.dll"];
+        let names = [
+            "kernel32.dll", "KERNEL32.DLL", "Kernel32.dll ", "kernel32", "api-ms-win-core-synch-l1-2-0.dll", "API-MS-WIN-CORE-",
+            "api-ms-win-cor", "vcruntime140_1.dll", "", "upper.dll", "Upper.dll", "\u{c9}t\u{e9}.dll", "\u{e9}t\u{e9}.DLL", "\u{e9}",
+        ];
+        for pattern in patterns {
+            for name in names {
+                assert_eq!(dll_matches(pattern, name), old(pattern, name), "{pattern:?} {name:?}");
+            }
+        }
     }
 }

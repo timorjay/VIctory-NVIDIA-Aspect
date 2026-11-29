@@ -376,7 +376,12 @@ pub(crate) fn track_shaped(
         let proof = t
             .waterfall(block, &accesses, &reads)
             .ok()
-            .or_else(|| by_shape.then(|| t.waterfall_shape(block, &accesses, &reads, &loads)).flatten());
+            .or_else(|| {
+                by_shape
+                    .then(|| t.waterfall_shape(block, &accesses, &reads, &loads))
+                    .flatten()
+                    .inspect(|_| crate::emit::switch_counted(crate::emit::SHAPED))
+            });
         if let Some(proof) = proof {
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);

@@ -232,6 +232,103 @@ guarded line is now zeroed with plain stores, which fault and open it (`console_
 - **`VICTORY_UMA_POOL` with `CARD_MERGE`:** the 174 MB heap opens across slabs side by side. A per-driver self-test
   decides whether that works, and the copy stays on the CPU if it does not.
 
+## 11. Fifth round (`CPU-WORK-2`): the title's threads, heap churn, near-misses
+
+Made after the measurements above, for the six directions of "CPU-WORK in the title: results, merge notes and next
+directions" (2026-11-29). The aim this time is the title's own threads, total CPU, and letting the two chains overlap.
+Nothing here has run in the title. [CPU-WORK-2.md](CPU-WORK-2.md) gives the order to test them in.
+
+| Switch | Default | A/B | What | Thread it should save on | Check |
+|---|---|---|---|---|---|
+| `VICTORY_RELEASE_BESIDE` | off | yes | After the title's submit, queue wait or CPU fence signal, `victory-late-wait` looks at what other queues hold, instead of the title's thread | the title's | captures; frame line |
+| `VICTORY_FENCE_WAIT_EXACT` | off | yes | With the relay, a blocking fence wait waits for that fence's value only, not every flight, and without the submission lock | the title's | captures; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_ASK_SHARED` (finished) | off | yes | Floors now raised by bottom-of-pipe and value writes and buffer read-backs; `CopyMemoryToMemoryX` raises its destination's only | ours | needs `VICTORY_ASYNC_SUBMIT=1`; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_ASK_WANTED` | off | yes | The line's pieces wanted are asked ahead on `victory-ask-wanted` | ours | with `ASYNC_SUBMIT` |
+| `VICTORY_WARM` (+ `_PARTS`, `_AFTER_S`, `_EVERY_MS`) | off | yes | `victory-warm` asks (and with `_PARTS=3` refreshes) the line's next 3 submissions ahead | ours | with `ASYNC_SUBMIT` |
+| `VICTORY_DEFERRED_ROOM=<entries>` | off | yes (1,024) | A host list's tables keep their room over resets, up to that many entries each | the title's recording threads, the reaper | RAM line (worst case about 250 MB) |
+| `VICTORY_SUBMIT_ROOM` | off | yes | About nine per-submission buffers reused (`submit`, `bury`, `release_held`, `join_ranges`, `relay_hand_back`, `Batch`) | ours, mostly | "room kept per frame" line |
+| `VICTORY_REFRESH_STAMPS` (fixed) | off | yes | The two causes of `=check`'s disagreements are fixed: a replaced `ranged` range, and stamps joined across their ranges | ours | `=check`: "still holding" must be 0 |
+| `VICTORY_WC_READS` | off | yes | Ranges left on the card by `WC_NO_BACK` are booked, and our readers' reads of them counted by kind | measuring only | line "reads of shader writes left on the card per frame" |
+| `VICTORY_WC_BACK_ON_READ` | off | yes | Before a submission's steps, pages those reads need are fetched from the card and merged (the fallback if a cutscene goes black) | costs a settle when it acts | captures of exposure, particles, reflections |
+| `VICTORY_HLE_FAST_WAIT` | off | yes | `XTaskQueueDispatch` with no timeout skips the clock, the condition variable and a reference count | the title's | |
+| `VICTORY_HLE_FAST_THREAD` | off | yes | `SetThreadPriority` to the priority a thread set last skips the kernel call | the title's | keep off if the title uses MMCSS |
+| `VICTORY_PAD_TITLE_SUBMIT_US=<us>` | 0 | yes (100) | Diagnostics: a spin at the start of the title's `ExecuteCommandLists`, before our work | measuring only | "the title's threads per frame" line |
+| `VICTORY_PAD_HLE=<function>:<us>` | off | yes (100) | Diagnostics: a spin inside one named HLE or imported function (e.g. `Sleep:200`) | measuring only | do not profile while padding |
+
+**Without a switch:**
+- **Smaller HLE calls:** DLL name matching without lower-case copies, the default host policy built once, and
+  `is_image` without a path copy.
+- **The flaky watch test:** `two_views` now maps as the runtime does.
+- **New lines:** diagnostics lines show the read-once shader switches and `VICTORY_TEXTURE_XXH` acted.
+
+**New pages:**
+- [async-submit-audit.md](async-submit-audit.md): who prepares a submission, and what the title waits for.
+- [wc-no-back-reads.md](wc-no-back-reads.md): every CPU read of a range `WC_NO_BACK` leaves on the card.
+- [hle-hot-calls.md](hle-hot-calls.md): the per-frame HLE calls, with blank columns for the profile.
+- [read-once-checklists.md](read-once-checklists.md): one checklist per switch `VICTORY_AB` cannot flip.
+
+**Offline:** `tools/heap-churn/` replays the hot paths' allocations.
+
+## 12. Sixth round (`CPU-WORK-2` after `cffdea9`): calls the title's threads make
+
+The fifth round found that a saving reaches the frame only if it is on the chain the title's own threads make. This
+round cuts the costs those threads pay inside our calls: file reads, DirectStorage enqueues, binding while recording,
+write faults, physical page mapping, and the sweep's settle. Everything here is off by default and can be flipped by
+`VICTORY_AB`. Nothing here has run in the title.
+
+| Switch | Default | A/B | What | Thread it should save on | Check |
+|---|---|---|---|---|---|
+| `VICTORY_IO_UNLOCKED` | off | yes | A `ReadFile`, `fread` or DirectStorage read into unguarded title memory takes a lock-free slot (`KERNEL_NOW`), not the guards' lock, twice a read | the title's I/O threads | line "the title's I/O per frame"; no reads cut short |
+| `VICTORY_DSTORAGE_BATCH` | off | yes | Enqueues are staged in the queue behind its own lock; the scheduler's lock is taken only when the lane's last look runs out | the title's streaming thread | same line: enqueues without and with the lock |
+| `VICTORY_BIND_DIRTY` | off | yes | A root argument the host list holds already is not set again | the title's recording threads | captures; line counts arguments left out |
+| `VICTORY_BIND_SCRATCH` | off | yes | The vectors a bind fills are the list state's, emptied and filled again | the title's recording threads | line counts vectors reused |
+| `VICTORY_LISTED_KEEP` | off | yes | A thread keeps the views of its last four recordings, not only the last | the title's recording threads | line: views made, switches back to a kept recording |
+| `VICTORY_SWEEP_BESIDE` | off | yes | The 1.5 s sweep's settle runs on `victory-sweep`, not on the submission the title's thread prepares | the title's submitting thread | line "the sweep beside per frame"; no hitch every 1.5 s |
+| `VICTORY_DEFERRED_ROOM=adapt` (+ `_LIST_KB`, 1,024; `_MB`, 64) | off | yes (set `=adapt`; flips it with off) | Each table keeps what the list's last four recordings needed, within budgets; a title list is given the idle host list that fits its last recording | the title's recording threads | line "room kept by idle and recording host lists"; RAM line |
+| `VICTORY_GUARD_OPEN_KB=<KiB>` | off | yes (256) | A write fault opens its block and its read-only neighbours in the same aligned group of one view, with one protection change | the title's (fewer faults) | line "write faults per frame"; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_GUARD_ADAPT` | off | yes | The open's width per 4 MiB region doubles after faults in a row and halves after misses (up to `OPEN_KB`, else 1 MiB) | the title's | as above; "failed wide opens" near 0 |
+| `VICTORY_GUARD_BATCH` | off | yes | A re-guard over several views makes one change a view, not one failed call and one a block | ours (the asking thread, usually the title's submitting thread) | same line: changes saved |
+| `VICTORY_MAP_SAME_SKIP` | off | yes | Mapping pages a view already shows makes no unmap and no map; the view's guarded blocks are opened as a new view's would be | the title's streaming and submitting threads | line "the title's mapping calls"; freezes at scene cuts |
+| `VICTORY_MAP_KEEP_SPLITS` | off | yes | Placeholders are kept in a book of their own, so splits that fail on a whole placeholder are not tried | same | same line: splits left out |
+| `VICTORY_MAP_LOOKUPS` | off | yes | With `VICTORY_SOFT_VIEWS=copies`, a split that succeeded is taken as one placeholder: no `VirtualQuery` | same | only with soft views |
+| `VICTORY_MAP_BATCH` | off | yes | Notices to the GPU side merged into stretches; serial page-mapping copies and scatters under one lock per 64 pages | same | same line: lock takings saved |
+
+**Known gaps:**
+- `MAP_SAME_SKIP`: a view the title protected itself with `VirtualProtect` keeps that protection, where a new view
+  would be read-write.
+- `GUARD_OPEN_KB` and `GUARD_ADAPT`: a neighbour the title does not write is copied whole at each refresh while it
+  rests. They pay only if about half the neighbours opened get written.
+
+**New page:** [bind-audit.md](bind-audit.md), on what binding does per draw on the title's recording threads.
+
+## 13. Seventh round (`CPU-WORK-2` after `4e80106`): recording threads, task queues, lookups, spinning
+
+The same aim as section 12: the title's own threads and total CPU. Everything here is off by default and can be
+flipped by `VICTORY_AB`. Nothing here has run in the title.
+
+| Switch | Default | A/B | What | Thread it should save on | Check |
+|---|---|---|---|---|---|
+| `VICTORY_DYN_BLOCKS` | off | yes | A recording thread takes 512 dynamic descriptor slots at once and hands its tables out of them; the heap's lock is taken once a block | the title's recording threads | line "dynamic descriptor slots per frame": "before a refusal" stays 0; no "no free slots" warning |
+| `VICTORY_REFRESH_MEMO` | off | yes | A thread remembers its last 64 refreshed ranges with the list's generation; a repeat skips the list's deferred lock | the title's recording threads | line "refreshes of host copies per frame" (its second count shows the most it could save, switch off too) |
+| `VICTORY_TABLE_COPY_ONE` | off | yes | A fresh table's descriptors written with one `CopyDescriptors`, same slots | the title's recording threads | `VICTORY_D3D12_DEBUG=1`: no new messages; captures |
+| `VICTORY_VIEW_STAMPS` | off | yes | Each recording thread keeps up to 4,096 views across recordings, copied only while their stamps hold | the title's recording threads | line "views kept across recordings per frame"; captures; RAM and VRAM flat over a long run |
+| `VICTORY_SHADOW_MEMO` | off | yes | A thread remembers 8 lookup answers by the range they serve, windows too; a hit takes no lock | the title's recording threads | line "host copies looked up per frame"; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_SHADOW_RING` | off | yes | The last 64 changes to the buffers' map kept, so a remembered answer outlives changes that cannot alter it | same | same |
+| `VICTORY_WATCH_RUN_TOLD` | off | yes | A step of ours that told every range it wrote keeps the submission's asking standing | the title's submitting thread and helpers | line "kernel askings of the write watch per frame, by where"; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_XASYNC_SHARDS` | off | yes | Async calls filed in 64 shards by block address, not one lock for the process | the title's threads, pool workers | line "the title's task queues per frame" |
+| `VICTORY_XTASK_TIMER` | off | yes | One timer thread with a deadline heap for delayed callbacks, not a thread each | the title's threads; total CPU | same line: "given a thread each" falls to 0; no hang at exit |
+| `VICTORY_XTASK_MONITORS_ARC` | off | yes | A submit shares the monitor list instead of copying it under a lock | the title's threads | same line |
+| `VICTORY_XTASK_LEAN` | off | yes | The process queue taken without its lock while the title never set one; waits on finished blocks answered at once | the title's threads | same line |
+| `VICTORY_XASYNC_WAIT_GONE` | off | yes | A fix, found by review: `XAsyncGetStatus(wait)` that looks between a failed call's release and its status no longer answers `E_PENDING` without waiting (waits up to 5 ms) | correctness | same line: waits that found no call |
+| `VICTORY_SPIN_LESS` (+ `VICTORY_SPIN_US`) | off | yes (`SPIN_US` 20) | Learnt spins, then a park: the guards' lock, mapping changes (`WaitOnAddress`), the open wait; card-awake sends 4 dispatches a list | total CPU | line "waiting awake per frame"; frame time must not rise |
+| `VICTORY_INPUT_POLL_MS=<ms>` | 8 | yes (16) | GameInput's poll interval | total CPU | adds about half of itself to input latency |
+
+**Fixed without a switch:** the `VICTORY_ASK_WANTED` thread no longer wakes every 2 ms for nothing after
+`VICTORY_AB` switches it off.
+
+**New pages:** [spin-audit.md](spin-audit.md) (where our threads spin or poll, and the estimates);
+[lookup-watch-audit.md](lookup-watch-audit.md) (shadow lookups and write-watch askings by site).
+
 ## Not done, or partial
 
 - **Fourth round:**

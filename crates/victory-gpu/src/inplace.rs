@@ -771,6 +771,21 @@ pub(crate) fn other_views(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(out)
 }
 
+/// The title view `at` lies in, `[address, end)`, as the runtime told of it
+/// ([`title_memory_view`]: one mapping each, so one change of protection can
+/// cover it, where one over two views fails); `None` if it told of none there.
+/// `now`: from a write fault, which does not wait while the census changes
+/// (`None` then).
+pub(crate) fn view_at(at: usize, now: bool) -> Option<(usize, usize)> {
+    // (Tests wait: views other tests map meanwhile hold the census for a
+    // moment, and the fault's wider open went one block, as a fault does
+    // then, which is not what a test of the wider open asks about.)
+    let now = now && !cfg!(test);
+    let v = if now { VIEWS.try_read().ok()? } else { views() };
+    let (&base, &(bytes, _, _)) = v.views.range(..=at).next_back()?;
+    (at < base.saturating_add(bytes)).then_some((base, base.saturating_add(bytes)))
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {

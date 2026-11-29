@@ -68,6 +68,15 @@ pub(super) struct Slots {
 }
 
 impl Slots {
+    /// Emptied as a new one is, its tables keeping the room `room` says
+    /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
+    pub(super) fn emptied(&mut self, room: &mut super::room::Emptier) {
+        let Slots { scratch, bound, kept } = self;
+        room.empty(scratch);
+        room.empty(bound);
+        room.empty(kept);
+    }
+
     /// The fill into `dst` has its own slot, which shows `scratch` (buffer,
     /// GPU address).
     pub(super) fn note(&mut self, dst: usize, scratch: (&ID3D12Resource, u64)) {

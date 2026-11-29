@@ -8,6 +8,61 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## CPU-WORK-2, third round: recording threads, task queues, lookups, spinning (2026-11-29)
+
+Five packages (`Merge cpu7/CA` to `Merge cpu7/CE`):
+- **Recording threads:** dynamic descriptor slots in blocks a thread (`DYN_BLOCKS`), repeated refreshes skipped by a
+  memo exact to the list's generation (`REFRESH_MEMO`), a fresh table written in one call (`TABLE_COPY_ONE`), and
+  views kept across recordings while their stamps hold (`VIEW_STAMPS`).
+- **Lookups and the write watch:** lookups remembered by the range they serve (`SHADOW_MEMO`, `SHADOW_RING`); our own
+  copy steps no longer end the submission's asking (`WATCH_RUN_TOLD`). Audit: `docs/lookup-watch-audit.md`.
+- **Task queues:** async calls sharded (`XASYNC_SHARDS`), one timer thread for delayed callbacks (`XTASK_TIMER`),
+  monitors shared (`XTASK_MONITORS_ARC`), the process queue without its lock (`XTASK_LEAN`).
+- **Our threads' spinning:** learnt spins then parks, fewer card-awake sends (`SPIN_LESS`, `SPIN_US`), and GameInput's
+  poll interval (`INPUT_POLL_MS`). Audit: `docs/spin-audit.md`.
+- **Fixes:** the `ASK_WANTED` thread stops waking every 2 ms once `VICTORY_AB` switches it off. An older race found
+  by review: a waiting `XAsyncGetStatus` could answer `E_PENDING` for a call that failed (`VICTORY_XASYNC_WAIT_GONE`,
+  off until measured; worth making the default once it is).
+
+Every switch is off and can be flipped by `VICTORY_AB`; each has a frame line. **None was run in the title.**
+Warnings and clippy keep `main`'s counts. Switches are in `docs/cpu-switches.md` section 13.
+
+## CPU-WORK-2, second round: the calls the title's threads make (2026-11-29)
+
+Five packages (`Merge cpu6/BA` to `Merge cpu6/BE`) that cut what the title's own threads pay inside our calls:
+- **File reads and DirectStorage:** reads into unguarded memory take a lock-free slot instead of the guards' lock
+  (`IO_UNLOCKED`); enqueues stay in the queue until the scheduler's lock is needed (`DSTORAGE_BATCH`).
+- **Physical page mapping:** pages a view already shows are not unmapped and mapped again (`MAP_SAME_SKIP`);
+  placeholders are booked so no split fails (`MAP_KEEP_SPLITS`); fewer `VirtualQuery` calls (`MAP_LOOKUPS`); notices
+  and locks per stretch, not per page (`MAP_BATCH`).
+- **Recording threads:** unchanged root arguments are not set again (`BIND_DIRTY`), bind vectors are reused
+  (`BIND_SCRATCH`), a thread keeps the views of its last four recordings (`LISTED_KEEP`), and a list's tables keep
+  what its last recordings needed (`DEFERRED_ROOM=adapt`). An audit is in `docs/bind-audit.md`.
+- **Write faults:** a fault opens its read-only neighbours too (`GUARD_OPEN_KB`, `GUARD_ADAPT`); a re-guard over
+  several views makes one change a view (`GUARD_BATCH`). One fault's full cost is audited in `watch::fault_line`.
+- **The sweep:** its 1.5 s settle moved off the title's submitting thread (`SWEEP_BESIDE`).
+
+Every switch is off and can be flipped by `VICTORY_AB`; each has a frame line. **None was run in the title.** The
+Windows-target type-check and clippy keep `main`'s warning counts; the policy and Linux tests pass. Switches are
+listed in `docs/cpu-switches.md` section 12, and the order to test them in `docs/CPU-WORK-2.md`.
+
+## CPU-WORK-2: the title's threads, heap churn, near-misses (2026-11-29)
+
+Six packages for the six directions of the results page (`docs/CPU-WORK-2.md`), plus `main` at 5ce2ca0 merged in.
+- **Asynchronous submission:** audited and finished (`ASK_SHARED`'s floors, `ASK_WANTED`, `WARM`), with two shorter
+  title waits (`RELEASE_BESIDE`, `FENCE_WAIT_EXACT`).
+- **Heap churn:** host lists' tables keep their room (`DEFERRED_ROOM`), submission buffers are reused (`SUBMIT_ROOM`),
+  and `tools/heap-churn/` replays the allocations offline.
+- **`REFRESH_STAMPS`:** its two disagreements found and fixed.
+- **The flaky watch test:** its race closed.
+- **`WC_NO_BACK`:** its readers listed, counted (`WC_READS`) and brought back for our readers (`WC_BACK_ON_READ`).
+- **HLE calls:** an audit, two fast paths, and delay switches for the title's threads (`PAD_TITLE_SUBMIT_US`,
+  `PAD_HLE`).
+- **Read-once switches:** a checklist for each.
+
+Every new switch is off. **None was run in the title.** The Windows-target type-check and clippy match `main`'s
+warning counts, and the policy and Linux tests pass. Switches are listed in `docs/cpu-switches.md` section 11.
+
 ## CPU-WORK, measured and merged (2026-11-29)
 
 Branch `CPU-WORK` (rounds one to four below, made without a Windows PC) ran in the title here for the first

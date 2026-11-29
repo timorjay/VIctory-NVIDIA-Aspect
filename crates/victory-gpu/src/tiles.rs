@@ -276,6 +276,8 @@ pub(crate) struct Tiled {
     /// is held or was written by the card and has tiles (`u32::MAX`: none
     /// yet).
     shown: AtomicU32,
+    /// Counted up after each change of `shown` ([`Tiled::shown_moves`]).
+    shown_moves: std::sync::atomic::AtomicU64,
     /// The levels held at the last upload (a bit a level).
     held: AtomicU32,
     /// The levels the card itself wrote, in lists submitted so far.
@@ -346,6 +348,7 @@ impl Tiled {
             levels,
             full,
             shown: AtomicU32::new(u32::MAX),
+            shown_moves: Default::default(),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),
@@ -601,7 +604,11 @@ impl Tiled {
             }
         };
         let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
-        self.shown.swap(shown, Ordering::Relaxed) != shown
+        let changed = self.shown.swap(shown, Ordering::Relaxed) != shown;
+        if changed {
+            self.shown_moves.fetch_add(1, Ordering::SeqCst);
+        }
+        changed
     }
 
     /// The first level a view of the texture may show; `None` while no
@@ -610,6 +617,16 @@ impl Tiled {
     pub(crate) fn first_shown(&self) -> Option<u32> {
         let shown = self.shown.load(Ordering::Relaxed);
         (shown != u32::MAX).then_some(shown)
+    }
+
+    /// How often [`Tiled::first_shown`] changed: counted up after each
+    /// change, so whoever reads this and then the first level sees that
+    /// change or a later one. A view made from the first level read after
+    /// this was the same is made the same while this stays
+    /// (`descriptor/host.rs` `view_stamps`; the level alone may come back to
+    /// what it was).
+    pub(crate) fn shown_moves(&self) -> u64 {
+        self.shown_moves.load(Ordering::SeqCst)
     }
 
     /// Whether level `level` has tiles.
@@ -1580,6 +1597,7 @@ void look() {
                 runs: Vec::new(),
             }),
             shown: AtomicU32::new(u32::MAX),
+            shown_moves: Default::default(),
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),

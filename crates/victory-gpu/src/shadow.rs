@@ -25,6 +25,7 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 pub(crate) mod checks;
+mod memo;
 pub(crate) mod rebar;
 
 /// A title buffer's host copy.
@@ -53,6 +54,11 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Counted up (from 1) before a range of `ranged` is dropped with no
+    /// range kept holding it as late ([`checks::ranged_dropped`]), under
+    /// `copied`'s exclusive lock, with `VICTORY_REFRESH_STAMPS`: a stamp that
+    /// leaned on `ranged` holds while this is what it was ([`checks::Stamp`]).
+    ranged_moved: AtomicU64,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -957,8 +963,9 @@ enum Snap {
     Alone,
     /// The journal tells, for `[from, to)`: nothing new if nothing there was
     /// written after `least`. `exact`: every page was taken then, so "no"
-    /// is the look's own answer.
-    Check { from: usize, to: usize, least: u64, exact: bool },
+    /// is the look's own answer. `needs` and `moved`, for the copy's stamp
+    /// ([`checks::Stamp::set`]), as they were when `least` was found.
+    Check { from: usize, to: usize, least: u64, exact: bool, needs: u64, moved: u64 },
 }
 
 /// Of up to 32 refreshes (copy, from, to), those that may copy something, a
@@ -987,7 +994,7 @@ pub(crate) fn nothing_new_chunk(batch: &[(Arc<Shadow>, usize, usize)]) -> (u32, 
         let journal = crate::watch::journal_read();
         checks::count(checks::Count::Batches);
         for (i, snap) in snaps.iter().enumerate().take(batch.len()) {
-            let &Snap::Check { from, to, least, exact } = snap else {
+            let &Snap::Check { from, to, least, exact, needs, moved } = snap else {
                 continue;
             };
             if journal.nothing_new_least(from, to, least) {
@@ -995,7 +1002,7 @@ pub(crate) fn nothing_new_chunk(batch: &[(Arc<Shadow>, usize, usize)]) -> (u32, 
                 checks::count(checks::Count::BatchedLooks);
                 if let Some(notes) = notes {
                     let start = batch[i].0.start as usize;
-                    batch[i].0.stamp.set(start, from - start, to - start, notes);
+                    batch[i].0.stamp.set(start, from - start, to - start, notes, needs, moved);
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4156,25 +4163,49 @@ pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     // Before the copies: their table may be empty while the pool is not.
     let_go_idle_snapshots();
+    let idle = |s: &Arc<Shadow>, idle_ms: u64| {
+        Arc::strong_count(s) == 1
+            && !s.left_on_card.load(Ordering::Relaxed)
+            && {
+                // (A thread that let go of it after noting its use: seen.)
+                std::sync::atomic::fence(Ordering::Acquire);
+                crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            }
+            && crate::host::references(&s.buffer) == 1
+    };
     let gone: Vec<Arc<Shadow>> = {
+        // With [`memo_on`]: looked for under the shared lock first, so that
+        // the count threads remember windows by moves only when one goes.
+        if memo_on() {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                return;
+            }
+            let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+            if !map.values().any(|s| idle(s, idle_ms)) {
+                return;
+            }
+        }
         // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        // under the same lock, so none is handed out in between; a thread
+        // that took one it remembered ([`MEMO`]) holds it now, or finds
+        // the count moved and lets it go.
+        let mut map = loose_write();
+        std::sync::atomic::fence(Ordering::SeqCst);
         if map.is_empty() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && !s.left_on_card.load(Ordering::Relaxed)
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
+            .filter(|(_, s)| idle(s, idle_ms))
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        if !gone.is_empty() {
+            LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -4304,6 +4335,13 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether the memory behind the copy is known to be write-watched by the
+    /// kernel: not view memory (guarded), not unknown, not unwatched
+    /// (`crate::host::warming`).
+    pub(crate) fn plainly_watched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == 1
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
@@ -4374,6 +4412,7 @@ impl Shadow {
             len,
             copied: RwLock::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            ranged_moved: AtomicU64::new(1),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_any: std::sync::atomic::AtomicBool::new(false),
@@ -4451,6 +4490,11 @@ impl Shadow {
             && crate::wc::left_on_card(&self.wc, self.start, self.len, address, len)
         {
             self.left_on_card.store(true, Ordering::Relaxed);
+            // Booked when the submission runs, for the reads that land on
+            // it (`VICTORY_WC_READS`, `VICTORY_WC_BACK_ON_READ`).
+            if crate::wc::reads_counted() {
+                list.defer_left(self, address as usize, len as usize);
+            }
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -5209,15 +5253,30 @@ impl Shadow {
         // (Before the journal is read: what is counted later is not in it.)
         let notes = checks::stamps_armed().then(checks::notes);
         let copied = self.copied_look();
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let ranged = self.ranged(from, to);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
         if same && let Some(notes) = notes {
-            self.stamp.set(start, from - start, to - start, notes);
+            // (What it leaned on, read with `copied` held: `ranged` changes
+            // only under its exclusive lock.)
+            let taken = (from / PAGE).checked_sub(start / PAGE).and_then(|first| copied.get(first..to.div_ceil(PAGE) - start / PAGE));
+            let (needs, moved) = match taken {
+                Some(taken) => self.stamp_needs(taken, ranged),
+                None => (u64::MAX, 0),
+            };
+            self.stamp.set(start, from - start, to - start, notes, needs, moved);
         }
         drop(copied);
         if stamped {
             checks::count(checks::Count::CheckedStamped);
             if !same {
                 checks::count(checks::Count::CheckedDiffering);
+                // Still held after the journal's look: the stamp says more
+                // than the journal. Not held: something changed between the
+                // two looks (a fault cleared a block's bit, a note came, the
+                // asking ended), and each answered as of its own moment.
+                if self.stamped(from, to) {
+                    checks::count(checks::Count::CheckedHeld);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5251,12 +5310,20 @@ impl Shadow {
     /// Whether the stamp holds `[from, to)` (inside the copy) now: the
     /// journal is whole for it, asked first, as [`Shadow::nothing_new`] asks
     /// it ([`crate::watch::held_now`]), then no note came for its pages since
-    /// the stamp was made.
+    /// the stamp was made, nor was the range taken whole it leaned on dropped.
     fn stamped(&self, from: usize, to: usize) -> bool {
         let start = self.start as usize;
-        self.stamp.get().is_some_and(|(f, t, _)| f <= from - start && to - start <= t)
+        self.stamp.get().is_some_and(|(f, t, _, _)| f <= from - start && to - start <= t)
             && crate::watch::held_now(from, to)
-            && self.stamp.holds(start, from - start, to - start)
+            && self.stamp.holds(start, from - start, to - start, self.ranged_moved.load(Ordering::SeqCst))
+    }
+
+    /// For the stamp of a look that found nothing new, with `copied` held:
+    /// whether it leaned on `ranged` (`taken`: the look's pages' notes; then
+    /// the count of dropped ranges now, else 0), and that count.
+    fn stamp_needs(&self, taken: &[u64], ranged: u64) -> (u64, u64) {
+        let moved = self.ranged_moved.load(Ordering::SeqCst);
+        (if checks::needs_range(taken, ranged) { moved } else { 0 }, moved)
     }
 
     /// [`Shadow::nothing_new`] of `[address, address + len)` as far as the
@@ -5305,7 +5372,8 @@ impl Shadow {
             return Snap::Skip;
         }
         // (The notes of the copy only grow: what it took then it holds now.)
-        Snap::Check { from, to, least, exact: least == most }
+        let (needs, moved) = if checks::stamps_armed() { self.stamp_needs(taken, ranged) } else { (0, 0) };
+        Snap::Check { from, to, least, exact: least == most, needs, moved }
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -5463,10 +5531,16 @@ impl Shadow {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
+            let mut next = *ranged;
+            next[0] = (from, to, now);
+            if to - from >= next[1].1 - next[1].0 {
+                next[1] = (from, to, now);
             }
+            // (Counted first: a stamp asked from now on finds it moved.)
+            if checks::stamps_armed() && checks::ranged_dropped(&ranged, &next) {
+                self.ranged_moved.fetch_add(1, Ordering::SeqCst);
+            }
+            *ranged = next;
         }
         bytes
     }
@@ -6636,10 +6710,47 @@ struct Entry {
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    buffers_at(0, u64::MAX)
+}
+
+/// [`buffers`], for a change of the entries that start in `[lo, hi)` alone
+/// (an empty range: of none, only a copy made where there was none): what is
+/// remembered of other entries stands with [`ring_on`] ([`memo::Ring`]).
+fn buffers_at(lo: u64, hi: u64) -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    // (Only who holds the lock moves the count.)
+    RING.put(BUFFERS_CHANGED.load(Ordering::Relaxed) + 1, lo, hi);
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     map
+}
+
+/// The last changes of [`BUFFERS`], by the starts they touched.
+static RING: memo::Ring = memo::Ring::new();
+
+/// Whether what a thread remembers of [`lookup`]'s answers stands through
+/// changes of the buffers' map that cannot change them (`VICTORY_SHADOW_RING=1`;
+/// off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs): a buffer made, released or given its copy elsewhere. Without it
+/// every such change anywhere makes every thread ask the map again for
+/// everything ([`BUFFERS_CHANGED`]), and titles make and release buffers as
+/// they draw. It holds for [`FOUND`] and, with [`memo_on`], for [`MEMO`].
+///
+/// Why the answers are the same: [`lookup`] walks the map down from the
+/// ask's address and takes the first entry that reaches the ask's end. A
+/// change at a start below the answer's (or, for a window, below the 64
+/// entries the walk meets) is not met before the answer; one at a start
+/// above the ask's address is not met at all. So an answer stands while the
+/// changes since it (the last [`memo::KEPT`], each kept with the starts it
+/// touched, [`buffers_at`]) touched no start between its floor and its end
+/// ([`memo::Region::floor`]); older or unknown ones are asked again. A copy
+/// made for an entry that had none changes no remembered answer: one was
+/// only remembered of an entry with a copy, and an entry without one, met
+/// first, would have been the answer. A copy taken out of entries
+/// (`in_place_let_go`) counts as a change of every start below its end. The
+/// proof by model: `memo::tests::a_region_that_stands_answers_as_the_walk`.
+fn ring_on() -> bool {
+    crate::asked!("VICTORY_SHADOW_RING")
 }
 
 /// How often [`BUFFERS`] was taken to be changed.
@@ -6649,8 +6760,8 @@ static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 const FOUND_MOST: usize = 1024;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
-/// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+/// answer, with the start of its entry (for [`ring_on`]).
+type Found = (u64, u64, u64, std::sync::Weak<Shadow>, u64);
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -6658,6 +6769,129 @@ thread_local! {
     /// threads, each time through the map's lock and a dozen of its nodes
     /// (7 % of the recording threads' time, profile waits-1).
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What [`lookup`] did, for the frame line ([`lookup_line`]): counted per
+/// thread and added up every 256 lookups, by whose thread asked (the title's,
+/// or one of ours, named `victory-*`). One lookup in 64 is timed, and counted
+/// 64 times.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) mod lookups {
+    /// Lookups; answered by [`super::MEMO`], by [`super::FOUND`], by the
+    /// buffers' map (shared lock), outside buffers (the windows' map), under
+    /// the buffers' writer lock; remembered answers found stale, kept through
+    /// changes elsewhere ([`super::ring_on`]); nanoseconds (sampled).
+    pub(crate) const ASKED: usize = 0;
+    pub(crate) const MEMO_HIT: usize = 1;
+    pub(crate) const QUICK_HIT: usize = 2;
+    pub(crate) const MAP: usize = 3;
+    pub(crate) const OUTSIDE: usize = 4;
+    pub(crate) const WRITER: usize = 5;
+    pub(crate) const STALE: usize = 6;
+    pub(crate) const RING_KEPT: usize = 7;
+    pub(crate) const NS: usize = 8;
+    const KINDS: usize = 9;
+
+    #[cfg(feature = "diagnostics")]
+    static ALL: [[std::sync::atomic::AtomicU64; KINDS]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; KINDS] }; 2];
+
+    #[cfg(feature = "diagnostics")]
+    thread_local! {
+        /// This thread's counts, and whether it is ours (0 not known yet, 1
+        /// the title's, 2 ours).
+        static HERE: std::cell::Cell<([u64; KINDS], u8)> = const { std::cell::Cell::new(([0; KINDS], 0)) };
+    }
+
+    /// Whether this thread is one of ours (`victory-*`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn ours() -> bool {
+        std::thread::current().name().is_some_and(|name| name.starts_with("victory"))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn add(what: usize, n: u64) {
+        HERE.with(|here| {
+            let (mut counts, mut whose) = here.get();
+            if whose == 0 {
+                whose = if ours() { 2 } else { 1 };
+            }
+            counts[what] += n;
+            if what == ASKED && counts[ASKED] % 256 == 0 {
+                for (all, n) in ALL[usize::from(whose - 1)].iter().zip(&mut counts) {
+                    all.fetch_add(std::mem::take(n), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            here.set((counts, whose));
+        });
+    }
+
+    /// Counts one of what [`lookup`](super::lookup) did.
+    #[inline]
+    pub(crate) fn count(what: usize) {
+        #[cfg(feature = "diagnostics")]
+        add(what, 1);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = what;
+    }
+
+    /// One lookup, counted when dropped; timed if it is the 64th.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) struct Timed(Option<std::time::Instant>);
+
+    #[cfg(feature = "diagnostics")]
+    impl Timed {
+        pub(crate) fn start() -> Timed {
+            let timed = HERE.with(|here| here.get().0[ASKED] % 64 == 63);
+            Timed(timed.then(std::time::Instant::now))
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            if let Some(began) = self.0 {
+                add(NS, began.elapsed().as_nanos() as u64 * 64);
+            }
+            add(ASKED, 1);
+        }
+    }
+
+    /// [`ALL`], taken: the title's threads', then ours.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn take() -> [[u64; KINDS]; 2] {
+        std::array::from_fn(|t| std::array::from_fn(|i| ALL[t][i].swap(0, std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+
+/// The frame line of [`lookup`] ([`lookups`]): how often the title's threads
+/// and ours look up host copies, how they were answered, and about how long
+/// it took (`VICTORY_SHADOW_MEMO`, `VICTORY_SHADOW_RING`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lookup_line(frames: f64) {
+    use lookups::*;
+    let [title, ours] = take().map(|n| n.map(|n| n as f64 / frames));
+    let of = |n: &[f64; 9]| {
+        format!(
+            "{:.0} ({:.2} ms): {:.0} remembered by range, {:.0} by ask, {:.0} from the buffers' map, {:.0} outside buffers, {:.1} \
+             under the writer's lock; {:.1} remembered found stale, {:.1} kept through changes elsewhere",
+            n[ASKED],
+            n[NS] / 1e6,
+            n[MEMO_HIT],
+            n[QUICK_HIT],
+            n[MAP],
+            n[OUTSIDE],
+            n[WRITER],
+            n[STALE],
+            n[RING_KEPT],
+        )
+    };
+    tracing::info!(
+        "host copies looked up per frame: on the title's threads {}; on ours {} (VICTORY_SHADOW_MEMO is {}, VICTORY_SHADOW_RING {})",
+        of(&title),
+        of(&ours),
+        if memo_on() { "on" } else { "off" },
+        if ring_on() { "on" } else { "off" },
+    );
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -6670,13 +6904,27 @@ fn found_at(address: u64, len: u64) -> usize {
     (h >> 54) as usize % FOUND_MOST
 }
 
-/// What this thread remembers of an ask, if nothing changed since.
+/// What this thread remembers of an ask, if nothing changed since (with
+/// [`ring_on`]: nothing that could change it).
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let ring = ring_on();
     let shadow = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let mut f = f.borrow_mut();
+        let (a, n, at, shadow, floor) = f.get_mut(found_at(address, len))?;
+        if (*a, *n) != (address, len) {
+            return None;
+        }
+        if *at != changed {
+            // (The walk from `address` meets the starts from the answer's up.)
+            if !(ring && RING.clear_of(*at, changed, *floor, address.saturating_add(1))) {
+                lookups::count(lookups::STALE);
+                return None;
+            }
+            lookups::count(lookups::RING_KEPT);
+            *at = changed;
+        }
+        shadow.upgrade()
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
@@ -6684,14 +6932,15 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
 }
 
-/// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+/// Remembers an answer given while `changed` was the count, of the entry
+/// that starts at `floor`.
+fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>, floor: u64) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new(), 0));
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow), floor);
     });
 }
 
@@ -6709,7 +6958,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// title copy done on the card, or a writable buffer placed over it, still
 /// may: [`rebar`]).
 pub(crate) fn register_buffer(resource: usize, start: u64, len: u64, read_only: bool) {
-    let before = buffers().insert(
+    let before = buffers_at(start, start + 1).insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -6726,14 +6975,15 @@ pub(crate) fn register_buffer(resource: usize, start: u64, len: u64, read_only: 
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    buffers_at(start, start + 1).remove(&(start, resource));
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    // (Changes nothing.)
+    buffers_at(u64::MAX, u64::MAX)
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -6749,17 +6999,22 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = loose_write();
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        let before = gone.len();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if gone.len() != before {
+            LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+        }
     }
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
-        let mut map = buffers();
+        // As `lookup` finds a buffer: among the 256 that start below. (Any
+        // start below the end may lose its copy.)
+        let mut map = buffers_at(0, end);
         for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
@@ -6821,31 +7076,162 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// Whether a thread remembers [`lookup`]'s answers by the range they serve
+/// (`VICTORY_SHADOW_MEMO=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs): a buffer's copy for every ask inside the
+/// buffer, a window's for every ask that names that window ([`MEMO`],
+/// [`memo`]).
+///
+/// [`FOUND`] remembers an ask by its address and length, so an ask at
+/// another address in the same buffer or window walks the map again: a
+/// root view into a ring of constants advances with every draw, indirect
+/// arguments walk their buffer record by record (`docs/bind-audit.md`), and
+/// an ask outside buffers was never remembered at all: two locks, a walk of
+/// 64 entries that finds nothing and a look in the windows' map, at every
+/// root view of every draw there. Kelvaroq's 60 s sample across the title's
+/// threads put shadow lookups at 131 ms a second (round 6 brief).
+///
+/// The answers are the same ([`memo`]'s module comment says why, and its
+/// model test checks it). A window remembered is also forgotten when any
+/// window is made or let go ([`LOOSE_CHANGED`]), and is noted as asked for
+/// ([`note_window`]) as the windows' map would note it. With it,
+/// `let_go_idle` looks for idle windows under the shared lock first, and
+/// takes the writer's lock (and moves the count) only when it found one.
+fn memo_on() -> bool {
+    crate::asked!("VICTORY_SHADOW_MEMO")
+}
+
+thread_local! {
+    /// The answers this thread remembers by range ([`memo_on`]).
+    static MEMO: std::cell::RefCell<memo::Memo<Shadow>> = const { std::cell::RefCell::new(memo::Memo::new()) };
+}
+
+/// Whether an ask outside buffers is answered with the window it names
+/// alone ([`window_of`]), not one chosen among those there ([`loose`]'s
+/// `pick`): what [`MEMO`] keeps windows for.
+fn named_alone(unsized_ask: bool, any: bool) -> bool {
+    !(unsized_ask && tails()) && !(any && fine() && !unsized_ask)
+}
+
+/// The answer [`MEMO`] holds for `[address, end)`, if it stands.
+fn remembered(address: u64, end: u64, unsized_ask: bool, named: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
+    let ring = ring_on().then_some(&RING);
+    let (shadow, window) = MEMO.with_borrow_mut(|memo| {
+        let region = memo.serving(address, end, named)?;
+        let buffers = BUFFERS_CHANGED.load(Ordering::SeqCst);
+        let windows = LOOSE_CHANGED.load(Ordering::SeqCst);
+        if !memo::stands(region, buffers, windows, ring) {
+            lookups::count(lookups::STALE);
+            memo.forget(address, end, named);
+            return None;
+        }
+        let kept = region.buffers != buffers;
+        let window = region.window.is_some();
+        let Some(shadow) = region.answer.upgrade() else {
+            memo.forget(address, end, named);
+            return None;
+        };
+        // As in [`found`]: who takes a map to let a copy go that nobody
+        // holds finds it held now, or had counted before.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if BUFFERS_CHANGED.load(Ordering::SeqCst) != buffers || (window && LOOSE_CHANGED.load(Ordering::SeqCst) != windows) {
+            return None;
+        }
+        if kept {
+            lookups::count(lookups::RING_KEPT);
+            region.buffers = buffers;
+        }
+        Some((shadow, window))
+    })?;
+    if window {
+        note_window(&shadow, address, end, unsized_ask);
+    }
+    Some(shadow)
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
-    let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    #[cfg(feature = "diagnostics")]
+    let _timed = lookups::Timed::start();
+    let end = address.checked_add(len.max(1));
+    let unsized_ask = len <= 1;
+    let memo = memo_on();
+    // (The window it would be outside buffers, where it names it alone.)
+    let named = end
+        .filter(|_| memo && named_alone(unsized_ask, any))
+        .map(|end| window_of(address, end, if unsized_ask { WINDOW } else { window() }));
+    if memo
+        && let Some(end) = end
+        && let Some(shadow) = remembered(address, end, unsized_ask, named)
+    {
+        lookups::count(lookups::MEMO_HIT);
         return Some(shadow);
     }
-    let end = address.checked_add(len.max(1))?;
+    let quick = quick_find();
+    if quick && let Some(shadow) = found(address, len) {
+        lookups::count(lookups::QUICK_HIT);
+        return Some(shadow);
+    }
+    let end = end?;
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { shadow: Some(shadow), end: last, .. })) => {
+                lookups::count(lookups::MAP);
+                // (Nobody changes the map while this lock is held.)
+                let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
                 if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, changed, shadow, key.0);
+                }
+                if memo && memo::no_nested(&map, *key, *last) {
+                    MEMO.with_borrow_mut(|m| {
+                        m.remember(memo::Region {
+                            lo: key.0,
+                            hi: *last,
+                            window: None,
+                            floor: key.0,
+                            buffers: changed,
+                            windows: 0,
+                            answer: Arc::downgrade(shadow),
+                        })
+                    });
                 }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
+                lookups::count(lookups::OUTSIDE);
+                // With [`memo_on`]: whether no ask in the window finds a
+                // buffer, as the map is now.
+                let clear = named.and_then(|w| {
+                    memo::clear_below(&map, |e| e.end, w.0, w.0 + w.1).map(|floor| (w, floor, BUFFERS_CHANGED.load(Ordering::SeqCst)))
+                });
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                let mut seen = (0, (0, 0));
+                let shadow = loose(address, end, unsized_ask, any, &mut seen)?;
+                if let Some((w, floor, buffers)) = clear
+                    && seen.1 == w
+                {
+                    MEMO.with_borrow_mut(|m| {
+                        m.remember(memo::Region {
+                            lo: w.0,
+                            hi: w.0 + w.1,
+                            window: Some(w),
+                            floor,
+                            buffers,
+                            windows: seen.0,
+                            answer: Arc::downgrade(&shadow),
+                        })
+                    });
+                }
+                return Some(shadow);
             }
         }
     }
-    let mut map = buffers();
+    lookups::count(lookups::WRITER);
+    // (A copy made where there was none changes no answer remembered:
+    // [`ring_on`].)
+    let mut map = buffers_at(u64::MAX, u64::MAX);
     let key = map
         .range(..=(address, usize::MAX))
         .rev()
@@ -6854,7 +7240,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, &mut (0, (0, 0)));
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -7197,26 +7583,68 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// How often [`LOOSE`] was taken to be changed: what threads remember of
+/// windows ([`MEMO`]) is of before.
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// [`LOOSE`] taken to be changed.
+fn loose_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// A window is handed out for an ask of `[address, end)`: when it was used
+/// last, and what was asked of it.
+fn note_window(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    // (Read first: the lines are shared by all recording threads.)
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if unsized_ask {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Counted up, under [`LOOSE`]'s writer's lock, whenever a window is put in
+/// it or taken out ([`views_moved`]).
+static LOOSE_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// Counted up, under [`EXACT`]'s lock, whenever copies are taken out of it
+/// ([`views_moved`]).
+static EXACT_GONE: AtomicU64 = AtomicU64::new(0);
+
+/// A count that moves whenever the copy [`find`] gives for some range, or
+/// the copy of a view's own bytes [`exact`] gives, may have changed: a
+/// buffer registered, released, given its copy or let go ([`BUFFERS`]), a
+/// window of memory outside buffers made or let go ([`LOOSE`]), copies of
+/// views' own bytes let go ([`EXACT`]). Each is counted while the table's
+/// writer's lock is held, so whoever reads the count and then looks a copy
+/// up finds what the table held at the count or later. A copy found for a
+/// range while the count stays the same is the one found now
+/// (`descriptor/host.rs` `view_stamps`). Copies of views' own bytes put in
+/// [`EXACT`] change no answer given before (each is the answer for its own
+/// range alone, and was none before).
+pub(crate) fn views_moved() -> u64 {
+    // (Each only grows: the sum is the same only if each is.)
+    BUFFERS_CHANGED.load(Ordering::SeqCst) + LOOSE_MOVED.load(Ordering::SeqCst) + EXACT_GONE.load(Ordering::SeqCst)
+}
+
+/// The window for an ask of `[address, end)` outside buffers, made if it is
+/// not there; `seen` gets the count of [`LOOSE_CHANGED`] the answer was
+/// found at and its key.
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, (u64, u64))) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| note_window(shadow, address, end, unsized_ask);
     // The window that serves the ask, by what `map` holds: the same choice
     // under the shared lock and under the writer's.
     let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
@@ -7239,13 +7667,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // 107 ms of waits a recording there; ported by hand).
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&pick(&map)) {
+        let key = pick(&map);
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
+            *seen = (LOOSE_CHANGED.load(Ordering::SeqCst), key);
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = loose_write();
     let (start, len) = pick(&map);
+    // (What this answers, with what it may insert: no other change comes
+    // while the lock is held.)
+    *seen = (LOOSE_CHANGED.load(Ordering::SeqCst), (start, len));
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
@@ -7256,6 +7689,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -7269,6 +7703,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // Two sides, the card's in card memory the CPU maps, if asked for
@@ -7281,6 +7716,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         card_joins(&shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -7320,6 +7756,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
     Some(shadow)
 }
 
@@ -7370,9 +7807,13 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if map.len() >= MANY {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
+        let before = map.len();
         map.retain(|_, (shadow, used)| {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
+        if map.len() != before {
+            EXACT_GONE.fetch_add(1, Ordering::SeqCst);
+        }
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));

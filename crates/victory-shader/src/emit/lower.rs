@@ -5684,6 +5684,12 @@ impl<'a> Lower<'a> {
                 None => false,
             };
             let left_out = unordered || disjoint;
+            // (a meeting both leave out, once: as `lds_order`'s)
+            if unordered {
+                super::switch_counted(super::UNORDERED);
+            } else if disjoint {
+                super::switch_counted(super::DISJOINT);
+            }
             if !left_out {
                 let mode = self.s.m.i32(meeting_mode());
                 let void = self.s.t.void;
@@ -14051,7 +14057,10 @@ mod tests {
     fn meetings_between_writes_of_other_constant_slots_are_left_out() {
         let words = program(V_MOV_V1_0, &[write(0), write(4), write(8)]);
         assert_eq!(meetings_left_out(&words, false), 0);
+        // (Counted for the run's line too; other tests may add to it meanwhile.)
+        let before = crate::emit::switch_counts()[crate::emit::DISJOINT];
         assert_eq!(meetings_left_out(&words, true), 2);
+        assert!(crate::emit::switch_counts()[crate::emit::DISJOINT] >= before + 2);
         // The same slot again: its meeting stays.
         let words = program(V_MOV_V1_0, &[write(0), write(4), write(0)]);
         assert_eq!(meetings_left_out(&words, true), 1);

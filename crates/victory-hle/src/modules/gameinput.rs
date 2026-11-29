@@ -63,6 +63,33 @@ const DEVICES: usize = MOUSE + 1;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
+/// The time between the poll thread's polls: `VICTORY_INPUT_POLL_MS=<ms>`
+/// (1 to 100; [`POLL`], 8, if not given). A poll reads the pads and asks
+/// `GetAsyncKeyState` about some 244 keys, each a kernel call: about 1% of
+/// one core at 125 a second (`docs/hle-hot-calls.md`), on a machine whose
+/// cores are all busy (`docs/spin-audit.md`). A longer time adds half of
+/// itself, on average, to the time a press takes to reach the title, which
+/// reads its input once a frame (about 44 ms here). With `VICTORY_AB` naming
+/// it (diagnostics builds): the value given (16 if none, or 8, is) and 8,
+/// phase by phase. The frame-rate line says how many polls ran and their
+/// time (`victory_gpu::spins`).
+fn poll_every() -> Duration {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_INPUT_POLL_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|ms| ms.clamp(1, 100))
+    });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let ms = {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        match BIT.get_or_init(|| victory_gpu::switch_bit("VICTORY_INPUT_POLL_MS")) {
+            Some(bit) if victory_gpu::switch_on(*bit) => Some(ms.filter(|&ms| ms != 8).unwrap_or(16)),
+            Some(_) => None,
+            None => ms,
+        }
+    };
+    ms.map_or(POLL, Duration::from_millis)
+}
+
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
@@ -455,8 +482,13 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                let every = poll_every();
+                std::thread::sleep(every);
+                #[cfg(all(windows, feature = "diagnostics"))]
+                let began = Instant::now();
                 hub.poll();
+                #[cfg(all(windows, feature = "diagnostics"))]
+                victory_gpu::spins::input_polled(began.elapsed().as_nanos() as u64, every.as_millis() as u64);
             }
         });
         hub
@@ -673,6 +705,7 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    crate::pad::here("GetCurrentReading");
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
