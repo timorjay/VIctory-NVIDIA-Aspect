@@ -39,6 +39,95 @@ tried here: the defaults for PCs under 24 GB, the small shared memory
 defaults and the commit-limit changes, which act only on smaller or fuller
 PCs. No errors, device losses or warnings that only one build logs.
 
+## The submitting thread, rounds three and four (2026-11-28, branch `CPU-WORK`)
+
+**Round three:** six packages (M to R) from trustno1-coder/VIctory-NVIDIA's commits since the split:
+- card room from the budget, the heap-record round at submit, wider helper priority;
+- exact texture refreshes, texture queue batching;
+- the placed-constant snapshot;
+- early depth, lean wave meetings;
+- soft views (`copies`);
+- the memory stack.
+
+**Round four:** eight packages (S to Z) from stellarr-studio/kelvaroq's public patches:
+- constants shown on host copies, write-watch askings by reservation, trimmed submit clocks, a draws-off mode;
+- asynchronous present;
+- batched residency, short and scoped remap locks, staging classes;
+- mesh launch by an amplification stage, scoped compare barriers, joined fetch copies;
+- read-only copies in CPU-visible VRAM, a second fetch queue;
+- PC-size settings, the high-performance adapter, paired wave64;
+- the title's page pool in committed slabs opened for the card (UMA).
+
+Every new switch is off by default. They are listed with their sources and in-game checks in
+[docs/cpu-switches.md](docs/cpu-switches.md) (sections 9 and 10). The steps for testing them are in
+[docs/CPU-WORK-HANDOFF.md](docs/CPU-WORK-HANDOFF.md).
+
+Two changes act without a switch being set:
+- `VICTORY_PLACED_WAITS` is on: with card steps, a copy at its place that waits for flights refuses the plan. `=0`
+  restores the old behaviour.
+- The CLZERO emulation no longer crashes on a guarded line (`console_insn.rs`; Kelvaroq issue #14).
+
+**None was run in the title.** Each was type-checked for `x86_64-pc-windows-msvc`, with and without diagnostics and
+with the tests, and checked with clippy; no new warnings. The `xtask`, `victory-formats` and `victory-shader` tests
+pass.
+
+## The submitting thread, second round: every finding behind a switch (2026-11-28, branch `CPU-WORK`)
+
+The rest of the research's findings, made in 13 packages and merged one by one. Each package is a merge commit,
+`Merge cpu/<letter>: ...`, with one commit per change under it. The switches, defaults, sources and in-game
+checks are in [docs/cpu-switches.md](docs/cpu-switches.md). **None was run in the title.** Each was type-checked
+for `x86_64-pc-windows-msvc`, with and without diagnostics and with the tests, and checked with clippy: no new
+warnings. `cargo xtask policy` passes, and so do the `victory-formats` and `victory-shader` tests (Linux). The
+pure logic of each package was tested on Linux in scratch copies. Every new switch is off by default.
+
+| Package | What | Main switches |
+|---|---|---|
+| A | Shader results in write-combined title memory left on the card; changed bytes found 64 at a time | `VICTORY_WC_NO_BACK`, `VICTORY_CHANGED_RUNS` |
+| B | Neo's lazy compare of big card copies (upstream PR 501); the card passes as one ExecuteIndirect | `VICTORY_LAZY_COMPARE_MB`, `VICTORY_CARD_INDIRECT` |
+| C | The card copies' lists recorded on the send thread (El1xr fe16a092) | `VICTORY_CARD_RECORD_SEND` |
+| D | Hot pages out of kernel askings; upstream GUARD_HOT; early asking retargeted; VIctory-lap ASK_SHARED (partial) | `VICTORY_WATCH_HOT`, `VICTORY_GUARD_HOT`, `VICTORY_ASK_EARLY_ONCE`, `VICTORY_ASK_SHARED` |
+| E | Write stamps, batched checks (upstream PR 1373, 1278), title copies flush what they overlap, Kemerd's look-ups | `VICTORY_REFRESH_STAMPS`, `VICTORY_NOTHING_NEW_BATCH`, `VICTORY_TITLE_RANGE`, `VICTORY_SEND_COPIED_FIND`, `VICTORY_DECLARE_ACROSS_LISTS`, `VICTORY_BATCH_DECLARED` |
+| F | Faster digest, cooling, hash skips, pieces, partial detiling, hash behind, write-back staging, in-place reads | `VICTORY_TEXTURE_*` |
+| G | One-pass send planning, streaming stores, the copy engine for sends, masks under shader writes, sends written by the refreshes | `VICTORY_SEND_ONE_PASS`, `VICTORY_STREAM_COPY`, `VICTORY_SEND_DMA`, `VICTORY_UNDER_MASKS`, `VICTORY_SEND_FUSED` |
+| H1 | El1xr's RESET_ASIDE, FLUSH_BESIDE, COPIED_SHARED, RESULT_RING, HEAP_WARM | same names |
+| H2 | Helper count and placement, helpers kept awake, chained wakes, HEAP_SYNC_FIRST, TEXSPK_PASS_MS, queue marks, plan once | `VICTORY_WIDE_THREADS`, `VICTORY_HELPER_CPUS`, `VICTORY_PASSES_HOT`, `VICTORY_WIDE_CHAIN`, ... |
+| I | Waterfall loops proven by shape (Neo 37b0ace); disjoint LDS barriers left out (VIctory-Hydra) | `VICTORY_WATERFALL_SHAPE`, `VICTORY_DISJOINT_BARRIERS` |
+| J | One helper join per submission; the next asking harvested early | `VICTORY_ONE_JOIN`, `VICTORY_ASK_AHEAD_NEXT` |
+| K | Texture detiling in a compute shader | `VICTORY_CARD_DETILE` |
+| L | Carded copies opened in place and refreshed on the card (partial) | `VICTORY_CARD_MERGE` |
+
+Not done:
+- Kemerd's `REFRESH_SET`: a new kind of step that every walk would have to know.
+- Biskwit's single step walk.
+- Xenia-style sparse mirror of title memory: a rewrite, not a switch.
+
+Partial items are listed in the switch page.
+
+## The submitting thread: research and switches (2026-11-28, branch `CPU-WORK`)
+
+A research pass on what keeps the submitting thread busy (19 reports on this tree, the VIctory forks and
+other emulators; findings and sources in [docs/cpu-research.md](docs/cpu-research.md)). **None of these was
+run in the title:** this pass was made on a PC without Windows or a card. Each was checked with `cargo check`
+and `cargo clippy` for `x86_64-pc-windows-msvc`, with and without diagnostics; the helper pool also ran its
+new test 200 times on Linux in a copy of it. New behaviour is behind switches `VICTORY_AB` can flip.
+
+| Commit | What it does | Switch (default) |
+|---|---|---|
+| `a2c6922` | A caller of the helper pool (`shadow::wide`) runs only its own call's jobs, not the relay's or an outer call's (Victory-Blueyes caada68); the join waits on a counter of its own; textures due in a refresh go largest first. Off-by-default: a probe before waking helpers (Kemerd), the caller from the back (VIctory-lap 6a3fef39), a caller-only spin (El1xr 65acbc8a), helper priority seen per job and switchable in-run (upstream 80c70b7), and a deliberate delay to measure the critical path. A frame line gives the time waited for helpers | `VICTORY_WIDE_OWN` (on), `VICTORY_WIDE_PROBE_US`, `VICTORY_WIDE_TWO_ENDS`, `VICTORY_WIDE_WAIT_SPIN`, `VICTORY_HELPER_PRIORITY` (now 0-3), `VICTORY_PAD_US` (off) |
+| `38f3794` | `VICTORY_ASK_EARLY` can be switched by `VICTORY_AB` (it could not, and the launchers clear it unless given with `-More`: the 0 pieces of the last run); its count is settable and the frame line says why pieces were left | `VICTORY_ASK_EARLY`, `VICTORY_ASK_EARLY_MIN` (16) |
+| `b9e066c` | The turn-hash interval of guarded textures is settable (VIctory-lap went to 64) | `VICTORY_TEXTURE_HASH_EVERY` (8) |
+| `baaf811` | Resetting write-watch askings one at a time, for a race reported on upstream pull request 38 (not seen here) | `VICTORY_ASK_SERIAL` (off) |
+| `39c1e63` | A late submission's lists and signals are sent by `victory-send`; every other use of the drawing queue (the present, `card_before`'s sync list, the waited copy-back and submission, the relay's drawing-queue fetch, tile mappings, the up-copy check, `ResizeBuffers`) waits for it first (El1xr a8c53e9740, tapin d86d0ebb) | `VICTORY_SEND_THREAD` (off) |
+
+The research's largest items not done yet are, by estimate:
+- write-combined copy-back skipped above 1 MiB (El1xr `SKIP_WC_BACK`, prep -7 ms there);
+- Neo's lazy compare of big card copies (upstream PR 501, submitting thread 49.5 -> 45.8 ms);
+- card lists recorded on the send thread (El1xr `CARD_RECORD_SEND`);
+- a lock-free "nothing new" check;
+- hot pages left out of the write-watch asking.
+
+The order to measure them in is in the research page.
+
 ## A CPU pass: write faults without the guards' lock (2026-11-28)
 
 The second round of the CPU list (`target/reports/cpu-list-2026-11-28.md`,

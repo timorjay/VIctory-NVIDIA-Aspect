@@ -37,6 +37,23 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// For the frame-rate line (`split_line`): what became of the console's early depth test
+/// (`VICTORY_EARLY_DEPTH`) in the pixel programs translated so far, when that changed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line(_frames: f64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let [given, off, exports] = victory_shader::emit::early_depth_counts();
+    let total = given + off + exports;
+    if total > 0 && LAST.swap(total, Ordering::Relaxed) != total {
+        tracing::info!(
+            given,
+            off,
+            exports,
+            "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+        );
+    }
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -82,6 +99,18 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // Neo 37b0ace: waterfall loops proven by their shape.
+            "VICTORY_WATERFALL_SHAPE",
+            // ToLIManl/VIctory-Hydra: LDS barriers between disjoint writes left out.
+            "VICTORY_DISJOINT_BARRIERS",
+            // trustno1-coder/VIctory-NVIDIA 41b4a056: pixel programs keep the console's early depth test.
+            "VICTORY_EARLY_DEPTH",
+            // trustno1-coder/VIctory-NVIDIA 89cfae29: no meetings where LDS order does not count.
+            "VICTORY_WAVE_MEETINGS_LEAN",
+            // stellarr-studio/kelvaroq 0041: mesh shaders declare the launch stage's payload.
+            "VICTORY_MESH_LAUNCH",
+            // stellarr-studio/kelvaroq patch 0052: refused wave64 programs with two console lanes a host lane.
+            "VICTORY_WAVE64_PAIRED",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -94,17 +94,73 @@ pub(super) fn stage() -> u32 {
 /// opening), and one copy of a few hundred bytes a frame writes into it at its
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
+///
+/// Only together with `VICTORY_PLACED_SNAPSHOT` (`place::snapshot`): asked
+/// for without it, it stays off, and a line says so once.
+/// trustno1-coder/VIctory-NVIDIA af242dab turns it on by default in the same
+/// commit that reads such constants at the copy's place, and it has not been
+/// run without that anywhere. Without it the draws behind the copy in its own list read
+/// the ring through fills, steps of the submission behind the copy, which are
+/// done on the card in front of every list once taken, ahead of the copy: the
+/// plan refuses ([`BEHIND_PLACED`]), [`cut_for`] cannot cut inside a list, and
+/// the submission waits for the flights as with the switch off, after the
+/// cut's plan and the steps' plan were made for nothing (the same plan twice,
+/// unless `VICTORY_PLAN_ONCE`). The fills it does let through read on the CPU what
+/// the CPU took for the copy at submission, which is only what the card
+/// copies where nothing done on the card writes the copy's source and no
+/// flight writes its source or destination: [`plan`] refuses the rest
+/// ([`PLACED_SOURCE`]: only this switch let it through; [`PLACED_WAITS`]: the
+/// plan let it through with the switch off too).
 fn placed_order() -> bool {
     #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
-        return on;
+    let picked = crate::ab::pick("VICTORY_PLACED_ORDER");
+    #[cfg(not(feature = "diagnostics"))]
+    let picked: Option<bool> = None;
+    let asked = picked.unwrap_or_else(|| {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
+    });
+    if asked && !place::snapshot() {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            tracing::warn!("VICTORY_PLACED_ORDER is kept off: it is taken only together with VICTORY_PLACED_SNAPSHOT=1");
+        });
+        return false;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
+    asked
 }
 
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
+
+/// Why [`plan`] refuses, with [`placed_order`], a copy at its place whose
+/// source a step done on the card ahead of it writes: the card copies those
+/// bytes, but the CPU takes the copy at submission out of title memory, which
+/// has them only once the steps' list has landed. Where shaders do not write
+/// the source the card copies the CPU's bytes too (`Placed::prepare` fills
+/// the list's upload memory), and steps behind it that read its destination
+/// on the CPU read the CPU's either way. With the switch off the same is
+/// refused as [`BEHIND_PLACED`].
+const PLACED_SOURCE: &str = "a step done on the card writes the source of a copy at its place behind it";
+
+/// Why [`plan`] refuses a copy at its place that waits for the flights
+/// (`Placed::waits`, as `blocked_by` sees it): it takes its source on the
+/// CPU, out of title memory they write, or a step left on the CPU reads its
+/// destination, which title memory is not given while they may write source
+/// or destination. With steps done on the card the submission does not wait
+/// for the flights, so these would read what is there before they land.
+/// (With or without [`placed_order`]: the plan looked at such a copy only
+/// where what it takes meets it.)
+/// Whether copies at their place that would wait for flights refuse the
+/// plan ([`PLACED_WAITS`]; on unless `VICTORY_PLACED_WAITS=0`).
+fn placed_waits() -> bool {
+    #[cfg(test)]
+    return true;
+    #[cfg(not(test))]
+    crate::toggled!("VICTORY_PLACED_WAITS")
+}
+
+const PLACED_WAITS: &str = "a copy at its place waits for the flights: its source is taken on the CPU, or a step on the CPU reads what it writes";
 
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
@@ -295,8 +351,11 @@ enum Does {
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
-    /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    /// A copy that its list does on the card ([`place`]). `cpu`: it takes
+    /// its source on the CPU at submission; `asked`: flights in the air write
+    /// that source; `readers`: flights may write its source or destination,
+    /// so title memory is not given the copy at submission (`Placed::waits`).
+    Placed { dst: usize, src: usize, len: usize, cpu: bool, asked: bool, readers: bool },
     /// Anything, anywhere.
     Run,
 }
@@ -317,6 +376,17 @@ fn reads_writes(d: &Does) -> Option<((usize, usize), (usize, usize))> {
 
 fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
     touches(ranges, r.0, r.1)
+}
+
+/// Whether `d`, if it stays on the CPU, reads title memory in `range` there
+/// (as `place::read_by` sees it).
+fn reads_on_cpu(d: &Does, range: (usize, usize)) -> bool {
+    match *d {
+        Does::Copy { src, len, .. } | Does::Fill { src, len, .. } => meet((src, src + len), range),
+        Does::Read { from, to, .. } => meet((from, to), range),
+        Does::Placed { src, len, cpu: true, .. } => meet((src, src + len), range),
+        _ => false,
+    }
 }
 
 /// The steps of `does` (by place) to be done on the card, in order, each
@@ -388,7 +458,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
     for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
+        if let Does::Placed { dst, src, len, .. } = *d
             && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
@@ -399,6 +469,28 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             *behind = found.map(|i| (p, i));
             if !by_order || found.is_some() {
                 return Err(BEHIND_PLACED);
+            }
+            // (What writes its source is all ahead of it, then.)
+            if touched(&written, from) {
+                return Err(PLACED_SOURCE);
+            }
+        }
+    }
+    // A copy at its place that the submission would wait for: the steps
+    // taken to the card do not make what it needs come sooner. With steps
+    // taken the submission skips `late_blocked`, so such a copy read title
+    // memory before the flights landed (a hole found in the port of the
+    // placed-constant snapshot). Refusing falls back to the wait, so this can
+    // cost time but never the picture: on by default; `VICTORY_PLACED_WAITS=0`
+    // (or `VICTORY_AB`) lets the plan through, as before.
+    if placed_waits() && taken.iter().any(|t| *t) {
+        for (p, d) in does.iter().enumerate() {
+            let Does::Placed { dst, len, asked, readers, .. } = *d else {
+                continue;
+            };
+            let to = (dst, dst + len);
+            if asked || readers && does.iter().enumerate().any(|(i, r)| i != p && !taken[i] && reads_on_cpu(r, to)) {
+                return Err(PLACED_WAITS);
             }
         }
     }
@@ -525,7 +617,17 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     to: *at + *len,
                 },
                 Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => {
+                    let waits = p.waits(written);
+                    Does::Placed {
+                        dst: p.dst,
+                        src: p.src,
+                        len: p.len,
+                        cpu: p.source_on_cpu(),
+                        asked: matches!(waits, place::Waits::Yes),
+                        readers: matches!(waits, place::Waits::ForReaders),
+                    }
+                }
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
@@ -547,17 +649,111 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if first + 1 == runs.len() {
         return None;
     }
-    let written = line().written.clone();
+    let written = line().blocking().clone();
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    let chosen = plan(&does, stage(), true, &mut behind);
+    if chosen != Err(BEHIND_PLACED) {
+        // Not cut: kept for the same submission's steps ([`plan_once`]).
+        if plan_once() {
+            let kept = Planned { lists: lists_of(runs), written, stage: stage(), does, steps, chosen };
+            PLANNED.with(|p| *p.borrow_mut() = Some(kept));
+        }
         return None;
     }
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
     (place(reader)? >= cut).then_some(cut)
+}
+
+/// Whether the plan [`cut_for`] makes for a submission it does not cut is
+/// kept for that submission's steps on the card ([`Host::card_steps`]), which
+/// made it again moments later (`VICTORY_PLAN_ONCE=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// Biskwit/VIctory-reloaded `VICTORY_PLAN_ONCE` (card_steps.rs `plan_of`,
+/// GPL-3.0): of its lane's 3.3 ms a frame in the steps' choice and list, 1.2
+/// ms were the cut's [`does_of`] and [`plan`] and 0.95 ms the same again
+/// (profile land-c3a6-prof1); kept, the submitting thread's card steps 0.5 ms
+/// shorter in 3 launches. Here the cut plans only submissions with a copy at
+/// its place and flights in the way, so fewer are planned twice.
+///
+/// Taken only for the same: the same lists (by address, with their steps'
+/// counts and epochs), what flights may write, and the stage of the steps;
+/// and only within the [`Host::execute_parts`] call that made it
+/// ([`PlanKept`]): nothing records into a submission's lists between the two,
+/// and the plan is made of nothing else.
+fn plan_once() -> bool {
+    crate::asked!("VICTORY_PLAN_ONCE")
+}
+
+/// A plan of [`cut_for`]'s, kept ([`plan_once`]): what it was made of, and
+/// what [`does_of`] and [`plan`] found.
+struct Planned {
+    lists: Vec<(usize, usize, u64)>,
+    written: Vec<(usize, usize)>,
+    stage: u32,
+    does: Vec<Does>,
+    steps: Vec<(usize, usize)>,
+    chosen: Result<Vec<(usize, u32)>, &'static str>,
+}
+
+thread_local! {
+    /// The plan [`cut_for`] kept on this thread ([`plan_once`]).
+    static PLANNED: std::cell::RefCell<Option<Planned>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Since the last frame line: plans of [`cut_for`]'s taken again ([`plan_once`]).
+static PLANS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// While it lives, a plan [`cut_for`] keeps may be taken; dropped at the end
+/// of the [`Host::execute_parts`] call that made it, it lets it go.
+pub(super) struct PlanKept;
+
+impl Drop for PlanKept {
+    fn drop(&mut self) {
+        PLANNED.with(|p| p.borrow_mut().take());
+    }
+}
+
+/// The lists of `runs` by address, with their steps' counts and epochs.
+fn lists_of(runs: &[&HostList]) -> Vec<(usize, usize, u64)> {
+    runs.iter()
+        .map(|l| (std::ptr::from_ref::<HostList>(l) as usize, l.deferred().copies.len(), l.epoch()))
+        .collect()
+}
+
+/// What [`does_of`] and [`plan`] say of `runs` (in [`placed_order`]): the
+/// plan [`cut_for`] kept if it is of the same ([`plan_once`]), else made now.
+/// The kept one is let go either way.
+#[allow(clippy::type_complexity)]
+fn plan_of(
+    written: &[(usize, usize)],
+    runs: &[&HostList],
+) -> (Vec<Does>, Vec<(usize, usize)>, Result<Vec<(usize, u32)>, &'static str>) {
+    let by_order = placed_order();
+    let kept = PLANNED.with(|p| p.borrow_mut().take());
+    if let Some(p) = kept
+        && by_order
+        && plan_once()
+        && p.stage == stage()
+        && p.written == written
+        && p.lists == lists_of(runs)
+    {
+        PLANS_KEPT.fetch_add(1, Ordering::Relaxed);
+        return (p.does, p.steps, p.chosen);
+    }
+    let (does, steps) = does_of(written, runs);
+    let chosen = plan(&does, stage(), by_order, &mut None);
+    (does, steps, chosen)
+}
+
+/// [`PLANS_KEPT`], taken, for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(super) fn plans_kept() -> u64 {
+    PLANS_KEPT.swap(0, Ordering::Relaxed)
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -735,10 +931,10 @@ impl Host {
         }
         let (written, copies) = {
             let line = line();
-            if line.written.is_empty() {
+            if line.blocking().is_empty() {
                 return None;
             }
-            (line.written.clone(), copies(&line))
+            (line.blocking().clone(), copies(&line))
         };
         blocked_by(&written, runs, false)?;
         let taken = if copied_read(&copies, runs) {
@@ -761,8 +957,8 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let timed = Parts::begin();
-        let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let (does, steps, chosen) = plan_of(written, runs);
+        let chosen = chosen?;
         timed.part(0);
         if chosen.is_empty() {
             return Ok(None);
@@ -1046,6 +1242,29 @@ pub(super) fn log(frames: f64) {
     }
 }
 
+/// For `VICTORY_DIRECT_CONSTANTS` (`super::direct`): per host copy (by
+/// address), the title memory the flights of `line` write through it, and
+/// what they write through any other (another host copy, a read-back, a
+/// value behind a flight): `[from, to)` each, in order and joined. The
+/// flights being landed count, as for [`holder`].
+pub(super) fn written_through(line: &Line, copy: usize) -> [Vec<(usize, usize)>; 2] {
+    let mut all = writers(&line.line);
+    all.extend(line.landing.iter().map(|w| Writer {
+        shadow: w.shadow.clone(),
+        ..*w
+    }));
+    let [mut mine, mut others] = [Vec::new(), Vec::new()];
+    for w in &all {
+        match &w.shadow {
+            Some(s) if Arc::as_ptr(s) as usize == copy => mine.push((w.from, w.to)),
+            _ => others.push((w.from, w.to)),
+        }
+    }
+    join_ranges(&mut mine, []);
+    join_ranges(&mut others, []);
+    [mine, others]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,6 +1328,11 @@ mod tests {
 
     fn stuck(src: usize, len: usize) -> Does {
         Does::Fill { src, len, asked: false, to: false }
+    }
+
+    /// A copy at its place that waits for nothing.
+    fn placed(dst: usize, src: usize, len: usize) -> Does {
+        Does::Placed { dst, src, len, cpu: false, asked: false, readers: false }
     }
 
     /// What is done on the card, as (place, level), in stage 2.
@@ -1181,11 +1405,11 @@ mod tests {
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = placed(2000, 3000, 64);
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
-            assert!(refused.is_ok() || found.is_some() && refused == Err(BEHIND_PLACED));
+            assert!(refused.is_ok() || found.is_some() && refused == Err(BEHIND_PLACED) || found.is_none() && refused == Err(PLACED_SOURCE));
             assert_eq!(plan(does, 2, false, &mut None).is_err(), does.len() > 1 && !matches!(does, [_, Does::Fill { src: 5000, .. }]));
             found
         };
@@ -1198,6 +1422,37 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+        // Ahead of it, what writes its source is refused all the same: the
+        // CPU takes the copy out of title memory, without those bytes.
+        assert_eq!(plan(&[copy(3000, 5000, 8, true), placed], 2, true, &mut None), Err(PLACED_SOURCE));
+        assert!(plan(&[copy(2060, 5000, 8, true), placed], 2, true, &mut None).is_ok());
+    }
+
+    /// A copy at its place that the submission waits for is refused once
+    /// anything is taken to the card (the submission does not wait then),
+    /// whether or not what is taken meets it.
+    #[test]
+    fn copies_at_their_place_that_wait_for_flights_are_refused() {
+        let with = |cpu, asked, readers| Does::Placed { dst: 2000, src: 3000, len: 64, cpu, asked, readers };
+        let apart = fill(9000, 64, true);
+        for by_order in [false, true] {
+            let refused = |does: &[Does]| plan(does, 2, by_order, &mut None);
+            // Its source taken on the CPU out of what the flights write.
+            assert_eq!(refused(&[apart, with(true, true, false)]), Err(PLACED_WAITS));
+            // Nothing taken: the old wait, as before.
+            assert_eq!(refused(&[with(true, true, false)]), Ok(vec![]));
+            // A step left on the CPU reads what it writes, which title memory
+            // is not given at submission.
+            assert_eq!(refused(&[apart, with(false, false, true), fill(2010, 8, false)]), Err(PLACED_WAITS));
+            assert_eq!(refused(&[apart, with(false, false, true), Does::Read { from: 1990, to: 2001, asked: false }]), Err(PLACED_WAITS));
+            assert_eq!(refused(&[apart, with(false, false, true), with(true, false, false)]), Ok(vec![(0, 0)]), "another that reads elsewhere");
+            assert_eq!(
+                refused(&[apart, with(false, false, true), Does::Placed { dst: 100, src: 2050, len: 8, cpu: true, asked: false, readers: false }]),
+                Err(PLACED_WAITS)
+            );
+            // Nobody reads it on the CPU.
+            assert_eq!(refused(&[apart, with(false, false, true), fill(2064, 8, false)]), Ok(vec![(0, 0)]));
+        }
     }
 
     /// Whatever the steps, done level by level (in a level every read

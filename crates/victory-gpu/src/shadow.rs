@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod checks;
+pub(crate) mod rebar;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -41,8 +44,10 @@ pub(crate) struct Shadow {
     start: u64,
     len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
+    /// after which it was last copied (0: never). Changed under the write
+    /// lock; looked at under the read lock with [`copied_shared`], else
+    /// under the write lock too, as when it was a mutex.
+    copied: RwLock<Vec<u64>>,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
@@ -88,6 +93,12 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Whether what shaders wrote in it was ever left on the card
+    /// (`crate::wc`): title memory does not hold it, so the copy is not let
+    /// go ([`let_go_idle`]).
+    left_on_card: std::sync::atomic::AtomicBool,
+    /// What it found of the write-combined title memory (`crate::wc`).
+    wc: crate::wc::Seen,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -101,12 +112,23 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Of a copy in the card's memory whose card side lies in card memory the
+    /// CPU maps ([`rebar`]): that side's map, which is only written, never
+    /// read, on the CPU. Null otherwise.
+    bar: *mut u8,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// What a look last found with nothing new, and when
+    /// (`VICTORY_REFRESH_STAMPS`, [`checks::Stamp`]).
+    stamp: checks::Stamp,
+    /// Of a copy in the card's memory whose title memory is opened in place:
+    /// its refreshes are done by the card (`crate::host::merge`,
+    /// `VICTORY_CARD_MERGE`).
+    merge: Option<Box<crate::host::merge::Side>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -129,6 +151,15 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<SentRuns>,
+    /// With `VICTORY_UNDER_MASKS` ([`crate::masked`]): the title's words
+    /// under flights' writes by mask, not taken yet, and sent. Locked inside
+    /// `dirty`'s lock.
+    masks: Mutex<crate::masked::Masks>,
+    /// With `VICTORY_SEND_FUSED` (`crate::host::send`): runs a refresh also
+    /// wrote into the sends' arena, which hold the CPU side's bytes: from ->
+    /// (to, the arena's generation, its memory, the offset in it). In order
+    /// and apart.
+    fused: Mutex<BTreeMap<usize, (usize, u64, u32, u64)>>,
     /// Whether something was put into `dirty` since it was last taken.
     /// Shared with the copy's entry in [`CARDED`], so that [`card_dirty`]
     /// can pass over a copy with nothing to go up without making it alive.
@@ -199,6 +230,47 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     }
 }
 
+/// Whether the card room for title buffers and for windows is sized from
+/// the card's budget when `VICTORY_CARD_BUFFERS_MB` / `VICTORY_CARD_WINDOWS_MB`
+/// are unset (`VICTORY_CARD_ROOM_AUTO=1`; off by default). Read once: the
+/// room is chosen once, before the first copy goes to the card.
+///
+/// Title buffers get [`auto_buffer_room_mb`] (18% of a budget of 12 GiB or
+/// less, between 512 and 2,048 MiB; larger cards keep their tiers, which
+/// are 2,048 MiB or more already), windows [`auto_window_room_mb`] (9% of
+/// a budget of 8 GiB or more, at most 1,024 MiB). After
+/// trustno1-coder/VIctory-NVIDIA 22035389, where an RTX 4070 SUPER (budget
+/// 11,229 MB) kept 592 MB of buffer copies on the card at 512 and 5.7 GB in
+/// the PC's memory, which its shaders read over the bus: the opening
+/// cutscene's six heaviest compute passes took 42, 32, 27, 22, 19 and 19 ms
+/// and the card was 97% busy at 3 fps. At 2,048 (1,979 MB on the card) the
+/// three heaviest took 0.19, 0.25 and 0.41 ms, and with windows on the card
+/// too (1,010 MB) gameplay ran at 21-25 fps (release build, logs of
+/// 2026-11-26). Both still stop at a fifth of the budget free, as before.
+fn card_room_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_ROOM_AUTO"))
+}
+
+/// [`card_room_auto`]'s room for copies of title buffers, in MiB, from the
+/// card's budget in bytes: 18% of a budget of 12 GiB or less, between 512
+/// and 2,048; none (the tiers of [`default_card_limits_mb`]) above, or when
+/// the budget is not known.
+fn auto_buffer_room_mb(local_vram_budget: Option<u64>) -> Option<u64> {
+    let mb = local_vram_budget? >> 20;
+    (mb <= 12 * 1024).then(|| (mb * 18 / 100).clamp(512, 2048))
+}
+
+/// [`card_room_auto`]'s room for windows, in MiB, from the card's budget in
+/// bytes: 9% of it, at most 1,024, from 8 GiB on; none below or when the
+/// budget is not known.
+fn auto_window_room_mb(local_vram_budget: Option<u64>) -> u64 {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        _ => 0,
+    }
+}
+
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
 /// optional explicit MiB overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
 /// `VICTORY_CARD_BUFFERS_MB`.
@@ -226,11 +298,22 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
-            vram_budget,
-            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
-        );
+        let asked_max = env_mb("VICTORY_CARD_BUFFERS_MB");
+        // Unset, with [`card_room_auto`]: 18% of the budget on cards of 12 GiB
+        // and less.
+        let auto_max = if asked_max.is_none() && card_room_auto() { auto_buffer_room_mb(vram_budget) } else { None };
+        // Neither, with `VICTORY_SIZE_FROM_PC`: by the PC's size (`host::pc`).
+        let pc_max = if asked_max.is_none() && !card_room_auto() { crate::host::pc::card_buffers_mb() } else { None };
+        let (mut min_bytes, max_bytes) =
+            resolve_card_limits(vram_budget, env_mb("VICTORY_CARD_BUFFERS_MIN_MB"), asked_max.or(auto_max).or(pc_max));
+        if card_room_auto() {
+            tracing::info!(
+                "card room from the budget (VICTORY_CARD_ROOM_AUTO): title buffers {} MB ({}) of the card's budget of {}",
+                max_bytes >> 20,
+                if asked_max.is_some() { "VICTORY_CARD_BUFFERS_MB" } else if auto_max.is_some() { "18%" } else { "the default" },
+                vram_budget.map_or("an unknown size".into(), |b| format!("{} MB", b >> 20)),
+            );
+        }
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
@@ -324,7 +407,25 @@ fn card_joins(shadow: &Arc<Shadow>) {
     let Some(card) = shadow.card.as_ref() else {
         return;
     };
+    // (Read before the first copy joins: then every copy is kept by start.)
+    let by_start = send_find_armed();
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::downgrade(shadow), card.touched.clone()));
+    if by_start {
+        let mut by = CARDED_BY_START.lock().unwrap_or_else(|e| e.into_inner());
+        let (start, len) = (shadow.start as usize, shadow.len as usize);
+        by.0.insert((start, shadow.id), (start + len, Arc::downgrade(shadow)));
+        by.1 = by.1.max(len);
+        if by.0.len() >= 2 * by.2.max(1024) {
+            by.0.retain(|_, (_, weak)| weak.strong_count() > 0);
+            by.2 = by.0.len();
+        }
+    }
+}
+
+thread_local! {
+    /// While [`Shadow::refresh_on_cpu`] runs on this thread: refreshes copy on
+    /// the CPU, also of copies merged on the card.
+    static ON_CPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a landed page's echo check reads title memory once
@@ -365,7 +466,8 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(w, _)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
-        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+        + rebar::BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
 }
@@ -486,10 +588,22 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
+///
+/// Unset, with [`card_room_auto`]: [`auto_window_room_mb`].
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if asked.is_none() && card_room_auto() {
+            let budget = host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+            let mb = auto_window_room_mb(budget);
+            tracing::info!(
+                "card room from the budget (VICTORY_CARD_ROOM_AUTO): windows {mb} MB (9%) of the card's budget of {}",
+                budget.map_or("an unknown size".into(), |b| format!("{} MB", b >> 20)),
+            );
+            return mb << 20;
+        }
+        asked.unwrap_or(0) << 20
     })
 }
 
@@ -511,6 +625,38 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     let (buffer, _) = host.shared_buffer(size)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
+}
+
+/// A copy of title memory `[start, start + len)`, `size` bytes of buffers
+/// (`window`: outside buffers), whose card side lies in card memory the CPU
+/// maps and whose CPU side is in the PC's memory ([`rebar`]), if that is
+/// asked for and there is room.
+fn rebar_copy(start: u64, len: u64, size: u64, window: bool) -> Option<Shadow> {
+    let (bar, at) = rebar::card_side(size)?;
+    let Some((staging, data)) = host().and_then(|h| h.shared_buffer(size)) else {
+        rebar::BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    let what = if window { "title memory" } else { "title buffer" };
+    crate::host::name(&staging, || format!("{what} {start:#x}+{len:#x}"));
+    crate::host::name(&bar, || format!("{what} {start:#x}+{len:#x} in card memory the CPU maps"));
+    let card = Card {
+        staging,
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        masks: Mutex::default(),
+        fused: Mutex::default(),
+        touched: Default::default(),
+        size,
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { bar.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(bar, data, gpu, start, len);
+    shadow.window = window;
+    shadow.card = Some(card);
+    shadow.bar = at;
+    Some(shadow)
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -696,10 +842,15 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                     sent.forget(fetched);
                     sent.note_joined(sent_as, ranges.clone());
                 }
-                ranges
+                // The masks with them, numbered as they are (a copy with
+                // masks alone is there with no range): the send takes their
+                // words by that number (`Shadow::card_masks_of`).
+                let masked = !c.masks.lock().unwrap_or_else(|e| e.into_inner()).take(sent_as, relay(), fetched).is_empty();
+                (ranges, masked)
             })
             .unwrap_or_default();
-        if !ranges.is_empty() {
+        let (ranges, masked) = ranges;
+        if !ranges.is_empty() || masked {
             out.push((shadow, ranges));
         }
         true
@@ -734,7 +885,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             continue;
         };
         let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
-        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let copied = shadow.copied_look().clone();
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
             if at == 0 || written.get(&page).is_some_and(|&w| w > at) {
@@ -780,12 +931,175 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     }
 }
 
+/// [`copy_all`] into write-combined memory (the sends' memory,
+/// `crate::host::send`) by streaming stores ([`crate::safecopy::stream`]).
+pub(crate) fn copy_all_streamed(copies: Vec<(usize, usize, usize)>) {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes > 4 << 20 {
+        wide(copy_jobs_with(copies, true));
+        return;
+    }
+    for (src, dst, len) in copies {
+        // SAFETY: the caller's ranges.
+        unsafe { crate::safecopy::stream_copy(dst as *mut u8, src as *const u8, len) };
+    }
+    crate::safecopy::stream_fence();
+}
+
+/// What [`Shadow::nothing_new_snap`] found.
+#[derive(Clone, Copy)]
+enum Snap {
+    /// Nothing new.
+    Skip,
+    /// Something to copy, or to ask.
+    Update,
+    /// Looked at one by one ([`Shadow::nothing_new`]).
+    Alone,
+    /// The journal tells, for `[from, to)`: nothing new if nothing there was
+    /// written after `least`. `exact`: every page was taken then, so "no"
+    /// is the look's own answer.
+    Check { from: usize, to: usize, least: u64, exact: bool },
+}
+
+/// Of up to 32 refreshes (copy, from, to), those that may copy something, a
+/// bit each in order, as [`Shadow::nothing_new`] of each would tell, with one
+/// read of the journal for all (`VICTORY_NOTHING_NEW_BATCH`, see
+/// [`checks::batched`]; `filter_nothing_new_chunk` of
+/// trustno1-coder/VIctory-NVIDIA pull request 1373, qlfu); and how many copy
+/// nothing. No lock of a copy is held while the journal is.
+pub(crate) fn nothing_new_chunk(batch: &[(Arc<Shadow>, usize, usize)]) -> (u32, u64) {
+    debug_assert!(batch.len() <= 32);
+    let mut snaps = [Snap::Skip; 32];
+    let (mut changed, mut alone, mut same) = (0u32, 0u32, 0u64);
+    let mut check = false;
+    for (i, (shadow, from, to)) in batch.iter().enumerate() {
+        snaps[i] = shadow.nothing_new_snap(*from, *to - *from);
+        match snaps[i] {
+            Snap::Skip => same += 1,
+            Snap::Update => changed |= 1 << i,
+            Snap::Alone => alone |= 1 << i,
+            Snap::Check { .. } => check = true,
+        }
+    }
+    if check {
+        // (Before the journal is read: what is counted later is not in it.)
+        let notes = checks::stamps_armed().then(checks::notes);
+        let journal = crate::watch::journal_read();
+        checks::count(checks::Count::Batches);
+        for (i, snap) in snaps.iter().enumerate().take(batch.len()) {
+            let &Snap::Check { from, to, least, exact } = snap else {
+                continue;
+            };
+            if journal.nothing_new_least(from, to, least) {
+                same += 1;
+                checks::count(checks::Count::BatchedLooks);
+                if let Some(notes) = notes {
+                    let start = batch[i].0.start as usize;
+                    batch[i].0.stamp.set(start, from - start, to - start, notes);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+            } else if exact {
+                changed |= 1 << i;
+            } else {
+                alone |= 1 << i;
+            }
+        }
+    }
+    checks::count_n(checks::Count::BatchedAlone, u64::from(alone.count_ones()));
+    while alone != 0 {
+        let i = alone.trailing_zeros() as usize;
+        alone &= alone - 1;
+        let (shadow, from, to) = &batch[i];
+        if shadow.nothing_new(*from, *to - *from) {
+            same += 1;
+        } else {
+            changed |= 1 << i;
+        }
+    }
+    (changed, same)
+}
+
+/// Whether [`send_copied`] finds the copies in the card's memory that a title
+/// buffer copy writes by where they start (`VICTORY_SEND_COPIED_FIND=1`; off
+/// by default; also by `VICTORY_AB`, once named there or set), not by making
+/// every one of them alive and testing its span. Port of
+/// Kemerd/VIctory-NVIDIA-RT `VICTORY_SEND_COPIED_FIND` ("4,029 copies in the
+/// frame of the complaint, of which one or two hold a given destination";
+/// its bench: 34 us a call, about 0.5 ms a frame at 15 copies and 3 ms at
+/// 100). The copies are kept by start from when the switch is read first,
+/// as the first copy in the card's memory is made ([`card_joins`]); if any
+/// was made before (`CARDED_SINCE`), they are all found the old way. The same
+/// copies are found either way.
+fn send_copied_find() -> bool {
+    if !send_find_armed() {
+        return false;
+    }
+    crate::asked!("VICTORY_SEND_COPIED_FIND")
+}
+
+/// Whether the copies in the card's memory are kept by start too (read once:
+/// `VICTORY_SEND_COPIED_FIND` set, or named by `VICTORY_AB`).
+fn send_find_armed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        let named = crate::ab::bit("VICTORY_SEND_COPIED_FIND").is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let named = false;
+        // (Copies made from here on are kept by start; any made earlier is
+        // only in `CARDED`.)
+        let on = named || std::env::var_os("VICTORY_SEND_COPIED_FIND").is_some_and(|v| v != "0");
+        if on {
+            CARDED_SINCE.store(CARDED.lock().unwrap_or_else(|e| e.into_inner()).len(), Ordering::Relaxed);
+        }
+        on
+    })
+}
+
+/// The copies in the card's memory by (start, [`Shadow::id`]), each with its
+/// end ([`send_copied_find`]; two live copies may start at one address), and
+/// the longest ever held: a copy that holds an address starts at most so far
+/// below it. Dead copies are dropped when the table has doubled.
+#[allow(clippy::type_complexity)]
+static CARDED_BY_START: Mutex<(BTreeMap<(usize, u64), (usize, std::sync::Weak<Shadow>)>, usize, usize)> = Mutex::new((BTreeMap::new(), 0, 0));
+
+/// How many copies were in [`CARDED`] when [`send_find_armed`] was first read
+/// (`usize::MAX` before): copies made before then are not in
+/// [`CARDED_BY_START`].
+static CARDED_SINCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Of copies by (start, id) with their ends, those that hold some of `[dst,
+/// end)`, `longest` the longest of them (Kemerd/VIctory-NVIDIA-RT
+/// `overlapping`).
+fn holding<V>(by_start: &BTreeMap<(usize, u64), (usize, V)>, longest: usize, dst: usize, end: usize) -> impl Iterator<Item = &V> {
+    by_start
+        .range((dst.saturating_sub(longest), 0)..(end, 0))
+        .filter(move |&(&(start, _), &(stop, _))| start < end && stop > dst)
+        .map(|(_, (_, v))| v)
+}
+
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let copies = if send_copied_find() && CARDED_SINCE.load(Ordering::Relaxed) == 0 {
+        let end = dst.saturating_add(len);
+        let by = CARDED_BY_START.lock().unwrap_or_else(|e| e.into_inner());
+        let found: Vec<Arc<Shadow>> = holding(&by.0, by.1, dst, end).filter_map(std::sync::Weak::upgrade).collect();
+        drop(by);
+        checks::count(checks::Count::SendFound);
+        checks::count_n(checks::Count::SendCopies, found.len() as u64);
+        found
+    } else {
+        carded_copies()
+    };
+    for shadow in copies {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -806,6 +1120,9 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if joined_in_place() {
+        return joined_here(ranges);
+    }
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
@@ -817,6 +1134,37 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Whether [`joined`] joins in the vector it is given, and sorts only what is
+/// not in order (`VICTORY_BATCH_DECLARED=1`, with the rest of
+/// trustno1-coder/VIctory-NVIDIA pull request 1345, qlfu: "copies in the
+/// card's memory" 11.7-12.6 -> 8.7-11.4 ms a frame, Ryzen 7 5700X, RTX 4070
+/// Ti; off by default; also by `VICTORY_AB`). The same ranges come out.
+fn joined_in_place() -> bool {
+    crate::asked!("VICTORY_BATCH_DECLARED")
+}
+
+/// [`joined`] in place.
+fn joined_here(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
+    if !ranges.is_sorted() {
+        ranges.sort();
+    }
+    let mut out = 0;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[out].1 {
+            ranges[out].1 = ranges[out].1.max(to);
+        } else {
+            out += 1;
+            ranges[out] = (from, to);
+        }
+    }
+    ranges.truncate(out + 1);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -882,7 +1230,7 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_here, joined_piece_runs};
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -961,6 +1309,27 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    /// The join in place (`VICTORY_BATCH_DECLARED`) gives what the join
+    /// always did, sorted input or not.
+    #[test]
+    fn ranges_joined_in_place_are_the_same() {
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for round in 0..5_000 {
+            let mut ranges: Vec<(usize, usize)> = (0..next() % 40).map(|_| (next() % 300, next() % 30)).map(|(a, n)| (a, a + n)).collect();
+            if round % 3 == 0 {
+                ranges.sort();
+            }
+            assert_eq!(joined_here(ranges.clone()), joined(ranges.clone()), "{ranges:?}");
+        }
+        assert_eq!(joined_here(vec![(0, 4), (4, 8), (12, 16), (14, 20)]), [(0, 8), (12, 20)]);
     }
 }
 
@@ -1656,10 +2025,19 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    /// Each job with the number of the call of [`wide`] it belongs to.
+    jobs: Mutex<std::collections::VecDeque<(u64, Job)>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+    /// How many [`Hot`] stand: while one does, an idle helper waits awake
+    /// ([`passes_hot_us`]).
+    hot: std::sync::atomic::AtomicUsize,
+    /// [`crate::host::now_us`] of the last job begun or ended, or of the last
+    /// [`hot`] (with [`passes_hot_us`]).
+    busy_at: AtomicU64,
+    /// Wakes the helpers are to pass on ([`chain`]).
+    owed: std::sync::atomic::AtomicUsize,
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
@@ -1687,9 +2065,276 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the logical
+/// processors, 2 to 6 (4 on the 7700's 16), unless `VICTORY_WIDE_THREADS`
+/// says: a number (1 to 32), or `auto38` for three eighths of them, 2 to 8
+/// (6 on 16), as upstream has it now (trustno1-coder/VIctory-NVIDIA 64d4931:
+/// with 8 on its PC the opening's cutscenes had 13 seconds of 256 at 40 ms a
+/// frame or more in place of 28, and a stretch that streams a scene in 38.9
+/// ms a frame in place of 41.6; gameplay not measured). Unset, with
+/// `VICTORY_SIZE_FROM_PC`: half the physical cores, 1 to 12 (`host::pc`,
+/// after stellarr-studio/kelvaroq's launcher). Read once: the
+/// threads are made once, so `VICTORY_AB` cannot change it.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok();
+        // Unset, with `VICTORY_SIZE_FROM_PC`: half the physical cores (`host::pc`).
+        let from_pc = if asked.is_none() { crate::host::pc::wide_threads() } else { None };
+        let n = from_pc.unwrap_or_else(|| threads_of(asked.as_deref(), std::thread::available_parallelism().ok().map(|n| n.get())));
+        if asked.is_some() {
+            tracing::info!(n, asked, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        n
+    })
+}
+
+/// [`wide_threads`] for the variable's text `asked`, with `logical` logical
+/// processors (`None`: not known).
+fn threads_of(asked: Option<&str>, logical: Option<usize>) -> usize {
+    let quarter = || logical.map_or(4, |n| n / 4).clamp(2, 6);
+    match asked.map(str::trim) {
+        Some("auto38") => logical.map_or(4, |n| n * 3 / 8).clamp(2, 8),
+        Some(n) => n.parse::<usize>().map_or_else(|_| quarter(), |n| n.clamp(1, 32)),
+        None => quarter(),
+    }
+}
+
+/// `VICTORY_PASSES_HOT` microseconds (0, the default: off; with `VICTORY_AB`
+/// naming it, 200 or the variable's value, and 0): while a submission is
+/// prepared ([`hot`], from the start of its asking to its end) the helpers
+/// are woken at its start, and an idle one waits awake for the next job, up
+/// to this long after the last job or the start, instead of sleeping, and
+/// gives way to other threads of its processor now and then (`yield_now`).
+/// A call of [`wide`] then finds them awake, and their waking overlaps the
+/// submission's asking. Only when the helpers start changes, not what they
+/// do. Between submissions they sleep as before.
+///
+/// Upstream trustno1-coder/VIctory-NVIDIA `VICTORY_PASSES_HOT` (shadow.rs
+/// `passes_hot_us`, `hot`; off there too). Measured there with `1` (RTX 4090,
+/// Ryzen 9 7950X3D, the walking route of the first boat mission at the 30
+/// fps cap): the longest frame walking 525 -> 145 ms, 29.1 -> 29.3 fps. In
+/// its `pass_overhead` bench 2000 cut a call's cost beyond its work from 18
+/// to 3 us on an idle machine, but with more threads busy than processors
+/// (40 on 32) it grew from 28 to 119 us: spinning helpers take processors
+/// the submitting thread and the title need. The title keeps some 8.5 of
+/// the 7700's cores busy.
+fn passes_hot_us() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    let most = match crate::ab::pick("VICTORY_PASSES_HOT") {
+        Some(true) if most == 0 => 200,
+        Some(true) => most,
+        Some(false) => 0,
+        None => most,
+    };
+    most
+}
+
+/// While held, the helpers of [`wide`] are kept awake ([`passes_hot_us`]).
+pub(crate) struct Hot(bool);
+
+/// Keeps the helpers awake for a while ([`passes_hot_us`]): taken where a
+/// submission's preparing begins, dropped where it ends.
+pub(crate) fn hot() -> Hot {
+    if passes_hot_us() == 0 {
+        return Hot(false);
+    }
+    let workers = workers();
+    workers.busy_at.store(crate::host::now_us(), Ordering::Relaxed);
+    if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
+        // Woken now, they are awake when the first call comes.
+        let _queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.more.notify_all();
+        #[cfg(feature = "diagnostics")]
+        HELPERS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    Hot(true)
+}
+
+impl Drop for Hot {
+    fn drop(&mut self) {
+        if self.0 {
+            workers().hot.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// With [`hot`]: whether an idle helper is to stay awake.
+fn stay_awake(workers: &Workers) -> bool {
+    let most = passes_hot_us();
+    most != 0
+        && workers.hot.load(Ordering::Acquire) > 0
+        && crate::host::now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
+}
+
+/// Whether the caller of [`wide`] wakes one helper and each helper woken
+/// wakes the next while jobs are left, instead of the caller making a wake
+/// call for each helper (`VICTORY_WIDE_CHAIN=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// A wake of a sleeping helper is a system call on the waking thread: up to
+/// four of them on the submitting thread at each of some 64 calls a frame;
+/// chained, one, and the others are made by helpers, each as it starts its
+/// job (wakes were 2.4% of the submitting thread's samples in upstream
+/// trustno1-coder 8c1fa5d's profile y-prof60, before it woke only as many as
+/// there are jobs; research `docs/cpu-research/03-blueyes-4gb.md` item 6).
+/// What a helper does is the same; the last helpers start a wake later.
+fn chain() -> bool {
+    crate::asked!("VICTORY_WIDE_CHAIN")
+}
+
+/// Whether a helper of [`wide_each`] that finds itself on the other half of
+/// the core its caller runs on takes no more items (`VICTORY_HELPER_OFF_SIBLING=1`;
+/// off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs). The caller does what is left. Two threads of one core share its
+/// caches and load ports: a helper copying memory beside the submitting
+/// thread slows it down, which the join then waits for. Where the caller
+/// runs is looked at when the call begins (it moves among the title's
+/// processors), where the helper runs before each item. Research
+/// `docs/cpu-research/11-thread-pools.md` section 5; not measured anywhere.
+fn off_sibling() -> bool {
+    crate::asked!("VICTORY_HELPER_OFF_SIBLING")
+}
+
+/// Since the last frame line: helpers woken at a submission's start
+/// ([`hot`]), wakes passed on by helpers ([`chain`]), items left to the
+/// caller by a helper on its core's other half ([`off_sibling`]).
+#[cfg(feature = "diagnostics")]
+static HELPERS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`HELPERS`], taken, with what the switches are now: helpers kept,
+/// [`passes_hot_us`], [`chain`], [`off_sibling`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn helper_stats() -> ([u64; 3], usize, u64, bool, bool) {
+    ([0, 1, 2].map(|i| HELPERS[i].swap(0, Ordering::Relaxed)), wide_threads(), passes_hot_us(), chain(), off_sibling())
+}
+
+/// Whether a caller of [`wide`] that has run out of work takes only its own
+/// call's jobs from the queue (`VICTORY_WIDE_OWN`, on; `0`: any job, as
+/// before).
+///
+/// The queue is the relay thread's too (its compares of what shaders wrote,
+/// `find_all`, and its merges), and a submission's refreshes call [`wide`]
+/// again inside a job (`take_all`'s pieces). A submitting thread that took any
+/// job ran the relay's copy-back work in the middle of its own preparing, and
+/// an inner call could run an outer call's long job before it returned
+/// (Victory-Blueyes caada68: a caller runs its own jobs only; research
+/// 2026-11-28, `docs/cpu-research.md`). The helpers still take every job.
+fn own_only() -> bool {
+    crate::toggled!("VICTORY_WIDE_OWN")
+}
+
+/// How long a caller of [`wide`] waits awake for the last of its jobs before
+/// it sleeps: `VICTORY_WIDE_WAIT_SPIN` microseconds (0, the default: it sleeps
+/// at once; with `VICTORY_AB` naming it, 50 or the variable's value, and 0).
+///
+/// Only the caller waits so, and on a counter of its own: the older
+/// `VICTORY_WIDE_SPIN` also keeps the helpers awake, and the caller polled
+/// the lock every finishing job takes (El1xr 65acbc8a: a caller's wait of 50
+/// microseconds, +1.4 fps there). A sleeping caller is woken in 50
+/// microseconds and more, some 64 times a frame.
+fn wait_spin() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_WAIT_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    let most = match crate::ab::pick("VICTORY_WIDE_WAIT_SPIN") {
+        Some(true) if most == 0 => 50,
+        Some(true) => most,
+        Some(false) => 0,
+        None => most,
+    };
+    most
+}
+
+/// For [`wide_each`]: `VICTORY_WIDE_PROBE_US` microseconds (0, the default:
+/// not at all; with `VICTORY_AB` naming it, 100 or the variable's value, and
+/// 0) of the items the caller does alone before it wakes any helper; if they
+/// are all done by then, no helper is woken and nothing is waited for.
+///
+/// A submission's refreshes are some 64 calls a frame; most hold a few items
+/// known to copy nothing, and each call paid the helpers' wake and the join
+/// (Kemerd/VIctory-NVIDIA-RT `VICTORY_REFRESH_PROBE_US`: 38-40 flushes a frame
+/// at 0.27 ms each, the cost the wake and join, not the memory).
+fn probe_us() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_PROBE_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    let most = match crate::ab::pick("VICTORY_WIDE_PROBE_US") {
+        Some(true) if most == 0 => 100,
+        Some(true) => most,
+        Some(false) => 0,
+        None => most,
+    };
+    most
+}
+
+/// Whether [`wide_each`]'s caller takes its items from the back while the
+/// helpers take theirs from the front (`VICTORY_WIDE_TWO_ENDS=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// The callers put their longest items first (the textures of a refresh,
+/// largest first): the caller took the first, the longest, and the join
+/// waited for it while the helpers had finished the short ones
+/// (ReZOnGithub/VIctory-lap 6a3fef39, `VICTORY_WIDE_TWO_ENDS`).
+fn two_ends() -> bool {
+    crate::asked!("VICTORY_WIDE_TWO_ENDS")
+}
+
+/// Since the last frame-rate line, of the calls of [`wide`] made by a thread
+/// that counts them ([`Counted`], the submitting thread while it prepares):
+/// calls, nanoseconds waited for helpers after the caller had nothing left to
+/// do, the longest such wait in microseconds, waits over 100 microseconds,
+/// other callers' jobs the caller ran, calls of [`wide_each`] done by the
+/// caller alone ([`probe_us`]).
+#[cfg(feature = "diagnostics")]
+static WAITS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+thread_local! {
+    /// Whether this thread's calls of [`wide`] count in [`WAITS`].
+    static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the calling thread's waits for helpers count on the frame
+/// line ([`waits`]).
+pub(crate) struct Counted(bool);
+
+impl Counted {
+    pub(crate) fn here() -> Counted {
+        Counted(COUNTED.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        COUNTED.with(|c| c.set(self.0));
+    }
+}
+
+/// [`WAITS`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn waits() -> [u64; 6] {
+    [0, 1, 2, 3, 4, 5].map(|i| WAITS[i].swap(0, Ordering::Relaxed))
+}
+
+/// What the switches of [`wide`] are now, for the frame line: callers run
+/// their own jobs only, the caller from the back, the probe and the caller's
+/// spin in microseconds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn wide_settings() -> (bool, bool, u64, u64) {
+    (own_only(), two_ends(), probe_us(), wait_spin())
+}
+
+#[cfg(feature = "diagnostics")]
+fn counted(i: usize, n: u64) {
+    if COUNTED.with(std::cell::Cell::get) {
+        if i == 2 {
+            WAITS[2].fetch_max(n, Ordering::Relaxed);
+        } else {
+            WAITS[i].fetch_add(n, Ordering::Relaxed);
+        }
+    }
 }
 
 fn workers() -> &'static Workers {
@@ -1699,6 +2344,9 @@ fn workers() -> &'static Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        hot: std::sync::atomic::AtomicUsize::new(0),
+        busy_at: AtomicU64::new(0),
+        owed: std::sync::atomic::AtomicUsize::new(0),
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -1706,26 +2354,186 @@ fn workers() -> &'static Workers {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let job = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        // While a submission is prepared: awake until work
+                        // comes ([`passes_hot_us`]).
+                        let mut turns = 0u32;
+                        while workers.there.load(Ordering::Acquire) == 0 && stay_awake(workers) {
+                            for _ in 0..32 {
+                                std::hint::spin_loop();
+                            }
+                            turns = turns.wrapping_add(1);
+                            if turns.is_multiple_of(16) {
+                                std::thread::yield_now();
+                            }
+                        }
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
+                            if let Some((_, job)) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
+                                break 'found job;
+                            }
+                            if stay_awake(workers) {
+                                // (The lock let go: round again, awake.)
+                                break;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    // The next helper woken while jobs are left ([`chain`]).
+                    if workers.owed.load(Ordering::Relaxed) > 0 {
+                        if workers.there.load(Ordering::Acquire) == 0 {
+                            workers.owed.store(0, Ordering::Relaxed);
+                        } else if workers.owed.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                            workers.more.notify_one();
+                            #[cfg(feature = "diagnostics")]
+                            HELPERS[1].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    // (`VICTORY_HELPER_PRIORITY` and `VICTORY_HELPER_CPUS`
+                    // may change while the title runs: they are seen to
+                    // before each job.)
+                    crate::cores::helper_priority_now();
+                    crate::cores::helper_place_now(i);
+                    let hot = passes_hot_us() > 0;
+                    if hot {
+                        workers.busy_at.store(crate::host::now_us(), Ordering::Relaxed);
+                    }
                     let _working = crate::timeline::span("a job for another thread");
                     job();
+                    if hot {
+                        workers.busy_at.store(crate::host::now_us(), Ordering::Relaxed);
+                    }
                 }
             });
         }
     });
     workers
+}
+
+/// The jobs of one call of [`wide`] not done yet, and the word that they are.
+struct Left {
+    n: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl Left {
+    /// One job is done.
+    fn one(&self) {
+        if self.n.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Under the lock: the caller looks at the count under it before
+            // it sleeps, so the word cannot come between the two.
+            let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+}
+
+/// A call of [`wide`] whose jobs are on the queue ([`Spread::start`]); its
+/// caller may do other work before [`Spread::finish`].
+struct Spread {
+    call: u64,
+    left: Arc<Left>,
+}
+
+impl Spread {
+    /// Queues `jobs` (two or more) and wakes helpers for them: one for each
+    /// job beyond the `caller_takes` the caller does itself, at most all of
+    /// them. All were woken for every call (4 for 2 jobs), and those that
+    /// found nothing went back to sleep; a helper busy meanwhile looks at the
+    /// queue before it sleeps again, and the caller takes what nobody took.
+    fn start(jobs: Vec<Job>, caller_takes: usize) -> Spread {
+        static CALLS: AtomicU64 = AtomicU64::new(1);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        let workers = workers();
+        let wake = jobs.len().saturating_sub(caller_takes).min(wide_threads());
+        let left = Arc::new(Left {
+            n: std::sync::atomic::AtomicUsize::new(jobs.len()),
+            lock: Mutex::new(()),
+            done: std::sync::Condvar::new(),
+        });
+        {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for job in jobs {
+                let left = left.clone();
+                workers.there.fetch_add(1, Ordering::AcqRel);
+                queue.push_back((
+                    call,
+                    Box::new(move || {
+                        job();
+                        left.one();
+                    }),
+                ));
+            }
+        }
+        if wake > 1 && chain() {
+            // One now; each helper that takes a job wakes the next.
+            workers.owed.fetch_add(wake - 1, Ordering::AcqRel);
+            workers.more.notify_one();
+        } else if wake >= wide_threads() {
+            workers.more.notify_all();
+        } else {
+            (0..wake).for_each(|_| workers.more.notify_one());
+        }
+        Spread { call, left }
+    }
+
+    /// Runs the call's jobs no helper has taken (with [`own_only`] off, any
+    /// job), then waits for the rest.
+    fn finish(self) {
+        let workers = workers();
+        let own = own_only();
+        loop {
+            let job = {
+                let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let at = if own { queue.iter().position(|(call, _)| *call == self.call) } else { (!queue.is_empty()).then_some(0) };
+                at.and_then(|at| queue.remove(at))
+            };
+            match job {
+                Some((_call, job)) => {
+                    workers.there.fetch_sub(1, Ordering::AcqRel);
+                    #[cfg(feature = "diagnostics")]
+                    if _call != self.call {
+                        counted(4, 1);
+                    }
+                    job()
+                }
+                None => break,
+            }
+        }
+        if self.left.n.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let most = wait_spin();
+        if most > 0 {
+            let spun = std::time::Instant::now();
+            while self.left.n.load(Ordering::Acquire) > 0 && (spun.elapsed().as_micros() as u64) < most {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        // The older spin, which keeps the helpers awake too.
+        spin(|| self.left.n.load(Ordering::Acquire) == 0);
+        let mut held = self.left.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.left.n.load(Ordering::Acquire) > 0 {
+            held = self.left.done.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(held);
+        #[cfg(feature = "diagnostics")]
+        {
+            let waited = began.elapsed().as_nanos() as u64;
+            counted(1, waited);
+            counted(2, waited / 1000);
+            counted(3, u64::from(waited > 100_000));
+        }
+    }
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
@@ -1737,50 +2545,10 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    // Helpers woken: one for each job beyond the one this thread takes
-    // first, at most all of them. All were woken for every call (4 for 2
-    // jobs), and those that found nothing went back to sleep; a helper busy
-    // meanwhile looks at the queue before it sleeps again, and this thread
-    // takes what nobody took.
-    let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
-    {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
-            let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
-        }
-    }
-    if wake >= wide_threads() {
-        workers.more.notify_all();
-    } else {
-        (0..wake).for_each(|_| workers.more.notify_one());
-    }
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
-            }
-            None => break,
-        }
-    }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
+    #[cfg(feature = "diagnostics")]
+    counted(0, 1);
+    Spread::start(jobs, 1).finish();
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -1792,25 +2560,244 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+/// Callers put their longest items first ([`two_ends`]).
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
+    // The next item from the front, or from the back, of those not taken
+    // yet: [front, end) as end << 32 | front.
+    fn take(ends: &AtomicU64, back: bool) -> Option<usize> {
+        let mut now = ends.load(Ordering::Relaxed);
+        loop {
+            let (front, end) = (now & 0xffff_ffff, now >> 32);
+            if front >= end {
+                return None;
+            }
+            let (next, i) = if back { ((end - 1) << 32 | front, end - 1) } else { (end << 32 | (front + 1), front) };
+            match ends.compare_exchange_weak(now, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(i as usize),
+                Err(seen) => now = seen,
+            }
+        }
+    }
     let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
+    if threads < 2 {
+        (0..n).for_each(work);
+        return;
+    }
+    let ends = Arc::new(AtomicU64::new((n as u64) << 32));
+    let work = Arc::new(work);
+    // The caller alone first, for a little while ([`probe_us`]).
+    let probe = probe_us();
+    if probe > 0 {
+        let began = std::time::Instant::now();
+        while (began.elapsed().as_micros() as u64) < probe {
+            match take(&ends, false) {
+                Some(i) => work(i),
+                None => {
+                    #[cfg(feature = "diagnostics")]
+                    counted(5, 1);
+                    return;
+                }
+            }
+        }
+    }
+    let _wide = crate::timeline::span("work spread over threads");
+    #[cfg(feature = "diagnostics")]
+    counted(0, 1);
+    let back = two_ends();
+    let helpers = if back { threads - 1 } else { threads };
+    // The caller's core, which a helper keeps off ([`off_sibling`]; none:
+    // `u32::MAX`). A loop job the caller runs itself never stops so.
+    let apart = off_sibling();
+    let caller = if apart { crate::cores::core_now() } else { u32::MAX };
+    let callers = std::thread::current().id();
+    let jobs = (0..helpers)
         .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
+            let (ends, work) = (ends.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    if caller != u32::MAX && std::thread::current().id() != callers && crate::cores::core_now() == caller {
+                        #[cfg(feature = "diagnostics")]
+                        HELPERS[2].fetch_add(1, Ordering::Relaxed);
                         break;
                     }
+                    let Some(i) = take(&ends, false) else {
+                        break;
+                    };
                     work(i);
                 }
             }) as Job
         })
         .collect();
-    wide(jobs);
+    if !back {
+        Spread::start(jobs, 1).finish();
+    } else {
+        let spread = Spread::start(jobs, 0);
+        while let Some(i) = take(&ends, true) {
+            work(i);
+        }
+        spread.finish();
+    }
+    // What helpers on the caller's core left ([`off_sibling`]), if every
+    // loop job was taken by one: done here.
+    if apart {
+        while let Some(i) = take(&ends, false) {
+            work(i);
+        }
+    }
+}
+
+/// A call of [`wide_each`] begun and not waited for ([`wide_each_begun`]):
+/// its items are on the helpers' queue and the caller goes on with other
+/// work. [`Begun::finish`] (or dropping it) does the items no helper has
+/// taken and waits for the rest; until then nothing the items write may be
+/// read, nor anything they read written.
+///
+/// `wide_each` forks and joins: some 64 flushes of refreshes a frame each
+/// woke the helpers and waited for the last item, the longest deciding
+/// (Victory-Blueyes fm14: 7.6 ms a frame of such waiting). RPCS3's DMA
+/// offload thread takes copies off the thread that records and is waited for
+/// once, before the submit (`rsx::dma_manager::sync`, VKGSRender.cpp
+/// `close_and_submit_command_buffer`); research 2026-11-28,
+/// `docs/cpu-research/16-emulator-mirrors.md` design 1.
+///
+/// An item may spread work of its own ([`wide_each`] inside it: `take_all`'s
+/// pieces, a texture's bands with `VICTORY_TEXTURE_PIECES`), on a helper or on
+/// the thread that finishes: that inner call is joined as always, and with
+/// [`own_only`] its caller takes only that call's jobs, never another item
+/// of this one (the texture bands need that, and are off without it).
+pub(crate) struct Begun {
+    spread: Option<Spread>,
+    ends: Arc<AtomicU64>,
+    work: Arc<dyn Fn(usize) + Send + Sync>,
+}
+
+/// [`wide_each`], begun: every item to the helpers (the caller is not
+/// there to take any until [`Begun::finish`]), nothing waited for. With
+/// [`two_ends`] the caller takes its items from the back when it finishes.
+/// No probe ([`probe_us`]): the point is that the caller goes on.
+pub(crate) fn wide_each_begun(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Begun {
+    let ends = Arc::new(AtomicU64::new((n as u64) << 32));
+    let work: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(work);
+    if n == 0 {
+        return Begun { spread: None, ends, work };
+    }
+    #[cfg(feature = "diagnostics")]
+    counted(0, 1);
+    let jobs = (0..wide_threads().min(n))
+        .map(|_| {
+            let (ends, work) = (ends.clone(), work.clone());
+            Box::new(move || {
+                while let Some(i) = next_item(&ends, false) {
+                    work(i);
+                }
+            }) as Job
+        })
+        .collect();
+    Begun { spread: Some(Spread::start(jobs, 0)), ends, work }
+}
+
+/// [`wide_each`]'s next item from the front, or from the back, of those not
+/// taken yet: [front, end) as end << 32 | front.
+fn next_item(ends: &AtomicU64, back: bool) -> Option<usize> {
+    let mut now = ends.load(Ordering::Relaxed);
+    loop {
+        let (front, end) = (now & 0xffff_ffff, now >> 32);
+        if front >= end {
+            return None;
+        }
+        let (next, i) = if back { ((end - 1) << 32 | front, end - 1) } else { (end << 32 | (front + 1), front) };
+        match ends.compare_exchange_weak(now, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(i as usize),
+            Err(seen) => now = seen,
+        }
+    }
+}
+
+impl Begun {
+    /// Whether every item is done already (nothing would be waited for).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn done(&self) -> bool {
+        self.spread.as_ref().is_none_or(|s| s.left.n.load(Ordering::Acquire) == 0)
+    }
+
+    /// The items no helper has taken, here, and then the wait for the rest.
+    pub(crate) fn finish(mut self) {
+        self.join();
+    }
+
+    fn join(&mut self) {
+        let Some(spread) = self.spread.take() else {
+            return;
+        };
+        let _waiting = crate::timeline::span("work handed to threads, waited for");
+        let back = two_ends();
+        while let Some(i) = next_item(&self.ends, back) {
+            (self.work)(i);
+        }
+        spread.finish();
+    }
+}
+
+impl Drop for Begun {
+    /// Never left running: whoever drops it waits as [`Begun::finish`] does.
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+#[cfg(test)]
+mod begun_tests {
+    use super::{wide_each, wide_each_begun};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A begun call's items are each done once, whatever spread work the
+    /// caller does meanwhile; finishing or dropping it waits for all; two
+    /// stand at once, from several callers, with calls nested in items.
+    #[test]
+    fn begun_items_are_done_once_and_waited_for() {
+        let callers: Vec<_> = (0..3)
+            .map(|c| {
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        let n = [0, 1, 2, 3, 17, 300][(round + c) % 6];
+                        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..2 * n).map(|_| AtomicUsize::new(0)).collect());
+                        let (a, b) = (seen.clone(), seen.clone());
+                        let first = wide_each_begun(n, move |i| {
+                            if i % 5 == 0 {
+                                let a = a.clone();
+                                wide_each(3, move |k| {
+                                    if k == 0 {
+                                        a[i].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                });
+                            } else {
+                                a[i].fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                        let other = Arc::new(AtomicUsize::new(0));
+                        let o = other.clone();
+                        wide_each(40, move |_| {
+                            o.fetch_add(1, Ordering::Relaxed);
+                        });
+                        assert_eq!(other.load(Ordering::Relaxed), 40);
+                        let second = wide_each_begun(n, move |i| {
+                            b[n + i].fetch_add(1, Ordering::Relaxed);
+                        });
+                        if round % 2 == 0 {
+                            second.finish();
+                            first.finish();
+                        } else {
+                            drop(first);
+                            drop(second);
+                        }
+                        assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == 1), "caller {c}, {n} items");
+                    }
+                })
+            })
+            .collect();
+        callers.into_iter().for_each(|c| c.join().unwrap());
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -1834,36 +2821,65 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut group: Vec<(usize, usize, usize)> = Vec::new();
-    let mut bytes = 0;
-    let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if !group.is_empty() {
-            jobs.push(Box::new(move || {
+    copy_jobs_with(copies, false)
+}
+
+/// [`copy_jobs`]; `streamed`: by [`crate::safecopy::stream_copy`], each
+/// piece of work with its own fence at the end ([`job_groups`]).
+fn copy_jobs_with(copies: Vec<(usize, usize, usize)>, streamed: bool) -> Vec<Job> {
+    job_groups(copies, streamed)
+        .into_iter()
+        .map(|group| -> Job {
+            Box::new(move || {
                 for (src, dst, len) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    unsafe {
+                        if streamed {
+                            crate::safecopy::stream_copy(dst as *mut u8, src as *const u8, len);
+                        } else {
+                            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
+                        }
+                    }
                 }
-            }));
-        }
-    };
+                if streamed {
+                    crate::safecopy::stream_fence();
+                }
+            })
+        })
+        .collect()
+}
+
+/// The copies of each piece of work of [`copy_jobs_with`]: long ones cut,
+/// short ones together; `streamed`: a long one cut where its destination is
+/// on a line of 64 bytes, and the piece of work ends there, so that no two
+/// threads write parts of one line of write-combined memory there.
+fn job_groups(copies: Vec<(usize, usize, usize)>, streamed: bool) -> Vec<Vec<(usize, usize, usize)>> {
+    let mut groups = Vec::new();
+    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+    let mut bytes = 0;
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let mut n = (WIDE_JOB - bytes).min(len - at);
+            let cut = streamed && n < len - at;
+            if cut {
+                let (from, end) = (dst + at, dst + at + n);
+                n = if end & !63 > from { (end & !63) - from } else { (end.next_multiple_of(64) - from).min(len - at) };
+            }
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+            if bytes >= WIDE_JOB || cut {
+                groups.push(std::mem::take(&mut group));
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    jobs
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    groups
 }
 
 /// With [`wide_back`]: for each of `work` (a copy not in the card's memory
@@ -2002,9 +3018,56 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_with, find_pieces, job_groups, threads_of, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `VICTORY_WIDE_THREADS`: a number, `auto38`, or a quarter as before.
+    #[test]
+    fn the_helpers_are_as_many_as_asked() {
+        assert_eq!(threads_of(None, Some(16)), 4);
+        assert_eq!(threads_of(None, Some(24)), 6);
+        assert_eq!(threads_of(None, None), 4);
+        assert_eq!(threads_of(Some("auto38"), Some(16)), 6);
+        assert_eq!(threads_of(Some(" auto38 "), Some(32)), 8);
+        assert_eq!(threads_of(Some("auto38"), Some(4)), 2);
+        assert_eq!(threads_of(Some("5"), Some(16)), 5);
+        assert_eq!(threads_of(Some("0"), Some(16)), 1);
+        assert_eq!(threads_of(Some("99"), Some(16)), 32);
+        assert_eq!(threads_of(Some("x"), Some(16)), 4);
+    }
+
+    /// `wide_each` calls every number under `n` exactly once, also when its
+    /// items call it again (a refresh's pieces do), and from several callers
+    /// at a time (the submitting thread and the relay share the helpers).
+    #[test]
+    fn each_number_is_done_once_nested_and_side_by_side() {
+        let callers: Vec<_> = (0..3)
+            .map(|c| {
+                std::thread::spawn(move || {
+                    for n in [0usize, 1, 2, 3, 17, 1000] {
+                        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..n * 4).map(|_| AtomicUsize::new(0)).collect());
+                        let all = seen.clone();
+                        wide_each(n, move |i| {
+                            // Every third item spreads four pieces of its own.
+                            if (i + c) % 3 == 0 {
+                                let inner = all.clone();
+                                wide_each(4, move |k| {
+                                    inner[i * 4 + k].fetch_add(1, Ordering::Relaxed);
+                                });
+                            } else {
+                                (0..4).for_each(|k| {
+                                    all[i * 4 + k].fetch_add(1, Ordering::Relaxed);
+                                });
+                            }
+                        });
+                        assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == 1), "{n} items, caller {c}");
+                    }
+                })
+            })
+            .collect();
+        callers.into_iter().for_each(|c| c.join().unwrap());
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -2040,6 +3103,29 @@ mod wide_tests {
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
+    }
+
+    /// Streamed, too, and each long copy is cut where its destination is on
+    /// a line of 64 bytes (no two threads write one line).
+    #[test]
+    fn streamed_copies_cut_into_jobs_copy_the_same_bytes() {
+        let len = 3 * WIDE_JOB + 12345;
+        let src: Vec<u8> = (0..len).map(|i| (i * 31 + i / 977) as u8).collect();
+        let mut dst = vec![0u8; len + 128];
+        let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+        let d = d + (d.wrapping_neg() & 63) + 5;
+        let cuts = [0, 1, 1, 4096, 70_000, WIDE_JOB + 3, 2 * WIDE_JOB + 3, 2 * WIDE_JOB + 9, len];
+        let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
+        for group in job_groups(copies.clone(), true) {
+            let (_, dst, n) = group[group.len() - 1];
+            let whole = copies.iter().any(|c| c.1 + c.2 == dst + n);
+            assert!(whole || (dst + n) % 64 == 0, "a cut off the line");
+        }
+        let jobs = copy_jobs_with(copies, true);
+        assert!(jobs.len() >= 3);
+        wide(jobs);
+        let at = d - dst.as_ptr() as usize;
+        assert!(src[..] == dst[at..at + len]);
     }
 
     /// The pieces found on several threads are the ones a walk piece by
@@ -2141,6 +3227,10 @@ fn back_piece(
     if differs == 0 {
         return None;
     }
+    if masked_runs() {
+        crate::runs::nonzero_into(mask, runs);
+        return Some((first, n));
+    }
     let mut i = 0;
     while i < n {
         while i < n && mask[i] == 0 {
@@ -2189,6 +3279,9 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    if masked_runs() {
+        return crate::runs::changed(now, was);
+    }
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -2214,6 +3307,17 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         runs.push((first, i - first));
     }
     runs
+}
+
+/// Whether [`changed_runs`] and [`back_piece`]'s runs are found 64 bytes at
+/// a time as one mask of the bytes that differ (`crate::runs`;
+/// `VICTORY_CHANGED_RUNS=1`, off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs). The same runs either way (the test in
+/// `crate::runs`); off, each differing run is walked byte by byte.
+/// RipcuBAN/victory-fork `VICTORY_CHANGED_RUNS`: 3.8 ms less work a frame
+/// on the submitting thread at equal draws.
+fn masked_runs() -> bool {
+    crate::asked!("VICTORY_CHANGED_RUNS")
 }
 
 /// The kernel's page.
@@ -2395,6 +3499,8 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // (`VICTORY_ASK_SHARED`: a floor where it lies once the bytes are in.)
+    let _floor = crate::watch::we_write(at, title.len());
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
@@ -2730,8 +3836,11 @@ impl Drop for Shadow {
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        let rebar = !self.bar.is_null();
         if let Some(card) = &mut self.card {
-            if window {
+            if rebar {
+                rebar::BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3009,7 +4118,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
-        let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let copied = s.copied_look();
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
@@ -3059,6 +4168,7 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
+                    && !s.left_on_card.load(Ordering::Relaxed)
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
@@ -3117,7 +4227,57 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Whether looks at a copy's page stamps (`Shadow::copied`) that change
+/// nothing take its lock shared (`VICTORY_COPIED_SHARED=1`; off by default;
+/// also by `VICTORY_AB`): the clean checks (`Shadow::nothing_new`), the
+/// stale-page looks under shaders' writes, and two diagnostics. Changes take
+/// it exclusive either way; off, the looks do too, as when it was a mutex.
+///
+/// No change runs beside a shared look, so every answer is the same.
+/// `ranged`, locked inside `copied`'s lock, is changed only under the
+/// exclusive one (`Shadow::copy_stale`), so a shared look that then locks it
+/// sees the pair as one change left it. The gain is only where looks at the
+/// same copy meet: the pieces of one copy taken side by side, and helpers'
+/// clean checks of the same copy. Our flush spans are one per copy, so it is
+/// likely smaller here than El1xr's.
+///
+/// Ported from kylepelham/El1xr 604d12128d00 (`VICTORY_COPIED_SHARED`,
+/// `shadow_copied_shared.rs`). El1xr measured batch_flush -0.6 ms and prep
+/// -0.55 ms a frame (batch 5J, RTX 5090 / Ryzen 9 9950X3D), where clean
+/// checks were 8,835 calls and 17 ms a frame over all threads, the plans
+/// waiting on the lock 1 ms of their 2.5 (5g).
+fn copied_shared() -> bool {
+    crate::asked!("VICTORY_COPIED_SHARED")
+}
+
+/// A look at a copy's page stamps ([`Shadow::copied_look`]).
+enum CopiedLook<'a> {
+    Shared(std::sync::RwLockReadGuard<'a, Vec<u64>>),
+    Alone(std::sync::RwLockWriteGuard<'a, Vec<u64>>),
+}
+
+impl std::ops::Deref for CopiedLook<'_> {
+    type Target = Vec<u64>;
+
+    fn deref(&self) -> &Vec<u64> {
+        match self {
+            CopiedLook::Shared(held) => held,
+            CopiedLook::Alone(held) => held,
+        }
+    }
+}
+
 impl Shadow {
+    /// `copied`, to look at and not change: shared with [`copied_shared`],
+    /// else exclusive.
+    fn copied_look(&self) -> CopiedLook<'_> {
+        if copied_shared() {
+            CopiedLook::Shared(self.copied.read().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            CopiedLook::Alone(self.copied.write().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -3212,7 +4372,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
+            copied: RwLock::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -3225,6 +4385,8 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            left_on_card: Default::default(),
+            wc: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -3233,7 +4395,10 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            bar: std::ptr::null_mut(),
             place: None,
+            stamp: Default::default(),
+            merge: None,
         }
     }
 
@@ -3263,7 +4428,31 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
+        if self.mapped {
+            let n = rebar::MAPPED_WRITTEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    start = format_args!("{:#x}", self.start),
+                    len = self.len,
+                    so_far = n,
+                    "a shader is declared to write a window in card memory the CPU maps (VICTORY_WINDOWS_BAR_MB): its snapshot and \
+                     copy-back read that memory, slowly (VICTORY_REBAR_WINDOWS gives such windows a side in the PC's memory)"
+                );
+            }
+        }
         let len = len.min(self.left(address));
+        // Big ranges of write-combined title memory, which the title's CPU
+        // does not read (`VICTORY_WC_NO_BACK`, `crate::wc`): what shaders
+        // write stays on the card, with no snapshot, compare, fetch or
+        // merge. Only while the memory is watched: a copy whose memory is
+        // not is copied whole at every refresh, over what they wrote.
+        if self.card.is_some()
+            && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            && crate::wc::left_on_card(&self.wc, self.start, self.len, address, len)
+        {
+            self.left_on_card.store(true, Ordering::Relaxed);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -3278,6 +4467,11 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
             return;
+        }
+        // (Ranges shaders pick are declared here alone, `crate::picked`: a
+        // copy whose card side the CPU writes, [`rebar`], is told too.)
+        if !self.bar.is_null() {
+            self.written.store(true, Ordering::Relaxed);
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -3710,7 +4904,7 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let copied = self.copied_look();
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
             Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
             None => true,
@@ -3772,11 +4966,14 @@ impl Shadow {
                 return true;
             };
             let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let copied = self.copied_look();
                 stale_pages_in(base, &copied, a, e, &written)
             };
             if stale.is_empty() {
                 continue;
+            }
+            if self.card.is_some() {
+                crate::host::sends_copied();
             }
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
@@ -3785,7 +4982,9 @@ impl Shadow {
             // puts what the card wrote into title memory and into the
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
-            // bytes for the title's.
+            // bytes for the title's. (First, of a copy merged on the card,
+            // the passes in the air given a word of it: `crate::host::merge`.)
+            crate::host::merge::copy_writing(self, a - start, e - start);
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             let held = if self.card.is_some() {
@@ -3808,6 +5007,7 @@ impl Shadow {
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
                 if lo < hi && !over.load(Ordering::Relaxed) {
+                    self.card_fused_drop(lo - start, hi - start);
                     // SAFETY: the reference holds the copy's bytes at the
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
@@ -3846,7 +5046,7 @@ impl Shadow {
             drop(before);
             drop(merging);
             {
-                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
                 for page in taken {
                     if let Some(at) = copied.get_mut(page - base) {
                         *at = now;
@@ -3889,6 +5089,24 @@ impl Shadow {
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            if self.card.is_some() && crate::host::words_under() && relay() && crate::masked::on() && at.is_multiple_of(4) && n.is_multiple_of(4) {
+                // The words that differ, by mask, 4 KiB at a time
+                // ([`crate::masked`]): the CPU side takes the title's (where
+                // they are the same it holds them already), and no run.
+                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let mut masks = Vec::new();
+                for (k, (title, held)) in title.chunks(crate::masked::WORDS * 4).zip(held.chunks_mut(crate::masked::WORDS * 4)).enumerate() {
+                    if let Some(mask) = crate::masked::Masked::of(at + k * crate::masked::WORDS * 4, title, held) {
+                        held.copy_from_slice(title);
+                        masks.push(mask);
+                    }
+                }
+                if let Some(was) = was.filter(|_| !masks.is_empty()) {
+                    crate::host::upcheck::note(self.id, at, &was, held);
+                }
+                self.card_masked(masks);
+                return Ok(Some(Vec::new()));
+            }
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
@@ -3982,8 +5200,26 @@ impl Shadow {
         if self.pending_any.load(Ordering::Acquire) && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        // The copy's stamp first (`VICTORY_REFRESH_STAMPS`): no lock.
+        let stamped = checks::stamps_armed() && (checks::stamps_skip() || checks::stamps_checking()) && self.stamped(from, to);
+        if stamped && !checks::stamps_checking() {
+            checks::count(checks::Count::StampedLooks);
+            return true;
+        }
+        // (Before the journal is read: what is counted later is not in it.)
+        let notes = checks::stamps_armed().then(checks::notes);
+        let copied = self.copied_look();
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        if same && let Some(notes) = notes {
+            self.stamp.set(start, from - start, to - start, notes);
+        }
+        drop(copied);
+        if stamped {
+            checks::count(checks::Count::CheckedStamped);
+            if !same {
+                checks::count(checks::Count::CheckedDiffering);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -3991,6 +5227,85 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// Whether a refresh of `[address, address + len)` copies nothing by the
+    /// copy's stamp alone, with no lock (`VICTORY_REFRESH_STAMPS`, see
+    /// [`checks::stamps_skip`]): `false` where the stamp does not say so, or
+    /// is not to be trusted now (then [`Shadow::nothing_new`] is asked).
+    pub(crate) fn fresh(&self, address: usize, len: usize) -> bool {
+        if !checks::stamps_skip() {
+            return false;
+        }
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) && !self.pending_any.load(Ordering::Acquire) && self.stamped(from, to)
+    }
+
+    /// Whether the stamp holds `[from, to)` (inside the copy) now: the
+    /// journal is whole for it, asked first, as [`Shadow::nothing_new`] asks
+    /// it ([`crate::watch::held_now`]), then no note came for its pages since
+    /// the stamp was made.
+    fn stamped(&self, from: usize, to: usize) -> bool {
+        let start = self.start as usize;
+        self.stamp.get().is_some_and(|(f, t, _)| f <= from - start && to - start <= t)
+            && crate::watch::held_now(from, to)
+            && self.stamp.holds(start, from - start, to - start)
+    }
+
+    /// [`Shadow::nothing_new`] of `[address, address + len)` as far as the
+    /// copy alone tells it, for a batch of looks under one read of the
+    /// journal ([`nothing_new_chunk`], `VICTORY_NOTHING_NEW_BATCH`). Port of
+    /// `nothing_new_snap` of trustno1-coder/VIctory-NVIDIA pull request 1373
+    /// (qlfu), with the copy's stamp asked first.
+    fn nothing_new_snap(&self, address: usize, len: usize) -> Snap {
+        if self.place.is_some() {
+            return Snap::Skip;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return Snap::Skip;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return Snap::Update;
+        }
+        if self.pending_any.load(Ordering::Acquire) && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return Snap::Update;
+        }
+        if checks::stamps_skip() && self.stamped(from, to) {
+            checks::count(checks::Count::StampedLooks);
+            return Snap::Skip;
+        }
+        // In the stamps' check every look goes the one way, which checks.
+        if checks::stamps_checking() {
+            return Snap::Alone;
+        }
+        let (base, first, last) = (start / PAGE, from / PAGE, to.div_ceil(PAGE));
+        let copied = self.copied_look();
+        let Some(taken) = first.checked_sub(base).and_then(|offset| copied.get(offset..last - base)) else {
+            return Snap::Update;
+        };
+        let ranged = self.ranged(from, to);
+        let (mut least, mut most) = (u64::MAX, 0u64);
+        for &at in taken {
+            let at = at.max(ranged);
+            if at == 0 {
+                return Snap::Update;
+            }
+            (least, most) = (least.min(at), most.max(at));
+        }
+        if least == u64::MAX {
+            return Snap::Skip;
+        }
+        // (The notes of the copy only grow: what it took then it holds now.)
+        Snap::Check { from, to, least, exact: least == most }
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -4004,11 +5319,13 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            // (`VICTORY_REFRESH_SCRATCH`: the pages in a buffer the thread keeps.)
+            if let Some(copied) = crate::watch::with_writes(from, to, true, |now, written| {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                self.copy_stale(from, to, now, written)
+            }) {
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4041,7 +5358,7 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) || self.merging_now().is_some() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -4092,7 +5409,7 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -4212,6 +5529,7 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let start = self.start as usize;
+        self.card_fused_drop(from.saturating_sub(start), to.saturating_sub(start));
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
@@ -4232,6 +5550,18 @@ impl Shadow {
                 }
                 at = next;
             }
+        }
+        if let Some(side) = self.merging_now() {
+            // The echo check and the copies on the card (`crate::host::merge`).
+            for (from, to, noted) in runs {
+                if noted {
+                    side.push(from - start, to - start, crate::host::merge::Mode::Echo);
+                    self.changed(from - start, to - start);
+                } else {
+                    self.copy(from, to);
+                }
+            }
+            return to - from;
         }
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
@@ -4305,7 +5635,22 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        if self.card.is_some() {
+            crate::host::sends_copied();
+        }
+        let changes = self.changes_only.load(Ordering::Relaxed) || send_changed();
+        if let Some(side) = self.merging_now() {
+            // The card does what the lines below would (`crate::host::merge`).
+            if !changes && known && self.landing.load(Ordering::Acquire) && land_echo() {
+                return self.take_landed(from, to);
+            }
+            let start = self.start as usize;
+            let whole = !changes || (!known && self.card.as_ref().is_some_and(|c| c.before.lock().unwrap_or_else(|e| e.into_inner()).is_none()));
+            side.push(from - start, to - start, if whole { crate::host::merge::Mode::Whole } else { crate::host::merge::Mode::Changed });
+            self.changed(from - start, to - start);
+            return to - from;
+        }
+        let Some(card) = self.card.as_ref().filter(|_| changes) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -4328,9 +5673,17 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                if !runs.is_empty() {
+                    self.card_fused_drop(at - start, at - start + n);
+                }
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
+                }
+                // (Not of a copy whose card side the CPU writes, [`rebar`]: its
+                // runs mostly do not go up.)
+                if !runs.is_empty() && crate::host::send_fused() && self.bar.is_null() {
+                    self.card_fused_put(at - start, title, &runs);
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
@@ -4352,6 +5705,18 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if let Some(side) = self.merging_now() {
+            // Done by the card (`crate::host::merge`).
+            if from < to {
+                side.push(from - start, to - start, crate::host::merge::Mode::Whole);
+                self.changed(from - start, to - start);
+            }
+            return to.saturating_sub(from);
+        }
+        if self.card.is_some() {
+            crate::host::sends_copied();
+            self.card_fused_drop(from - start, to - start);
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -4393,12 +5758,146 @@ impl Shadow {
         self.card_changed_runs(std::iter::once((from, to)));
     }
 
+    /// Pages of the title's words under flights' writes, by mask, to go to
+    /// the card's side with its changed runs ([`crate::masked`]).
+    fn card_masked(&self, pages: Vec<crate::masked::Masked>) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if pages.is_empty() {
+            return;
+        }
+        crate::masked::EVER.store(true, Ordering::Relaxed);
+        crate::masked::MADE[0].fetch_add(pages.len() as u64, Ordering::Relaxed);
+        crate::masked::MADE[1].fetch_add(pages.iter().map(|p| u64::from(p.count())).sum(), Ordering::Relaxed);
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        card.masks.lock().unwrap_or_else(|e| e.into_inner()).put(pages);
+        // (Under the lock: what takes the list sees them or finds it set.)
+        card.touched.store(true, Ordering::Release);
+    }
+
+    /// The masks [`card_dirty`] took for the send numbered `sent_as`
+    /// ([`crate::masked`]; with the relay).
+    pub(crate) fn card_masks_of(&self, sent_as: u64) -> Vec<crate::masked::Masked> {
+        self.card.as_ref().map_or_else(Vec::new, |c| c.masks.lock().unwrap_or_else(|e| e.into_inner()).taken_as(sent_as))
+    }
+
+    /// With `VICTORY_SEND_FUSED` (`crate::host::send::fused`): the CPU
+    /// side's offsets `[from, to)` are about to be written otherwise than by
+    /// a refresh that notes them: the notes of the arena they overlap go.
+    fn card_fused_drop(&self, from: usize, to: usize) {
+        if from >= to || !crate::host::send_fused_ever() {
+            return;
+        }
+        let Some(card) = &self.card else {
+            return;
+        };
+        let mut fused = card.fused.lock().unwrap_or_else(|e| e.into_inner());
+        // (In order and apart: their ends are in order too.)
+        let gone: Vec<usize> = fused.range(..to).rev().take_while(|(_, v)| v.0 > from).map(|(&k, _)| k).collect();
+        for k in gone {
+            fused.remove(&k);
+        }
+    }
+
+    /// Of [`Shadow::take`]: the runs (offset in `title`, bytes) it just put
+    /// into the CPU side at offset `at` of the copy go into the sends' arena
+    /// too, and are noted; those that go as pairs do not. The caller let go
+    /// of the notes over the page first.
+    fn card_fused_put(&self, at: usize, title: &[u8], runs: &[(usize, usize)]) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let runs: Vec<(usize, usize)> = runs.iter().copied().filter(|&(a, n)| !crate::host::goes_as_words(at + a, n)).collect();
+        let bytes: u64 = runs.iter().map(|r| (r.1 as u64).next_multiple_of(16)).sum();
+        if bytes == 0 {
+            return;
+        }
+        let Some((generation, chunk, offset, to)) = crate::host::send_fused_room(bytes) else {
+            return;
+        };
+        let mut notes = Vec::with_capacity(runs.len());
+        let mut o = 0;
+        for (a, n) in runs {
+            // SAFETY: inside `title`, and inside the room the arena gave,
+            // which is this call's alone (write-combined memory).
+            unsafe {
+                if crate::safecopy::stream() {
+                    crate::safecopy::stream_copy(to.add(o), title.as_ptr().add(a), n);
+                } else {
+                    std::ptr::copy_nonoverlapping(title.as_ptr().add(a), to.add(o), n);
+                }
+            }
+            notes.push((at + a, (at + a + n, generation, chunk, offset + o as u64)));
+            o += n.next_multiple_of(16);
+        }
+        // The bytes out of this thread's buffers before they are noted.
+        crate::safecopy::stream_fence();
+        let mut fused = card.fused.lock().unwrap_or_else(|e| e.into_inner());
+        fused.extend(notes);
+    }
+
+    /// Of `crate::host::send::take`, right after [`card_dirty`] took the
+    /// copy's ranges: the notes of the arena's generation `generation`
+    /// (from, to, memory, offset; in order), taken. (Every note is of bytes
+    /// in the ranges just taken: a note is made with its ranges.)
+    pub(crate) fn card_fused_of(&self, generation: u64) -> Vec<(usize, usize, u32, u64)> {
+        let Some(card) = &self.card else {
+            return Vec::new();
+        };
+        let taken = std::mem::take(&mut *card.fused.lock().unwrap_or_else(|e| e.into_inner()));
+        taken.into_iter().filter(|(_, v)| v.1 == generation).map(|(k, v)| (k, v.0, v.2, v.3)).collect()
+    }
+
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {
             return;
         };
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
+        if runs.peek().is_none() {
+            return;
+        }
+        // With the card's side in card memory the CPU maps ([`rebar`]): written
+        // there now, and nothing to go up, unless shaders write the copy.
+        if !self.bar.is_null() {
+            let runs: Vec<(usize, usize)> = runs.collect();
+            if !self.rebar_through(&runs) {
+                self.card_dirty_add(card, runs.into_iter());
+            }
+            return;
+        }
+        self.card_dirty_add(card, runs);
+    }
+
+    /// Of a copy whose card side lies in card memory the CPU maps
+    /// ([`rebar`]): `runs` (offsets, in order and apart) of the CPU's side,
+    /// just written from title memory, go straight into the card's side,
+    /// while no shader was ever declared to write the copy and
+    /// `VICTORY_REBAR_QUEUED` is off. Returns whether they did; if not, they
+    /// go up by the queue as for any copy in the card's memory.
+    fn rebar_through(&self, runs: &[(usize, usize)]) -> bool {
+        if self.bar.is_null() || rebar::queued() {
+            return false;
+        }
+        // (Set when a list that writes it is recorded, before its
+        // submission's refreshes, or when a range shaders pick is declared,
+        // after them: from then on every run keeps the queue's order with
+        // the flights' writes. A declared range in the air says so too.)
+        if self.written() || self.pending_any.load(Ordering::Acquire) {
+            rebar::STATS[5].fetch_add(runs.len() as u64, Ordering::Relaxed);
+            return false;
+        }
+        // SAFETY: the runs lie in the copy, whose two maps are each
+        // `Card::size` bytes; the caller just wrote them on the CPU's side,
+        // and the parts of a refresh lie apart.
+        unsafe { rebar::through(self.data, self.bar, runs) };
+        true
+    }
+
+    /// `runs` (in order) of the CPU's side go up with the next submission.
+    fn card_dirty_add(&self, card: &Card, runs: impl Iterator<Item = (usize, usize)>) {
+        let mut runs = runs.peekable();
         if runs.peek().is_none() {
             return;
         }
@@ -4430,8 +5929,11 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        crate::host::merge::copy_writing(self, from, to);
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
+            crate::host::sends_copied();
+            self.card_fused_drop(from, to);
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -4445,6 +5947,81 @@ impl Shadow {
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data
+    }
+
+    /// Of a copy in the card's memory whose title memory is opened for the
+    /// card's merge: what it has for it (`crate::host::merge`).
+    pub(crate) fn merge_side(&self) -> Option<&crate::host::merge::Side> {
+        self.merge.as_deref()
+    }
+
+    /// [`Shadow::merge_side`], while refreshes hand their runs to the card.
+    fn merging_now(&self) -> Option<&crate::host::merge::Side> {
+        if ON_CPU.get() {
+            return None;
+        }
+        self.merge.as_deref().filter(|side| side.active())
+    }
+
+    /// Offsets `[from, to)` handed to the card's merge with `mode` go the
+    /// CPU's way after all, as the refresh that handed them would have done
+    /// them (the merge was given up, or the title's bytes there are about to
+    /// change before the pass could read them): title memory into the CPU's
+    /// side, and up with the next send. The caller has waited for the passes
+    /// in the air given a word of it.
+    pub(crate) fn refresh_on_cpu(&self, from: usize, to: usize, mode: crate::host::merge::Mode) {
+        use crate::host::merge::Mode;
+        let (start, from, to) = (self.start as usize, from.min(self.len as usize), to.min(self.len as usize));
+        if from >= to {
+            return;
+        }
+        // (The send's copy engine and arena, as every writer of the CPU's
+        // side: `crate::host::send`.)
+        crate::host::sends_copied();
+        self.card_fused_drop(from, to);
+        ON_CPU.set(true);
+        match mode {
+            Mode::Whole => {
+                self.copy(start + from, start + to);
+            }
+            Mode::Changed => {
+                self.take(start + from, start + to, true);
+            }
+            Mode::Echo => {
+                // `take_landed`'s look at a page noted landed: copied, 4 KiB
+                // at a time, where title memory differs from the CPU's side.
+                let mut title = vec![0u8; KERNEL_PAGE];
+                let mut at = start + from;
+                while at < start + to {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(start + to);
+                    let title = &mut title[..next - at];
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, next - at, false);
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // no pass of the card's writes there now (the caller's).
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                    if *title != *held {
+                        held.copy_from_slice(title);
+                        self.changed(at - start, next - start);
+                        self.card_changed(at - start, next - start);
+                    }
+                    at = next;
+                }
+            }
+        }
+        ON_CPU.set(false);
+    }
+
+    /// With [`relay`]: offsets `ranges` (in order, joined) of the card's side
+    /// and the CPU's side change on the card with send `sent_as` (the card's
+    /// merge, `crate::host::merge`), as a send's would ([`card_dirty`]).
+    pub(crate) fn card_sent_note(&self, sent_as: u64, ranges: &[(usize, usize)]) {
+        let Some(card) = self.card.as_ref().filter(|_| relay()) else {
+            return;
+        };
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.forget(RELAY_FETCHED.load(Ordering::Acquire));
+        sent.note_joined(sent_as, ranges.to_vec());
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -4589,6 +6166,9 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        crate::host::merge::copy_writing(self, at, at + gpu.len());
+        crate::host::sends_copied();
+        self.card_fused_drop(at, at + gpu.len());
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -4654,6 +6234,9 @@ impl Shadow {
         if at + gpu.len() > self.len as usize {
             return 0;
         }
+        crate::host::merge::copy_writing(self, at, at + gpu.len());
+        crate::host::sends_copied();
+        self.card_fused_drop(at, at + gpu.len());
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
@@ -4671,6 +6254,8 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < at + n && b > at).collect();
             sent.near(fetched_after, at, at + n, &mut skip);
+            // (And the words of masks, which are the title's.)
+            card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, at, at + n, &mut skip);
             skip
         };
         title.clear();
@@ -4706,6 +6291,8 @@ impl Shadow {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                masks: Mutex::default(),
+                fused: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
@@ -4757,15 +6344,20 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+        crate::host::merge::copy_writing(self, from, to);
+        crate::host::sends_copied();
+        self.card_fused_drop(from, to);
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
-        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
+            // (And the words of masks, which are the title's.)
+            card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, from, to, &mut skip);
             skip
         };
         let mut put = 0;
@@ -4832,7 +6424,7 @@ impl Shadow {
         let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
             return false;
         };
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
         let Some(at) = copied.get_mut(page) else {
             return false;
         };
@@ -4862,6 +6454,8 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
+            masks: Mutex::default(),
+            fused: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
         });
@@ -5031,6 +6625,8 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// The title made it without unordered access ([`register_buffer`]).
+    read_only: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5105,11 +6701,20 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_buffer(resource, start, len, false);
+}
+
+/// [`register`], saying whether the title made the buffer without unordered
+/// access (`read_only`: shaders do not write it through views of its own; a
+/// title copy done on the card, or a writable buffer placed over it, still
+/// may: [`rebar`]).
+pub(crate) fn register_buffer(resource: usize, start: u64, len: u64, read_only: bool) {
     let before = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            read_only,
         },
     );
     // A buffer made again at the same place and address: its old copy may
@@ -5266,6 +6871,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // Made without unordered access and below the size of copies in the
+        // card's own memory: two sides, the card's in card memory the CPU
+        // maps, if asked for and there is room ([`rebar`]).
+        if entry.read_only
+            && cards()
+            && size < card_limits().0
+            && let Some(shadow) = rebar_copy(key.0, len, size, false)
+        {
+            let shadow = Arc::new(shadow);
+            card_joins(&shadow);
+            entry.shadow = Some(shadow);
+            return entry.shadow.clone();
+        }
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
@@ -5283,6 +6901,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
+                    masks: Mutex::default(),
+                    fused: Mutex::default(),
                 touched: Default::default(),
                     size,
                 };
@@ -5307,9 +6927,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        if shadow.card.is_some() {
+            shadow.merge = crate::host::merge::side_for(key.0, len);
+        }
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             card_joins(&shadow);
+        }
+        if shadow.merge.is_some() {
+            crate::host::merge::joins(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -5558,6 +7184,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
+        masks: Mutex::default(),
+        fused: Mutex::default(),
         touched: Default::default(),
         size: len,
     });
@@ -5643,6 +7271,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    // Two sides, the card's in card memory the CPU maps, if asked for
+    // (`VICTORY_REBAR_WINDOWS`, [`rebar`]).
+    if rebar::windows()
+        && cards()
+        && let Some(shadow) = rebar_copy(start, len, len, true)
+    {
+        let shadow = Arc::new(shadow);
+        card_joins(&shadow);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
@@ -5655,6 +7295,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                masks: Mutex::default(),
+                fused: Mutex::default(),
                 touched: Default::default(),
                 size: len,
             };
@@ -5798,6 +7440,28 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    /// `VICTORY_CARD_ROOM_AUTO`: 18% of budgets of 12 GiB or less for title
+    /// buffers, between 512 and 2,048 MiB, the tiers above; 9% for windows
+    /// from 8 GiB on, at most 1,024 MiB (trustno1-coder/VIctory-NVIDIA
+    /// 22035389's figures).
+    #[test]
+    fn card_room_follows_the_budget() {
+        use super::{auto_buffer_room_mb, auto_window_room_mb};
+        const GIB: u64 = 1 << 30;
+        assert_eq!(auto_buffer_room_mb(None), None);
+        assert_eq!(auto_buffer_room_mb(Some(2 * GIB)), Some(512));
+        assert_eq!(auto_buffer_room_mb(Some(6 * GIB)), Some(1105));
+        assert_eq!(auto_buffer_room_mb(Some(8 * GIB)), Some(1474));
+        assert_eq!(auto_buffer_room_mb(Some(11229 << 20)), Some(2021));
+        assert_eq!(auto_buffer_room_mb(Some(12 * GIB)), Some(2048));
+        assert_eq!(auto_buffer_room_mb(Some(13 * GIB)), None);
+        assert_eq!(auto_window_room_mb(None), 0);
+        assert_eq!(auto_window_room_mb(Some(6 * GIB)), 0);
+        assert_eq!(auto_window_room_mb(Some(8 * GIB)), 737);
+        assert_eq!(auto_window_room_mb(Some(11229 << 20)), 1010);
+        assert_eq!(auto_window_room_mb(Some(24 * GIB)), 1024);
     }
 
     /// An ask that may take any window takes the longest that holds all of

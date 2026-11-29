@@ -51,14 +51,22 @@ pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+// The heaps' records asked for at the title's submit (VICTORY_HEAP_SYNC_AT_SUBMIT).
+#[cfg(windows)]
+mod heap_marks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
+// Mesh draws launched by an amplification stage of ours (VICTORY_MESH_LAUNCH).
+#[cfg(windows)]
+mod launch;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod masked;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -76,6 +84,8 @@ pub mod queue;
 pub mod replay;
 pub mod resource;
 pub mod root;
+#[cfg(windows)]
+mod runs;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
@@ -105,6 +115,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod wc;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
@@ -128,6 +140,11 @@ pub fn free_spare_memory() -> u64 {
     }
     bytes
 }
+
+/// The title pinned one of its threads to processors (`VICTORY_HELPER_CPUS=auto`
+/// keeps helpers off them).
+#[cfg(windows)]
+pub use cores::title_affinity;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -156,11 +173,15 @@ pub fn frame_phase() -> u32 {
     copystat::phase()
 }
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use wc::{title_memory_protected, title_memory_unprotected};
+#[cfg(windows)]
+pub use inplace::{PoolCommit, title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view, uma_pool, uma_pool_reserved_slab};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_placeholder, title_memory_reading,
     title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_remapping, title_memory_remapping_in, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+#[cfg(windows)]
+pub use watch::{SoftViews, soft_view_guards, title_memory_making_real, use_soft_views};

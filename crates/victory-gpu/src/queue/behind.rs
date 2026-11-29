@@ -41,8 +41,9 @@
 //!   in the line too ([`queued`]).
 //!
 //! The line is bounded: a present returns when the one before it was shown
-//! ([`frames_most`]), and a submission when at most [`runs_most`] are in the
-//! line.
+//! ([`frames_most`]), or with `VICTORY_ASYNC_PRESENT=1` when at most
+//! [`frames_ahead`] frames are not done ([`Ahead`]), and a submission when at
+//! most [`runs_most`] are in the line.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -84,12 +85,44 @@ pub(super) trait Work: Send {
     }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
+    /// Whether the marks below are kept (`crate::heap_marks::kept`): without
+    /// them the line takes none, as before.
+    fn marks() -> bool {
+        false
+    }
+    /// A mark taken when an entry that runs is put in the line (by the thread
+    /// that puts it, before the line's lock): the round of the heaps' records
+    /// begun after that (`crate::heap_marks`). 0: none.
+    fn mark_now() -> u64 {
+        0
+    }
+    /// A mark taken when a wait goes or is taken along (on our thread): a
+    /// round that begins after.
+    fn mark_later() -> u64 {
+        0
+    }
+    /// Whether what its queue has behind this wait may have been written
+    /// only just before the wait was met (by the CPU, which writes, then
+    /// meets the wait): it was met in memory. A wait met by a bottom-of-pipe
+    /// write of a flight or of the submission it is taken along with is the
+    /// card's order, not the CPU's.
+    fn raises(&self) -> bool {
+        true
+    }
+    /// Told just before [`Work::go`] of a submission: the highest mark of
+    /// what it is made of and of the waits its queue went past.
+    fn marked(&mut self, _mark: u64) {}
 }
 
 struct Entry<W> {
     number: u64,
     queue: usize,
     what: W,
+    /// The write watch's asking number when it was put in the line
+    /// (`crate::watch::set_ask_mark`, `VICTORY_ASK_SHARED`).
+    mark: u64,
+    /// [`Work::mark_now`] when it was put in the line (`crate::heap_marks`).
+    heaps: u64,
 }
 
 struct State<W> {
@@ -107,6 +140,27 @@ struct State<W> {
     /// Presents and submissions in the line or being done.
     presents: usize,
     runs: usize,
+    /// By queue, the write watch's asking number when a wait of it last went:
+    /// what the title wrote before meeting it is for what follows it
+    /// (`crate::watch::set_ask_mark`).
+    passed: Vec<(usize, u64)>,
+    /// Per queue, the highest [`Work::mark_later`] of the waits it went past
+    /// (`crate::heap_marks`): what is behind a wait may have been written
+    /// only before the wait was met, not before it was put in the line.
+    floors: Vec<(usize, u64)>,
+}
+
+impl<W> State<W> {
+    fn floor(&self, queue: usize) -> u64 {
+        self.floors.iter().find(|f| f.0 == queue).map_or(0, |f| f.1)
+    }
+
+    fn raise(&mut self, queue: usize, mark: u64) {
+        match self.floors.iter_mut().find(|f| f.0 == queue) {
+            Some(f) => f.1 = f.1.max(mark),
+            None => self.floors.push((queue, mark)),
+        }
+    }
 }
 
 /// See the module's text.
@@ -129,6 +183,8 @@ impl<W: Work> Lane<W> {
                 served: 0,
                 presents: 0,
                 runs: 0,
+                passed: Vec::new(),
+                floors: Vec::new(),
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -139,19 +195,23 @@ impl<W: Work> Lane<W> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn put(state: &mut State<W>, queue: usize, what: W) {
+    fn put(state: &mut State<W>, queue: usize, what: W, heaps: u64) {
         state.presents += usize::from(what.shows());
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what });
+        // (With the lock held: after what the title wrote before its call.)
+        let mark = if crate::watch::marks_kept() { crate::watch::asking_now() } else { 0 };
+        state.items.push_back(Entry { number, queue, what, mark, heaps });
     }
 
     /// Adds to the end of the line, and has it looked at.
     pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
+        let what: Vec<W> = what.into_iter().collect();
+        let heaps = if W::marks() && what.iter().any(W::runs) { W::mark_now() } else { 0 };
         let mut state = self.lock();
         for what in what {
-            Self::put(&mut state, queue, what);
+            Self::put(&mut state, queue, what, heaps);
         }
         state.asked += 1;
         drop(state);
@@ -164,7 +224,7 @@ impl<W: Work> Lane<W> {
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
         if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
-            Self::put(&mut state, queue, what);
+            Self::put(&mut state, queue, what, 0);
         } else {
             now();
         }
@@ -255,12 +315,13 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs) = (entry.number, entry.queue, usize::from(entry.what.runs()));
+        let (number, queue, runs, mark, heaps) =
+            (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark, entry.heaps);
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what });
+            state.items.insert(at + i, Entry { number, queue, what, mark, heaps });
         }
     }
 
@@ -317,6 +378,20 @@ impl<W: Work> Lane<W> {
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+        // (`VICTORY_ASK_SHARED`: the latest of its parts' marks and of the
+        // waits it goes past.)
+        let mut mark = entry.mark;
+        let waits = crate::watch::marks_kept() && entry.what.ask().is_some();
+        // (`crate::heap_marks`: likewise, with floors of its own.)
+        let mut heaps = entry.heaps;
+        if W::marks() && entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+            // A wait that goes: what its queue has behind it was written
+            // before it was met, which is now at the latest.
+            let later = W::mark_later();
+            if later != 0 {
+                self.lock().raise(entry.queue, later);
+            }
+        }
         if entry.what.folded() {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
@@ -351,14 +426,48 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what } = next;
+            let Entry { number, queue, what, mark: theirs, heaps: their_heaps } = next;
+            let wait = crate::watch::marks_kept() && what.ask().is_some();
+            let raises = W::marks() && what.ask().is_some() && what.raises();
             match entry.what.take_along(what) {
-                Ok(run) => runs += usize::from(run),
+                Ok(run) => {
+                    runs += usize::from(run);
+                    mark = mark.max(theirs);
+                    if wait {
+                        mark = mark.max(crate::watch::asking_now());
+                    }
+                    heaps = heaps.max(their_heaps);
+                    if raises {
+                        let later = W::mark_later();
+                        if later != 0 {
+                            self.lock().raise(queue, later);
+                        }
+                    }
+                }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, heaps: their_heaps });
                     break;
                 }
             }
+        }
+        if crate::watch::marks_kept() {
+            let mut state = self.lock();
+            let passed = state.passed.iter().position(|p| p.0 == entry.queue);
+            if waits {
+                let now = crate::watch::asking_now();
+                match passed {
+                    Some(i) => state.passed[i].1 = now,
+                    None => state.passed.push((entry.queue, now)),
+                }
+            } else if let Some(i) = passed {
+                mark = mark.max(state.passed[i].1);
+            }
+            drop(state);
+            crate::watch::set_ask_mark(if runs > 0 { mark } else { 0 });
+        }
+        if runs > 0 && W::marks() {
+            let floor = self.lock().floor(entry.queue);
+            entry.what.marked(heaps.max(floor));
         }
         entry.what.go(forced);
         {
@@ -517,6 +626,31 @@ impl Work for Job {
         Ok(run)
     }
 
+    fn marks() -> bool {
+        crate::heap_marks::kept()
+    }
+
+    fn mark_now() -> u64 {
+        crate::heap_marks::mark_now()
+    }
+
+    fn mark_later() -> u64 {
+        // (Asked for now: the round runs while the line does what is before
+        // the part behind the wait.)
+        crate::heap_marks::mark_now()
+    }
+
+    fn raises(&self) -> bool {
+        match self {
+            Job::Value(wait) => wait.met(),
+            _ => true,
+        }
+    }
+
+    fn marked(&mut self, mark: u64) {
+        crate::heap_marks::set_mark(mark);
+    }
+
     fn go(self, forced: bool) {
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
@@ -570,15 +704,22 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, shown) => {
+                FLOWN.set(0);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
                     let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
                     super::show(&texture.texture, state, shown);
                 }
+                // The frame is done when its copy to the back buffer, sent
+                // behind everything of the frame, has landed; at once if it
+                // was waited for, or nothing was shown ([`Ahead`]).
+                AHEAD.gone(FLOWN.get());
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
+        // (The mark was this submission's alone.)
+        crate::heap_marks::set_mark(0);
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
@@ -627,9 +768,207 @@ fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
 
+/// Whether the title's present returns once at most [`frames_ahead`] of its
+/// frames are not done, instead of once the present before it was shown
+/// ([`frames_most`]) (`VICTORY_ASYNC_PRESENT=1`; off by default; with
+/// `VICTORY_AB`, on and off while the title runs: every present of the line
+/// is counted in [`AHEAD`] either way). Only with `VICTORY_ASYNC_SUBMIT=1`:
+/// without the line it says so once and does nothing ([`present_alone`]).
+///
+/// A frame is not done from the title's present call until everything sent
+/// up to its present, the copy to the back buffer last, has landed
+/// (`crate::host::submissions`): in the line, being prepared by our thread,
+/// or on the card. So the title records the next frame while our thread
+/// prepares this one, and goes on to the one after while the card finishes
+/// the oldest; the card's side is bounded too, and so are the present
+/// copies in the air (one list each, `Presenter::ahead`).
+///
+/// Source: stellarr-studio/kelvaroq (GPL-3.0-or-later), patches 0046 and
+/// 0048 (its `VICTORY_ASYNC_PRESENT`, on by default there, with its
+/// `VICTORY_ASYNC_SUBMIT` of patch 0040 on too). Measured there in the heavy
+/// prologue (RTX 5080 at 4K, 300 s each, the same save): the title's time in
+/// the present call fell to 0.1 ms a frame; median heavy frame 115.5 ->
+/// 108.5 ms, p95 568 -> 262 ms; 1,022 -> 1,648 heavy frames in the 300 s.
+/// There the present first ran everything the queues held, on the title's
+/// thread; here the present was in the line already, and the title waited
+/// for the one before it. What differs: the frames are counted here, not
+/// held as slots by the flights; nothing of the present (the copy, the
+/// swap chain's `Present`, the frame meter, the read-back of a saved
+/// frame) leaves our thread, and the swap chain and its frame latency are
+/// as before.
+///
+/// What it costs is latency, not blur: each frame is still shown whole and
+/// in order, made from the title's own lists, but up to [`frames_ahead`]
+/// frames of the title's may stand between its present call and the
+/// picture, so what the player does reaches the screen up to that many
+/// frames later than the title has it. (Off, one frame may stand in the
+/// line, and the card's side is bounded only by the flights and the swap
+/// chain's frame latency; on, the line may hold up to that many frames, the
+/// card's counted among them.) What the title waits for itself is not
+/// changed: its fences and bottom-of-pipe writes are told when the card has
+/// run the lists, as before, so a title that paces itself by them (or
+/// reuses memory behind them) is held where it was. Smooth Motion makes its
+/// frames from the swap chain's presents, which are the same calls on the
+/// same thread.
+fn async_present() -> bool {
+    let on = crate::asked!("VICTORY_ASYNC_PRESENT");
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                frames = frames_ahead(),
+                "the title's present returns with up to that many frames not done (VICTORY_ASYNC_PRESENT=1, VICTORY_FRAMES_AHEAD)"
+            );
+        });
+    }
+    on
+}
+
+/// How many of the title's frames may be not done when its present returns,
+/// this one among them (`VICTORY_FRAMES_AHEAD`; 2, as in Kelvaroq's patch
+/// 0046; 1 to 8; read once). 1 waits for the frame before to have landed,
+/// later than with `VICTORY_ASYNC_PRESENT` off.
+fn frames_ahead() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| number("VICTORY_FRAMES_AHEAD").unwrap_or(2).clamp(1, 8))
+}
+
+/// A present of the title's without the line (`VICTORY_ASYNC_SUBMIT` off):
+/// `VICTORY_ASYNC_PRESENT` has nothing to act on.
+pub(super) fn present_alone() {
+    if crate::asked!("VICTORY_ASYNC_PRESENT") {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!("VICTORY_ASYNC_PRESENT=1 needs VICTORY_ASYNC_SUBMIT=1: the present waits as before");
+        });
+    }
+}
+
+/// The title's frames not done ([`async_present`]): presents in the line or
+/// being done, and presents gone of which a submission sent up to them has
+/// not landed.
+pub(super) struct Ahead {
+    state: Mutex<AheadState>,
+    /// A present went.
+    moved: Condvar,
+}
+
+struct AheadState {
+    /// Presents put in the line that have not gone.
+    queued: usize,
+    /// For each present gone, oldest first: the submission its copy to the
+    /// back buffer went as, which has to have finished, with all before it
+    /// (`crate::host::submissions`), for the frame to be done; 0: done.
+    sent: VecDeque<u64>,
+}
+
+/// What a wait at a present was spent on.
+#[derive(Default)]
+pub(super) struct Waited {
+    /// Frames not done when the call came, its own left out.
+    frames: usize,
+    /// Waiting for our thread (the oldest frame not done was in the line)
+    /// and for the card (it had gone, and had not landed).
+    line: Duration,
+    card: Duration,
+    /// The wait was given up ([`Ahead::wait`]'s `longest`).
+    gave_up: bool,
+}
+
+impl Ahead {
+    pub(super) const fn new() -> Self {
+        Ahead { state: Mutex::new(AheadState { queued: 0, sent: VecDeque::new() }), moved: Condvar::new() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AheadState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A present is about to be put in the line (by the title's thread).
+    pub(super) fn put(&self) {
+        self.lock().queued += 1;
+    }
+
+    /// The oldest present of the line went; its copy as submission
+    /// `number` (0: none in the air).
+    pub(super) fn gone(&self, number: u64) {
+        let mut state = self.lock();
+        state.queued = state.queued.saturating_sub(1);
+        state.sent.push_back(number);
+        drop(state);
+        self.moved.notify_all();
+    }
+
+    /// Frames not done, with submissions up to `finished` finished.
+    fn count(state: &mut AheadState, finished: u64) -> usize {
+        while state.sent.front().is_some_and(|&n| n <= finished) {
+            state.sent.pop_front();
+        }
+        state.queued + state.sent.len()
+    }
+
+    /// Waits until at most `most` frames are not done. `finished` gives the
+    /// newest submission of which all before it have finished; nothing here
+    /// is told when it moves, so it is looked at every `tick`. After
+    /// `longest` the wait is given up: a frame never told done must not stop
+    /// the title for good.
+    pub(super) fn wait(&self, most: usize, finished: impl Fn() -> u64, tick: Duration, longest: Duration) -> Waited {
+        let began = Instant::now();
+        let mut state = self.lock();
+        let mut waited = Waited { frames: Self::count(&mut state, finished()).saturating_sub(1), ..Waited::default() };
+        while Self::count(&mut state, finished()) > most {
+            if began.elapsed() >= longest {
+                waited.gave_up = true;
+                break;
+            }
+            let card = !state.sent.is_empty();
+            let at = Instant::now();
+            state = self.moved.wait_timeout(state, tick).unwrap_or_else(|e| e.into_inner()).0;
+            *(if card { &mut waited.card } else { &mut waited.line }) += at.elapsed();
+        }
+        waited
+    }
+}
+
+static AHEAD: Ahead = Ahead::new();
+
+/// Since the last frame-rate line, for presents with `VICTORY_ASYNC_PRESENT`:
+/// how many, the frames not done when they came (the sum), the most, what
+/// they waited for our thread and for the card (microseconds), waits given
+/// up.
+static AHEAD_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// For the frame-rate line: a line of its own, when there were such presents.
+fn ahead_line(frames: f64) {
+    let s: Vec<u64> = AHEAD_STATS.iter().map(|s| s.swap(0, Relaxed)).collect();
+    if s[0] == 0 {
+        return;
+    }
+    tracing::info!(
+        "presents that returned early (VICTORY_ASYNC_PRESENT, VICTORY_FRAMES_AHEAD {}): {:.1} a frame, {:.2} frames not done \
+         when one came (at most {}); the title waited {:.2} ms a frame for our thread and {:.2} ms for the card; {} waits given up",
+        frames_ahead(),
+        s[0] as f64 / frames,
+        s[1] as f64 / s[0] as f64,
+        s[2],
+        s[3] as f64 / 1000.0 / frames,
+        s[4] as f64 / 1000.0 / frames,
+        s[5]
+    );
+}
+
 thread_local! {
     /// This is the thread that does what is in the line.
     static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The submission the last present's copy went as on this thread, 0:
+    /// waited for, or none ([`flown`]).
+    static FLOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The copy of the present being done went as submission `number`
+/// (`crate::host::Host::present_over`).
+pub(super) fn flown(number: u64) {
+    FLOWN.set(number);
 }
 
 /// Whether submissions are prepared by a thread of ours
@@ -814,10 +1153,29 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
 pub(super) fn present(this: This, texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>, shown: super::Shown) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    AHEAD.put();
     LANE.push(this as usize, [Job::Present(texture, shown)]);
     let began = Instant::now();
-    let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    if async_present() {
+        let _waiting = crate::timeline::span("a present waits for a frame not done (VICTORY_ASYNC_PRESENT)");
+        let finished = || crate::host::submissions().1;
+        let waited = AHEAD.wait(frames_ahead(), finished, Duration::from_millis(1), Duration::from_secs(2));
+        if waited.gave_up {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                let (started, finished) = crate::host::submissions();
+                tracing::warn!(started, finished, "a present waited 2 s for a frame to land (VICTORY_ASYNC_PRESENT): it went on");
+            });
+        }
+        for (i, n) in [(0, 1), (1, waited.frames as u64), (3, waited.line.as_micros() as u64), (4, waited.card.as_micros() as u64)] {
+            AHEAD_STATS[i].fetch_add(n, Relaxed);
+        }
+        AHEAD_STATS[2].fetch_max(waited.frames as u64, Relaxed);
+        AHEAD_STATS[5].fetch_add(u64::from(waited.gave_up), Relaxed);
+    } else {
+        let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
+        LANE.wait_presents(frames_most());
+    }
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -842,6 +1200,7 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    ahead_line(frames);
 }
 
 #[cfg(test)]
@@ -925,10 +1284,123 @@ mod tests {
                 }
             }
         }
+        fn marks() -> bool {
+            true
+        }
+        fn mark_now() -> u64 {
+            NOW.get()
+        }
+        fn mark_later() -> u64 {
+            LATER.get()
+        }
+        fn marked(&mut self, mark: u64) {
+            let name = match self {
+                T::Run(name, _) | T::Slow(name, ..) => name.to_string(),
+                T::Group(names, ..) => names.join("+"),
+                _ => "?".into(),
+            };
+            MARKS.with(|m| m.borrow_mut().push((name, mark)));
+        }
     }
 
     thread_local! {
         static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
+        static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The marks submissions were done with, by name.
+        static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// (After trustno1-coder/VIctory-NVIDIA d2e24b3b, Belobug/VIctory-Belobug-AMD
+    /// 673be0e.) A submission is done with the mark of the heaps' records
+    /// taken when it was put in the line, or, behind a wait of its queue, at
+    /// least the one taken when that wait went (what is behind a wait may be
+    /// written only before it is met); one taken along with others, the
+    /// highest of all.
+    #[test]
+    fn a_submission_needs_what_was_written_before_it_and_its_queues_waits() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let run = |name| T::Run(name, log.clone());
+        NOW.set(5);
+        lane.push(1, [run("a")]);
+        NOW.set(6);
+        lane.push(1, [T::Wait(f, 1), run("b")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("a".to_string(), 5)], "b stands at its wait");
+        // The wait is met later; what b reads may have been written just
+        // before that.
+        LATER.set(9);
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("b".to_string(), 9)]);
+        // Another queue went past no wait; this one did, for good.
+        NOW.set(7);
+        lane.push(2, [run("c")]);
+        NOW.set(3);
+        lane.push(1, [run("d")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("c".to_string(), 7), ("d".to_string(), 9)]);
+        // Taken along: a met wait between two parts raises them both.
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        NOW.set(10);
+        LATER.set(12);
+        lane.push(3, [part("x"), T::Wait(f, 1), part("y")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("x+y".to_string(), 12)]);
+        // A present is no submission: it is told no mark.
+        lane.push(3, [T::Present("present", log.clone())]);
+        look(&lane);
+        assert!(MARKS.take().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
+    }
+
+    /// (After stellarr-studio/kelvaroq patch 0046's frame slot test.) A
+    /// frame is not done until its present went and its copy landed; the
+    /// title's present returns with at most that many not done, its own
+    /// among them; a present without a copy in the air is done when it goes.
+    #[test]
+    fn a_present_returns_with_at_most_so_many_frames_not_done() {
+        use std::sync::atomic::AtomicU64;
+        let ahead: &'static Ahead = Box::leak(Box::new(Ahead::new()));
+        let finished: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let at = || finished.load(Relaxed);
+        let (tick, long) = (Duration::from_millis(1), Duration::from_secs(5));
+        // Two frames in the line: the second present returns at once.
+        ahead.put();
+        assert_eq!(ahead.wait(2, at, tick, long).frames, 0);
+        ahead.put();
+        let waited = ahead.wait(2, at, tick, long);
+        assert_eq!((waited.frames, waited.gave_up), (1, false));
+        // The first went as submission 7; the second without a copy.
+        ahead.gone(7);
+        ahead.gone(0);
+        // A third comes: the first is on the card, the second behind it.
+        ahead.put();
+        let waiter = std::thread::spawn(move || ahead.wait(2, at, tick, long));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished(), "the first frame has not landed");
+        finished.store(7, Relaxed);
+        let waited = waiter.join().unwrap();
+        assert_eq!((waited.frames, waited.gave_up), (2, false));
+        assert!(waited.card >= Duration::from_millis(15) && waited.line < waited.card);
+        // In the line, not gone: waits for our thread.
+        ahead.put();
+        let waiter = std::thread::spawn(move || ahead.wait(1, at, tick, long));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished());
+        ahead.gone(9);
+        finished.store(9, Relaxed);
+        let waited = waiter.join().unwrap();
+        assert!(waited.line > Duration::ZERO && !waited.gave_up);
+        // A frame never told done does not hold the title for good.
+        ahead.put();
+        ahead.put();
+        let waited = ahead.wait(1, at, tick, Duration::from_millis(10));
+        assert!(waited.gave_up);
+        assert_eq!(Ahead::count(&mut ahead.lock(), u64::MAX), 3);
     }
 
     fn fence() -> usize {

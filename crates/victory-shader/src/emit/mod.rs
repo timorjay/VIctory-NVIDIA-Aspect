@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod disjoint;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -90,6 +91,7 @@ mod diff_tests;
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+mod launch;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -111,6 +113,9 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+// stellarr-studio/kelvaroq patch 0052 (VICTORY_WAVE64_PAIRED).
+#[cfg(test)]
+mod paired_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -119,11 +124,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use launch::{LAUNCH_RECORD, launch_stage};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    LAUNCH_SPACE, MESH_PAYLOAD_BYTES, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constant_marks, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constant_marks, mesh_launch, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -190,6 +196,137 @@ pub fn group_sync() -> u8 {
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+}
+
+/// Whether a console waterfall loop over a first-lane table offset that the
+/// per-lane proof cannot follow may be proven by its exact shape, and so run
+/// as one pass where each lane loads its own entry (`resource.rs`
+/// `Tracer::waterfall_shape`; KyleS98/VIctory-Neo 37b0ace, tiadiff/
+/// VIctory-NVIDIA-LowStutter d780a1f20d). `VICTORY_WATERFALL_SHAPE=1` turns
+/// it on; off by default. A card-side gain (theirs: the card 27.6 -> 24.4 ms a
+/// frame on an RTX 3090 Ti), worth trying where the card is the limit. Read
+/// once: part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does). Picture to compare in game: Neo once suspected it of
+/// a dark patch on a wall, then saw the patch as often without it.
+pub fn waterfall_shape() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_SHAPE").is_some_and(|v| v != "0"))
+}
+
+/// Whether the group barriers before LDS writes of a console wave64 program run as two host
+/// waves of 32 (NVIDIA) are left out where the writes since the last barrier cannot touch the
+/// same bytes: constant dword slots, or byte residues modulo a stride of one address
+/// (`disjoint.rs`; after ToLIManl/VIctory-Hydra's DisjointConst and DisjointStride, there 60-67%
+/// fewer such barriers, checked bit-exact on an RTX 3060 and on WARP). Also the barrier before
+/// a read after a read, and before the first access after the title's own waiting
+/// `s_barrier`. `VICTORY_DISJOINT_BARRIERS=1` turns it on; off by default. A card-side gain
+/// only. Read once: part of the translation, so the shader cache keys on it (`victory-gpu`'s
+/// does). To compare in game: the picture of programs with LDS in groups over 32 threads.
+pub fn disjoint_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DISJOINT_BARRIERS").is_some_and(|v| v != "0"))
+}
+
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the depth and stencil
+/// tests (and the depth write) run before the program, as HLSL's `[earlydepthstencil]` asks.
+pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
+/// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
+const DEPTH_STENCIL_EXPORT: u32 = 0b111;
+
+#[cfg(test)]
+thread_local! {
+    /// [`early_depth`] for the tests of one thread.
+    static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a pixel program whose console code tests depth and stencil before it runs
+/// ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early depth-stencil test too (DXIL shader flag
+/// ForceEarlyDepthStencil). Without it the host tests after the program wherever the program
+/// writes to unordered views or discards, and its writes to unordered views land for pixels
+/// the depth test then rejects. The title's transparent pass (glass) keeps its nearest depth
+/// and motion with 64-bit atomics into a texture that a later full-screen draw writes into
+/// the scene depth and motion vectors with the depth test off: glass behind a character's head
+/// took the head's place there (13.7% of the transparent texels in their capture lay behind
+/// the opaque depth), and the passes that pick their effect by each pixel's distance read
+/// those pixels at the glass's distance. Programs that write depth or stencil themselves keep
+/// the late test. From trustno1-coder/VIctory-NVIDIA 41b4a056. `VICTORY_EARLY_DEPTH=1` turns
+/// it on; off by default. Read once: part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does). To compare in game: glass in front of and behind characters, hair
+/// edges, heat haze.
+pub fn early_depth() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v != "0"))
+}
+
+/// What a pixel program gets of its console code's early depth test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyDepth {
+    /// The console tests after the program (or it is no pixel program).
+    NotAsked,
+    /// D3D12's early test ([`early_depth`] on).
+    Given,
+    /// The late test: [`early_depth`] is off.
+    Off,
+    /// The late test: the program writes depth or stencil, which the early test would not take.
+    Exports,
+}
+
+/// [`EarlyDepth`] of a pixel program with `db_shader_control` and these outputs, with
+/// [`early_depth`] `on`. Pure, for testing.
+pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> EarlyDepth {
+    if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
+        EarlyDepth::NotAsked
+    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
+        // SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
+        || outputs.iter().any(|o| (17..=20).contains(&o.kind))
+    {
+        EarlyDepth::Exports
+    } else if on {
+        EarlyDepth::Given
+    } else {
+        EarlyDepth::Off
+    }
+}
+
+static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Pixel programs translated since the start whose console code tests depth before them
+/// ([`early_depth`]): given D3D12's early test, left with the late one because the switch is
+/// off, left with it because they write depth or stencil. (Translations served from the
+/// shader cache are not counted.)
+pub fn early_depth_counts() -> [u64; 3] {
+    EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether the host waves of a console wave64 program run as two host waves of 32 (NVIDIA,
+/// `split_lds` in `lower.rs`) leave out their meetings before the LDS accesses whose order
+/// against the other half does not count (`lds_order` in `lower.rs`): no plain
+/// `ds_write` can be reached from them or reach them without the title's own waiting
+/// `s_barrier` between, so what they read was written before that barrier or is changed by
+/// atomics only, whose order among the lanes is any the console may take between its waves
+/// too. Only in groups of several whole console waves (over 64 threads), where the title's
+/// code cannot count on its lanes running in step. From trustno1-coder/VIctory-NVIDIA
+/// 89cfae29 (`LdsOrder`; there meetings in the code fell from 138 to 50, and the decal heap's
+/// relocation pass `CS_DefragHeap_ComputeRelocations` had taken 11.9 ms of the card a frame
+/// with the meetings before; checked bit-exact on an RTX 4070 SUPER). Their cheaper meeting
+/// (one counting lane a host wave) and one-meeting exchange are for the console waves'
+/// meetings of their own, which this tree does not have: here a meeting is a group barrier.
+/// With [`disjoint_barriers`] on too, a meeting is left out where either says so; where this
+/// one leaves out a meeting that `disjoint.rs` would keep, that one gives way: it forgets what
+/// it knew of the accesses since the last meeting, so that none of its later choices counts
+/// on a meeting that is not there. `VICTORY_WAVE_MEETINGS_LEAN=1` turns it on; off by
+/// default. A card-side gain only. Read once: part of the translation (it also lets programs
+/// with such accesses in lane branches run in waves of 32), so the shader cache keys on it
+/// (`victory-gpu`'s does). To compare in game: the decals (their heap's relocation pass) and
+/// the picture of programs with LDS in groups over 64 threads.
+pub fn wave_meetings_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_MEETINGS_LEAN").is_some_and(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -453,6 +590,99 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_with_paired(c, native, p, st, io, res, wave64_paired())
+}
+
+/// [`emit`], with [`wave64_paired`]'s retry if `paired`.
+fn emit_with_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    paired: bool,
+) -> Result<HostShader, ShaderError> {
+    let today = emit_unpaired(c, native, p, st, io, res);
+    // Refused today: translated for 64-lane waves still (which a host of 32 refuses), or
+    // stopped where the two halves of a console wave would have to meet.
+    let refused = match &today {
+        Ok((_, wave)) => *wave == Some(64),
+        Err(ShaderError::Unsupported { what, .. }) => {
+            lower::needs_every_lane(what) || *what == lower::LANE_PERMUTE_ACROSS
+        }
+        Err(_) => false,
+    };
+    if paired && refused && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+        let again = emit_paired(c, native, p, st);
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &again {
+                Ok((_, wave)) => eprintln!("WAVE64-PAIRED: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-PAIRED not taken: {e}"),
+            }
+        }
+        if let Ok((shader, Some(32))) = again {
+            return Ok(shader);
+        }
+    }
+    today.map(|(shader, _)| shader)
+}
+
+/// Whether a console wave64 compute program that this tree refuses on a host of 32-lane
+/// waves (NVIDIA) – translated for waves of 64 still, or stopped where the two halves of a
+/// console wave would have to meet – is tried once more with each host lane carrying two
+/// console lanes (`bitcode::paired`): host lane 7 runs console lanes 7 and 39, every value in
+/// two copies, and the wave's scalar decisions taken once. Only those programs: every other
+/// translation is the same as without it. `VICTORY_WAVE64_PAIRED=1` turns it on; off by
+/// default. Read once: part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does).
+///
+/// Ported from stellarr-studio/kelvaroq patch 0052 (after XCL 3ecf4cf). On an RTX 4060 laptop
+/// (its issue #19) it took the compute pipelines the card refused from 6 to 1 and cleared
+/// black and red blocks from a scene, but fps fell from 3.3 to 2.6 (twice the registers a
+/// lane, and a fence before every LDS access), and one of two runs crashed. Its LDS accesses
+/// rely on the lanes of one host wave running in step between the fences. To compare in
+/// game: the scenes with black or red blocks, captures, `VICTORY_WAVE_WHY=1` for which
+/// programs take it, and long runs for the crash.
+pub fn wave64_paired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_PAIRED").is_some_and(|v| v != "0"))
+}
+
+/// [`wave64_paired`]'s form: the per-lane branches around wave-wide code taken by the wave
+/// ([`structure::structure_wide`] over every such block); a branch elsewhere that lanes may
+/// take differently refuses it.
+fn emit_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let wide = st.wave_any.iter().enumerate().filter_map(|(b, kind)| kind.map(|_| b)).collect();
+    let st = structure::structure_wide(p, &wide)?;
+    for (b, exit) in st.exits.iter().enumerate() {
+        if let structure::LaneExit::Branch { when, .. } = *exit
+            && !wide.contains(&b)
+            && st.bools.support(when).iter().any(|a| !matches!(a, structure::Atom::Uniform(_)))
+        {
+            return Err(ShaderError::Unsupported { offset: 0, what: "a branch without a whole-wave decision" });
+        }
+    }
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::with_paired(|| emit_program(c, native, p, &st, &io, &res))
+}
+
+/// [`emit`] without [`wave64_paired`]'s retry: the translation, and the wave size it
+/// requires of the host.
+fn emit_unpaired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -526,7 +756,7 @@ pub fn emit(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
         }
@@ -551,7 +781,7 @@ pub fn emit(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
@@ -568,7 +798,7 @@ pub fn emit(
                         let again = widen(c, native, base, why);
                         report("wave-wide branches", &again);
                         if done(&again) {
-                            return again.map(|(shader, _)| shader);
+                            return again;
                         }
                     }
                 }
@@ -586,7 +816,7 @@ pub fn emit(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local;
                     }
                 }
             }
@@ -594,7 +824,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -606,14 +836,14 @@ pub fn emit(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return local;
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -635,7 +865,6 @@ pub fn emit(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -649,7 +878,7 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -787,6 +1016,11 @@ fn emit_program(
         }
         _ => 0,
     };
+    // (as `lower` decides it, counted for a program that translates)
+    let early = match &native.io {
+        crate::native::StageIo::Ps { db_shader_control, .. } => early_depth_of(*db_shader_control, &outputs, early_depth()),
+        _ => EarlyDepth::NotAsked,
+    };
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -798,6 +1032,15 @@ fn emit_program(
         prims,
         mesh_stride,
     })?;
+    let counted = match early {
+        EarlyDepth::NotAsked => None,
+        EarlyDepth::Given => Some(0),
+        EarlyDepth::Off => Some(1),
+        EarlyDepth::Exports => Some(2),
+    };
+    if let Some(n) = counted {
+        EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1193,6 +1436,122 @@ mod tests {
         let sfi0 = host.part(FourCC::SFI0).unwrap().data;
         let features = u64::from_le_bytes(sfi0.try_into().unwrap());
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
+    }
+
+    /// Which pixel programs keep the console's early depth test: those whose
+    /// `DB_SHADER_CONTROL` asks for it and that write neither depth nor
+    /// stencil, with the switch on (trustno1-coder/VIctory-NVIDIA 41b4a056).
+    #[test]
+    fn early_depth_is_given_where_the_console_tests_before_the_program() {
+        let el = |kind| SigElement {
+            name: "X".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let target = [el(16)];
+        // The title's transparent pass: early Z then late Z, kill, run for
+        // no-op colour writes, depth before the program.
+        let glass = 0x1450;
+        assert_eq!(early_depth_of(glass, &target, true), EarlyDepth::Given);
+        assert_eq!(early_depth_of(glass, &target, false), EarlyDepth::Off);
+        // Early Z then late Z alone is the hardware's choice, not the title's.
+        assert_eq!(early_depth_of(0x50, &target, true), EarlyDepth::NotAsked);
+        assert_eq!(early_depth_of(0, &target, true), EarlyDepth::NotAsked);
+        // A depth or stencil export keeps the late test.
+        assert_eq!(early_depth_of(glass | 1, &target, true), EarlyDepth::Exports);
+        assert_eq!(early_depth_of(glass | 4, &target, true), EarlyDepth::Exports);
+        for kind in 17..=20 {
+            assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true), EarlyDepth::Exports);
+        }
+    }
+
+    /// A pixel program whose console code tests depth before it declares
+    /// D3D12's early depth-stencil test (ShaderFlags bit 3) with
+    /// `VICTORY_EARLY_DEPTH` on, and not with it off nor where the console
+    /// tests after it; dxil.dll, where there is one, takes the declaration.
+    #[test]
+    fn the_consoles_early_depth_test_is_declared_with_the_switch() {
+        let translate = |db_shader_control: u32, on: bool| {
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(on)));
+            let words = [
+                0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+                0xF800_180F,
+                0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+                0xBF81_0000,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 1,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let osg1 = container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+            let lowered = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs,
+                prims: vec![],
+                mesh_stride: 0,
+            })
+            .unwrap();
+            let before = early_depth_counts();
+            let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            let after = early_depth_counts();
+            EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+            (lowered.early_depth, out.dxil, before, after)
+        };
+        let (given, dxil, before, after) = translate(0x1450, true);
+        assert!(given, "asked for and switched on: declared");
+        assert!(after[0] > before[0], "counted as given");
+        let (off, _, before, after) = translate(0x1450, false);
+        assert!(!off, "switched off: the late test, as before");
+        assert!(after[1] > before[1], "counted as left late");
+        let (late, _, _, _) = translate(0, true);
+        assert!(!late, "the console tests after the program: the late test");
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut dxil.clone()).unwrap();
+        }
+        let _ = dxil;
     }
 
     /// A pixel program with an ordered section, as the console compiler

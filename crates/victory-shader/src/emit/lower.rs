@@ -72,6 +72,15 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Whether the program declares D3D12's early depth-stencil test.
+    #[cfg(test)]
+    pub early_depth: bool,
+    /// The host waves' meetings before LDS accesses left out ([`super::disjoint`]).
+    #[cfg(test)]
+    pub meetings_left_out: u32,
+    /// Those left out as their order does not count ([`lds_order`]).
+    #[cfg(test)]
+    pub meetings_unordered: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -367,6 +376,21 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// With `split_lds` and [`super::disjoint_barriers`]: what the LDS accesses since the host
+    /// waves last met were, to leave out meetings between writes that cannot touch the same
+    /// bytes ([`super::disjoint`]). `None` without the switch.
+    lds_phase: Option<super::disjoint::Phase>,
+    /// The meetings [`Self::lds_phase`] left out.
+    #[cfg(test)]
+    meetings_left_out: u32,
+    /// With `split_lds` and [`super::wave_meetings_lean`]: the LDS accesses (block,
+    /// instruction) whose order against the other half does not count ([`lds_order`]); they
+    /// get no meeting.
+    lds_unordered: HashSet<(usize, usize)>,
+    /// The meetings [`Self::lds_unordered`] left out (one [`Self::lds_phase`] would have left
+    /// out too counted here only).
+    #[cfg(test)]
+    meetings_unordered: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -467,6 +491,9 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+/// A `ds_(b)permute` of a console wave of 64 run as two host waves of 32, whose lane may be in
+/// the other one (`emit::wave64_paired` tries such programs once more).
+pub(super) const LANE_PERMUTE_ACROSS: Why = "a lane permute across two host waves";
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -957,6 +984,112 @@ fn meeting_mode() -> u32 {
     if super::group_sync() == 0 { 8 } else { 1 | 8 }
 }
 
+/// The LDS accesses (block, instruction) of `p` whose order against the other lanes of their
+/// console wave does not count ([`super::wave_meetings_lean`]): no plain write (`ds_write*`)
+/// can stand between them and another access without a waiting group barrier between (the
+/// title's `s_barrier` in a block `waits` says waits for the group). What they read was
+/// written before that barrier, or is changed by atomics only, whose order among the lanes is
+/// any the console may take between its waves too (the decal heap's relocation pass: a
+/// compare-exchange loop over the list a first pass wrote). They need no meeting of the two
+/// host waves.
+///
+/// The program is cut at its waiting barriers into pieces joined by the edges between
+/// blocks. A read or atomic is ordered when a plain write stands in a piece it can reach or
+/// be reached from (its own included); a plain write when anything else stands there, or it
+/// can reach itself (a loop without a barrier). GDS accesses are not followed and keep
+/// their meetings. Nothing is unordered in a program with an indirect exit.
+/// From trustno1-coder/VIctory-NVIDIA 89cfae29 (`lds_order`, there for its console waves'
+/// own meetings), with its pieces cut only at barriers that wait here. A read near an atomic
+/// may see different values in the two halves; it was taken as alike in every lane only by
+/// their `lane_uniform`'s LDS read rule, which this tree does not have.
+fn lds_order(p: &crate::ir::Program, st: &Structured, waits: impl Fn(usize) -> bool) -> HashSet<(usize, usize)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Read,
+        Write,
+        Atomic,
+    }
+    let n = st.exits.len().min(p.blocks.len());
+    let cut = |b: usize, i: &Inst| i.name() == "s_barrier" && waits(b);
+    // pieces: piece `first[b] + k` of block b lies after its k-th waiting barrier
+    let mut first = vec![0usize; n + 1];
+    for b in 0..n {
+        let barriers = p.blocks[b].insts.iter().filter(|i| cut(b, i)).count();
+        first[b + 1] = first[b] + barriers + 1;
+    }
+    let pieces = first[n];
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); pieces];
+    let mut accesses: Vec<Vec<(usize, usize, Kind)>> = vec![Vec::new(); pieces];
+    for b in 0..n {
+        let mut k = first[b];
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let name = inst.name();
+            if cut(b, inst) {
+                k += 1;
+                continue;
+            }
+            if !matches!(inst.fields, Fields::Ds { gds: false, .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            let kind = if name.starts_with("ds_read") {
+                Kind::Read
+            } else if name.starts_with("ds_write") {
+                Kind::Write
+            } else {
+                Kind::Atomic
+            };
+            accesses[k].push((b, i, kind));
+        }
+        let to: Vec<usize> = match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End => Vec::new(),
+            // (anywhere: every access stays ordered)
+            LaneExit::Indirect => return HashSet::new(),
+        };
+        succ[first[b + 1] - 1].extend(to.into_iter().filter(|&t| t < n).map(|t| first[t]));
+        // (the pieces of one block are not joined: a waiting barrier stands between them)
+    }
+    let mut pred: Vec<Vec<usize>> = vec![Vec::new(); pieces];
+    for (a, s) in succ.iter().enumerate() {
+        for &t in s {
+            pred[t].push(a);
+        }
+    }
+    // the pieces reachable from one (itself only on a cycle)
+    let reach = |edges: &Vec<Vec<usize>>, from: usize| -> Vec<bool> {
+        let mut seen = vec![false; pieces];
+        let mut stack = edges[from].clone();
+        while let Some(x) = stack.pop() {
+            if !seen[x] {
+                seen[x] = true;
+                stack.extend(edges[x].iter().copied());
+            }
+        }
+        seen
+    };
+    let mut out = HashSet::new();
+    for k in 0..pieces {
+        if accesses[k].is_empty() {
+            continue;
+        }
+        let (fwd, bwd) = (reach(&succ, k), reach(&pred, k));
+        let near: Vec<&(usize, usize, Kind)> =
+            (0..pieces).filter(|&x| x == k || fwd[x] || bwd[x]).flat_map(|x| accesses[x].iter()).collect();
+        let writes = near.iter().any(|a| a.2 == Kind::Write);
+        for &(b, i, kind) in &accesses[k] {
+            let ordered = match kind {
+                Kind::Read | Kind::Atomic => writes,
+                Kind::Write => fwd[k] || near.iter().any(|a| (a.0, a.1) != (b, i)),
+            };
+            if !ordered {
+                out.insert((b, i));
+            }
+        }
+    }
+    out
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -971,7 +1104,13 @@ fn meeting_mode() -> u32 {
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
-fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option<Vec<(bool, bool)>> {
+/// Accesses in `unordered` ([`lds_order`]) need no meeting and are left out of it.
+fn lds_meetings(
+    p: &crate::ir::Program,
+    st: &Structured,
+    all: &[bool],
+    unordered: &HashSet<(usize, usize)>,
+) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -1005,10 +1144,13 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
             continue;
         }
         let r = find(&mut region, b);
-        for i in &block.insts {
+        for (k, i) in block.insts.iter().enumerate() {
             let name = i.name();
             if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
                 continue;
+            }
+            if unordered.contains(&(b, k)) {
+                continue; // (no meeting: [`lds_order`])
             }
             if name.starts_with("ds_read") {
                 reads[r] = true;
@@ -1084,6 +1226,20 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_paired`].
+    static PAIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a console wave64 compute program lowered as for a host of 64-lane waves,
+/// console lanes and all (no split into two host waves, no group counter for the threads),
+/// and then each host lane given two console lanes (`bitcode::paired`, `emit::wave64_paired`):
+/// the instructions that made control flow of their own are named to it, and every LDS access
+/// gets a fence before it, since one host lane now makes the accesses of two console lanes.
+pub(super) fn with_paired<R>(f: impl FnOnce() -> R) -> R {
+    let was = PAIRED.replace(true);
+    let r = f();
+    PAIRED.set(was);
+    r
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -1241,6 +1397,28 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's [`super::disjoint_barriers`], for its thread only.
+    pub(super) static TEST_DISJOINT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's [`super::wave_meetings_lean`], for its thread only.
+    pub(super) static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`super::wave_meetings_lean`] (a test's own with `TEST_LEAN`).
+fn wave_meetings_lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAN.get() {
+        return on;
+    }
+    super::wave_meetings_lean()
+}
+
+/// [`super::disjoint_barriers`] (a test's own with `TEST_DISJOINT`).
+fn disjoint_barriers() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DISJOINT.get() {
+        return on;
+    }
+    super::disjoint_barriers()
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1450,6 +1628,13 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        // The console's early depth test, where it asks for one and the switch is on
+        // (`VICTORY_EARLY_DEPTH`, [`super::early_depth`]).
+        if let StageIo::Ps { db_shader_control, .. } = &x.native.io
+            && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth()) == super::EarlyDepth::Given
+        {
+            s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         // (Stores and atomics through flat global addresses go to title memory
         // through a view of ours too: a group barrier makes them visible to
@@ -1460,9 +1645,46 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        // The title's barriers a thread of the group may never reach, which
+        // leaves the others waiting on the host: those in blocks some lanes
+        // do not run, and all of them in a program with a loop closed by a
+        // plain jump (a lane still in it at the iteration limit leaves the
+        // program there, `abort_block`).
+        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            let mut place = vec![usize::MAX; p.blocks.len()];
+            for (n, &b) in order.iter().enumerate() {
+                place[b] = n;
+            }
+            let back = |from: usize, to: usize| {
+                let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+                at(from) != usize::MAX && at(to) <= at(from)
+            };
+            let cut_short = x
+                .st
+                .exits
+                .iter()
+                .enumerate()
+                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+            let all = all_lane_blocks(x.st);
+            (0..p.blocks.len())
+                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                .filter(|&b| {
+                    cut_short
+                        || all
+                            .as_ref()
+                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
+        // with `split_lds` and `VICTORY_WAVE_MEETINGS_LEAN`: the LDS accesses that need no
+        // meeting ([`lds_order`])
+        let mut lds_unordered: HashSet<(usize, usize)> = HashSet::new();
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
@@ -1493,6 +1715,8 @@ impl<'a> Lower<'a> {
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
+            // (paired: the program's console lanes are the host's, two to a host lane)
+            console_lanes |= PAIRED.get();
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
@@ -1501,7 +1725,7 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64 && host_max_wave() == 32 && !PAIRED.get() && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -1520,18 +1744,29 @@ impl<'a> Lower<'a> {
                     // two waves of 32, a group barrier before every LDS access keeps their order
                     // – where every thread of the group gets there (no lane branch around it,
                     // no guard), else a barrier would hang the group
-                    let lds = |i: &Inst| {
+                    // (with `VICTORY_WAVE_MEETINGS_LEAN`, in a group of several console waves,
+                    // only before the accesses whose order counts: [`lds_order`])
+                    if wave_meetings_lean() && group > 64 && group % 64 == 0 {
+                        let waits = |b: usize| match super::group_sync() {
+                            0 => false,
+                            1 => !fence_only.contains(&b),
+                            _ => true,
+                        };
+                        lds_unordered = lds_order(p, x.st, waits);
+                    }
+                    let lds = |b: usize, k: usize, i: &Inst| {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                            && !lds_unordered.contains(&(b, k))
                     };
                     if let Some(all) = all_lane_blocks(x.st) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
-                            blk.insts.iter().all(|inst| {
-                                !lds(inst) || all.get(b).copied().unwrap_or(false)
+                            blk.insts.iter().enumerate().all(|(k, inst)| {
+                                !lds(b, k, inst) || all.get(b).copied().unwrap_or(false)
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
+                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, &lds_unordered) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }
@@ -1539,7 +1774,9 @@ impl<'a> Lower<'a> {
                             // (the blocks whose LDS accesses not every lane runs: with the
                             // branches around them taken wave-wide they get their barriers)
                             for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
+                                if !all.get(b).copied().unwrap_or(false)
+                                    && blk.insts.iter().enumerate().any(|(k, inst)| lds(b, k, inst))
+                                {
                                     need(b);
                                 }
                             }
@@ -1585,7 +1822,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, &all, &lds_unordered).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -1599,7 +1836,7 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
-            } else if console_lanes && group > wave && ticket_on() {
+            } else if console_lanes && group > wave && ticket_on() && !PAIRED.get() {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -1608,40 +1845,6 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
-        // The title's barriers a thread of the group may never reach, which
-        // leaves the others waiting on the host: those in blocks some lanes
-        // do not run, and all of them in a program with a loop closed by a
-        // plain jump (a lane still in it at the iteration limit leaves the
-        // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
-            let order = crate::ir::reverse_postorder(&p.blocks);
-            let mut place = vec![usize::MAX; p.blocks.len()];
-            for (n, &b) in order.iter().enumerate() {
-                place[b] = n;
-            }
-            let back = |from: usize, to: usize| {
-                let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
-                at(from) != usize::MAX && at(to) <= at(from)
-            };
-            let cut_short = x
-                .st
-                .exits
-                .iter()
-                .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
-            let all = all_lane_blocks(x.st);
-            (0..p.blocks.len())
-                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
-                .filter(|&b| {
-                    cut_short
-                        || all
-                            .as_ref()
-                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -1755,6 +1958,12 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            lds_phase: (split_lds && disjoint_barriers()).then_some(super::disjoint::Phase::Unknown),
+            lds_unordered: if split_lds { lds_unordered } else { HashSet::new() },
+            #[cfg(test)]
+            meetings_left_out: 0,
+            #[cfg(test)]
+            meetings_unordered: 0,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -2394,6 +2603,10 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        // `with_paired`: the host blocks from where each instruction that made control flow
+        // began to where it ended.
+        let paired = PAIRED.get();
+        let mut lane_regions = Vec::new();
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
@@ -2477,13 +2690,26 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            // (a block's LDS accesses are followed from its start: other paths lead in)
+            self.lds_unknown();
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                let before = self.cur;
+                if paired && matches!(p.blocks[b].insts[i].fields, Fields::Ds { .. }) {
+                    // One host lane makes the LDS accesses of two console lanes: the last
+                    // access is done before a lane reads a word its partner wrote.
+                    let fence = self.s.m.i32(8);
+                    self.s.op(before, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[fence]);
+                }
                 self.inst(b, i)?;
+                if paired && before != self.cur {
+                    lane_regions.push((before, self.cur));
+                }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                    self.lds_unknown();
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
                     }
@@ -2507,6 +2733,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
+        if paired {
+            super::bitcode::paired::run(&mut self.s, &lane_regions, &self.tail).map_err(|why| unsupported(0, why))?;
+        }
         let wave_size = self.s.wave_size;
         Ok(Lowered {
             wave_size,
@@ -2519,6 +2748,12 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            meetings_left_out: self.meetings_left_out,
+            #[cfg(test)]
+            meetings_unordered: self.meetings_unordered,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4243,6 +4478,7 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        self.lds_unknown();
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -5067,7 +5303,7 @@ impl<'a> Lower<'a> {
             if self.exchange.as_ref().is_some_and(|e| !e.1) {
                 // a console wave of 64 run as two host waves: the lane named
                 // may be in the other one
-                return Err("a lane permute across two host waves");
+                return Err(LANE_PERMUTE_ACROSS);
             }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
@@ -5420,10 +5656,50 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
             // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            // half wrote is visible, and what it still reads is not overwritten (with
+            // `VICTORY_DISJOINT_BARRIERS`, not between accesses that cannot race: `disjoint.rs`;
+            // with `VICTORY_WAVE_MEETINGS_LEAN`, not before an access whose order does not
+            // count: `lds_order`)
+            let unordered = self.lds_unordered.contains(&(b, i));
+            let disjoint = match self.lds_phase {
+                Some(phase) => {
+                    let addr = match inst.fields {
+                        Fields::Ds {
+                            addr: Some(Operand::Vector { reg, .. }),
+                            ..
+                        } => inst.read(Reg::V(reg)).and_then(|a| match self.vals.get(&a) {
+                            Some(&Val::I32(v)) => Some((a, v)),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let (skip, next) = super::disjoint::step(phase, inst, &self.s.m, addr);
+                    // Both switches on: the meeting is left out where either says so. Where
+                    // `lds_order` leaves out one that `disjoint.rs` keeps, `next` (the access
+                    // alone, as after a meeting) would count on a meeting that is not there:
+                    // `disjoint.rs` gives way and knows nothing of the accesses since.
+                    self.lds_phase = Some(if unordered && !skip { super::disjoint::Phase::Unknown } else { next });
+                    skip
+                }
+                None => false,
+            };
+            let left_out = unordered || disjoint;
+            if !left_out {
+                let mode = self.s.m.i32(meeting_mode());
+                let void = self.s.t.void;
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            }
+            #[cfg(test)]
+            {
+                // (a meeting both leave out, once: as `lds_order`'s)
+                self.meetings_unordered += u32::from(unordered);
+                self.meetings_left_out += u32::from(disjoint && !unordered);
+            }
+        } else if matches!(
+            inst.fields,
+            Fields::Ds { .. } | Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } | Fields::Smem { .. } | Fields::Exp { .. }
+        ) {
+            self.lds_unknown();
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
@@ -5458,6 +5734,9 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                if let Some(phase) = &mut self.lds_phase {
+                    *phase = if waits { super::disjoint::Phase::Synced } else { super::disjoint::Phase::Unknown };
+                }
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -5505,9 +5784,18 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.lds_unknown();
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// The LDS accesses since the host waves last met are not known ([`Self::lds_phase`]): the
+    /// next one gets its meeting.
+    fn lds_unknown(&mut self) {
+        if let Some(phase) = &mut self.lds_phase {
+            *phase = super::disjoint::Phase::Unknown;
+        }
     }
 
     /// Whether `v` is a register no program reads as a number: a descriptor dword without
@@ -13038,7 +13326,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lds_order, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -13698,5 +13986,226 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// How many of the host waves' meetings before LDS accesses
+    /// `VICTORY_DISJOINT_BARRIERS` (`on`) leaves out of `words`, a wave64
+    /// compute program of 64 threads with 512 bytes of LDS run as two host
+    /// waves of 32.
+    fn meetings_left_out(words: &[u32], on: bool) -> u32 {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15 | 2 << 1,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let disjoint = super::TEST_DISJOINT.replace(Some(on));
+        let l = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_HOST_WAVE.set(wave);
+        super::TEST_DISJOINT.set(disjoint);
+        let l = l.unwrap();
+        assert_eq!(l.wave_size, Some(32), "split into host waves of 32");
+        l.meetings_left_out
+    }
+
+    const V_MOV_V1_0: u32 = 0x7E02_0280; // v_mov_b32 v1, 0
+    const V_LSHL_V1_3_V0: u32 = 0x3402_0083; // v_lshlrev_b32 v1, 3, v0
+    /// `ds_write_b32 v1, v0 offset:{offset}`.
+    fn write(offset: u8) -> [u32; 2] {
+        [0xD834_0000 | u32::from(offset), 0x0000_0001]
+    }
+    /// `ds_read_b32 v2, v1 offset:{offset}`.
+    fn read(offset: u8) -> [u32; 2] {
+        [0xD8D8_0000 | u32::from(offset), 0x0200_0001]
+    }
+    fn program(address: u32, parts: &[[u32; 2]]) -> Vec<u32> {
+        let mut w = vec![address];
+        w.extend(parts.iter().flatten());
+        w.push(S_ENDPGM);
+        w
+    }
+
+    #[test]
+    fn meetings_between_writes_of_other_constant_slots_are_left_out() {
+        let words = program(V_MOV_V1_0, &[write(0), write(4), write(8)]);
+        assert_eq!(meetings_left_out(&words, false), 0);
+        assert_eq!(meetings_left_out(&words, true), 2);
+        // The same slot again: its meeting stays.
+        let words = program(V_MOV_V1_0, &[write(0), write(4), write(0)]);
+        assert_eq!(meetings_left_out(&words, true), 1);
+    }
+
+    #[test]
+    fn meetings_between_writes_of_other_residues_of_a_stride_are_left_out() {
+        // Lane n writes bytes 8n and 8n + 4: no lane's bytes are another's.
+        let words = program(V_LSHL_V1_3_V0, &[write(0), write(4)]);
+        assert_eq!(meetings_left_out(&words, false), 0);
+        assert_eq!(meetings_left_out(&words, true), 1);
+        // Byte 8n + 8 is lane n + 1's 8(n + 1).
+        let words = program(V_LSHL_V1_3_V0, &[write(0), write(8)]);
+        assert_eq!(meetings_left_out(&words, true), 0);
+    }
+
+    #[test]
+    fn meetings_around_reads_stay_but_between_reads() {
+        // A read after a write and a write after a read keep theirs; a read
+        // after a read does not need one.
+        let words = program(V_MOV_V1_0, &[write(0), read(4), read(8), write(12)]);
+        assert_eq!(meetings_left_out(&words, false), 0);
+        assert_eq!(meetings_left_out(&words, true), 1);
+        // Right after the title's own s_barrier, the first access needs none.
+        let words = program(V_MOV_V1_0, &[[0xBF8A_0000, 0xBF80_0000], write(0)]); // s_barrier, s_nop 0
+        assert_eq!(meetings_left_out(&words, true), 1);
+    }
+
+    /// The host waves' meetings before LDS accesses left out of `words` (after a
+    /// `ds_swizzle_b32`, which makes it a program of console lanes), a wave64 compute program
+    /// of 128 threads (two console waves) with 512 bytes of LDS run as host waves of 32, with
+    /// `VICTORY_DISJOINT_BARRIERS` (`disjoint`) and `VICTORY_WAVE_MEETINGS_LEAN` (`lean`):
+    /// (left out by `disjoint.rs`, left out as their order does not count).
+    fn meetings_left_out_lean(words: &[u32], disjoint: bool, lean: bool) -> (u32, u32) {
+        let mut all = vec![0xD8D4_0000, 0x0300_0000]; // ds_swizzle_b32 v3, v0
+        all.extend_from_slice(words);
+        let code: Vec<u8> = all.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15 | 2 << 1,
+                threads: [128, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let was_disjoint = super::TEST_DISJOINT.replace(Some(disjoint));
+        let was_lean = super::TEST_LEAN.replace(Some(lean));
+        let l = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_HOST_WAVE.set(wave);
+        super::TEST_DISJOINT.set(was_disjoint);
+        super::TEST_LEAN.set(was_lean);
+        let l = l.unwrap();
+        assert_eq!(l.wave_size, Some(32), "split into host waves of 32");
+        (l.meetings_left_out, l.meetings_unordered)
+    }
+
+    const V_LSHL_V1_2_V0: u32 = 0x3402_0082; // v_lshlrev_b32 v1, 2, v0
+    const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F; // s_waitcnt lgkmcnt(0)
+    const S_BARRIER: u32 = 0xBF8A_0000;
+    /// `ds_add_u32 v1, v0 offset:{offset}`.
+    fn add(offset: u8) -> [u32; 2] {
+        [0xD800_0000 | u32::from(offset), 0x0000_0001]
+    }
+
+    /// After the title's barrier the lanes only read what was written before it and add with
+    /// atomics: those accesses need no meeting (trustno1-coder/VIctory-NVIDIA 89cfae29's
+    /// test); before it a lane writes its dword and reads it back, and those keep theirs.
+    #[test]
+    fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
+        let words = program(
+            V_LSHL_V1_2_V0,
+            &[write(0), read(0), [S_WAITCNT_LGKM, S_BARRIER], read(4), add(0)],
+        );
+        assert_eq!(meetings_left_out_lean(&words, false, false), (0, 0));
+        assert_eq!(meetings_left_out_lean(&words, false, true), (0, 2));
+        // `disjoint.rs` alone leaves out one of them (the first access after the barrier);
+        // with both, the meeting both leave out is counted once, as left out for its order.
+        assert_eq!(meetings_left_out_lean(&words, true, false), (1, 0));
+        assert_eq!(meetings_left_out_lean(&words, true, true), (0, 2));
+        // A plain write after the barrier: everything there keeps its meeting; the lone
+        // write before it does not need one.
+        let words = program(
+            V_LSHL_V1_2_V0,
+            &[write(0), [S_WAITCNT_LGKM, S_BARRIER], read(4), add(0), write(8)],
+        );
+        assert_eq!(meetings_left_out_lean(&words, false, false), (0, 0));
+        assert_eq!(meetings_left_out_lean(&words, false, true), (0, 1));
+        // Only atomics and reads in the whole program: none. `disjoint.rs` keeps every one
+        // (a read after an atomic, an atomic after a read, addresses it cannot follow): with
+        // both on, it gives way.
+        let words = program(V_LSHL_V1_2_V0, &[add(0), read(0), add(4)]);
+        assert_eq!(meetings_left_out_lean(&words, false, true), (0, 3));
+        assert_eq!(meetings_left_out_lean(&words, true, false), (0, 0));
+        assert_eq!(meetings_left_out_lean(&words, true, true), (0, 3));
+    }
+
+    /// Which accesses [`lds_order`] finds unordered, by the instruction's name in program
+    /// order, for the wave64 program `words`, with the title's barriers waiting or not.
+    fn unordered(words: &[u32], waits: bool) -> Vec<&'static str> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let set = lds_order(&p, &st, |_| waits);
+        let mut at: Vec<(usize, usize)> = set.into_iter().collect();
+        at.sort_unstable();
+        at.iter().map(|&(b, i)| p.blocks[b].insts[i].name()).collect()
+    }
+
+    #[test]
+    fn lds_order_is_cut_only_at_barriers_that_wait() {
+        let words = program(V_LSHL_V1_2_V0, &[write(0), [S_WAITCNT_LGKM, S_BARRIER], read(4), add(0)]);
+        // (the write alone before the barrier too)
+        assert_eq!(unordered(&words, true), ["ds_write_b32", "ds_read_b32", "ds_add_u32"]);
+        // A barrier without the wait (a block not every lane runs, `VICTORY_GROUP_SYNC`)
+        // orders nothing: the write before it is near the others.
+        assert_eq!(unordered(&words, false), Vec::<&str>::new());
+        // A lone write between barriers needs none; two do.
+        let words = program(V_LSHL_V1_2_V0, &[[S_WAITCNT_LGKM, S_BARRIER], write(0), [S_WAITCNT_LGKM, S_BARRIER]]);
+        assert_eq!(unordered(&words, true), ["ds_write_b32"]);
+        let words = program(V_LSHL_V1_2_V0, &[write(0), write(4)]);
+        assert_eq!(unordered(&words, true), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn lds_order_follows_a_loop_around_its_barrier() {
+        // loop: ds_read_b32; s_barrier; ds_write_b32; s_cbranch_scc0 loop: the next pass's read
+        // follows this pass's write without a barrier between.
+        let mut words = vec![V_LSHL_V1_2_V0];
+        words.extend(read(0));
+        words.extend([S_WAITCNT_LGKM, S_BARRIER]);
+        words.extend(write(0));
+        // s_cbranch_scc0 back to the read (word 1): simm16 = 1 - (its own word + 1)
+        let back = (1 - (words.len() as i32 + 1)) as i16 as u16;
+        words.push(0xBF84_0000 | u32::from(back));
+        words.push(S_ENDPGM);
+        assert_eq!(unordered(&words, true), Vec::<&str>::new());
     }
 }

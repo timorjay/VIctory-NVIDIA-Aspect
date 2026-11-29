@@ -327,8 +327,41 @@ Also in, off by default:
 - `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_SPANS_QUICK=1`, `VICTORY_SYNC_FINE=1`
   (readmet3xt-lab): the heaps' records read where they are, the spans' lock
   spared, finer jobs. Measured only on an AMD fork: compare them with `-More`.
-- `VICTORY_HELPER_PRIORITY=1` (or `2`): the helpers a submission joins run above
-  normal (or at highest). Unmeasured.
+- `VICTORY_HELPER_PRIORITY=1` (or `2`, `3`): the helpers a submission joins run
+  above normal (or at highest, or time-critical). Unmeasured here; upstream
+  turned `2` on. Seen before each helper job, so `VICTORY_AB` can switch it
+  (to 2, or the level given, and back to normal).
+- The submitting thread's helpers (`CPU-WORK`, see `docs/cpu-research.md`):
+  - `VICTORY_WIDE_OWN=0`: a caller waiting for its helpers runs any queued job
+    again, the relay's included, as before. It is on by default: a caller now
+    runs only its own jobs.
+  - `VICTORY_WIDE_PROBE_US=<us>`: a refresh flush does its items alone for that
+    long before it wakes a helper.
+  - `VICTORY_WIDE_TWO_ENDS=1`: the caller takes the short items from the back
+    while the helpers take the long ones from the front.
+  - `VICTORY_WIDE_WAIT_SPIN=<us>`: the caller alone stays awake that long for
+    its last job.
+
+  The last three are off by default. `VICTORY_AB` can switch all four; then the
+  probe is 100 us and the spin 50 us, unless their variables give a value.
+  The frame line "the submitting thread's work spread over helpers" shows the
+  time waited for helpers.
+- `VICTORY_SEND_THREAD=1`: a late submission's `ExecuteCommandLists` calls and
+  signals are sent by a thread of its own, and every other use of the drawing
+  queue, the present included, waits for it first. Off by default; not run in
+  the title yet. Check device removal over many starts before trusting it.
+- `VICTORY_TEXTURE_HASH_EVERY=<frames>` (8): how often a guarded texture the
+  guard saw no write to is hashed, by turns (`VICTORY_AB`: 64 and 8). A change
+  made through another view shows up to that many frames late.
+- `VICTORY_ASK_SERIAL=1`: one resetting write-watch asking at a time (a
+  reported kernel race between disjoint askings of one reservation; not seen
+  here). `VICTORY_ASK_EARLY` can now be switched by `VICTORY_AB`, and
+  `VICTORY_ASK_EARLY_MIN` (16) sets the count a piece needs.
+- Branch `CPU-WORK`'s second round adds about 60 more switches, all off by default. They are listed with what
+  each needs checked in [cpu-switches.md](cpu-switches.md).
+- `VICTORY_PAD_US=<us>` (diagnostics builds): a deliberate delay at the end of
+  each submission's preparing, to measure how much of the submitting thread's
+  time reaches the frame. Never for play.
 - `VICTORY_MEMORY_COPY_STEP=1`: `CopyMemoryToMemoryX` is deferred as a buffer
   copy. Within the noise here.
 - `VICTORY_NAN_SCRUB=3`: as 1, but an infinity becomes the largest finite

@@ -423,12 +423,28 @@ pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), staging]
 }
 
-/// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+/// Part of a block of mapped upload memory, back in the pool when dropped;
+/// or a buffer of a size class ([`classes`]), back among the kept ones.
+pub(crate) struct StagingPiece(Held);
+
+enum Held {
+    Piece(Piece),
+    Class(u64, Upload),
+}
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        match &self.0 {
+            Held::Piece(piece) => lock(&STAGING).give(*piece, now()),
+            Held::Class(size, memory) => {
+                // Let go of outside the lock.
+                let gone = lock(&CLASSES).give(*size, memory.clone(), now());
+                if gone.is_some() {
+                    CLASS_STATS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                drop(gone);
+            }
+        }
     }
 }
 
@@ -436,19 +452,23 @@ impl Drop for StagingPiece {
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     if !on() {
-        return None;
+        return class_staging(host, bytes);
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let mut pool = lock(&STAGING);
     let size = pool.block();
-    let (piece, memory, again) = pool.take(bytes, 512, now(), || {
+    let taken = pool.take(bytes, 512, now(), || {
         let (buffer, data) = host.upload_buffer(size)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
-    })?;
+    });
     drop(pool);
-    let owned = StagingPiece(piece);
+    // More than half a block: a buffer of a size class, if asked.
+    let Some((piece, memory, again)) = taken else {
+        return class_staging(host, bytes);
+    };
+    let owned = StagingPiece(Held::Piece(piece));
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {
@@ -458,6 +478,157 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
     Some((owned, memory.0, piece.start, data))
+}
+
+/// Whether the staging buffers the blocks do not take (more than half a
+/// block, [`staging_block`]; all of them with `VICTORY_TEXTURE_POOL=0`) are
+/// buffers of a size class that are kept when their texture lets go of
+/// them and used again (`VICTORY_STAGING_CLASSES=1`; off by default; also
+/// by `VICTORY_AB`), instead of made and let go of each time. The classes
+/// are quarter octaves from 64 KiB ([`class`]: a buffer is at most a quarter
+/// larger than asked), and at most [`classes_budget`] bytes are kept. A
+/// buffer given back rests as the blocks' pieces do ([`REST`]) and is
+/// zeroed where it is used again, as a new one is (levels not there yet
+/// must read as zeros). With `VICTORY_TEXTURE_WB_STAGING=1` staging buffers
+/// are made in other memory and none of this is asked.
+///
+/// stellarr-studio/kelvaroq patch 0012 (`STAGING_POOL_MB`, kelvaroq-render
+/// `upload_pool.rs`; GPL-3.0-or-later), where it replaced spare buffers by
+/// powers of two up to 8 MiB in a pool of 256 MiB. Theirs, a staging buffer
+/// had and written: BC7 2048 810.6 -> 428.6 us, RGBA8 2048 (22 MB, which
+/// is past half a block here) 2,376.8 -> 1,827.7 us. Here the smaller ones
+/// are pieces of blocks already.
+fn classes() -> bool {
+    crate::asked!("VICTORY_STAGING_CLASSES")
+}
+
+/// The most bytes [`classes`] keeps (`VICTORY_STAGING_CLASSES_MB`, read
+/// once): the PC's memory. Unless set, 64 MiB on a PC of less than 24 GB,
+/// 128 MiB on a larger one.
+fn classes_budget() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = std::env::var("VICTORY_STAGING_CLASSES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        asked.unwrap_or_else(|| if total_ram().is_some_and(|ram| ram >= 24 << 30) { 128 } else { 64 }).saturating_mul(1 << 20)
+    })
+}
+
+/// The PC's physical memory.
+fn total_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data, its length set as the call asks.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a valid out pointer.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+}
+
+/// The size class of a buffer of `bytes`: quarter octaves from 64 KiB, so
+/// that a class is at most a quarter more than asked (kelvaroq-render
+/// `upload_pool::class`).
+pub(crate) fn class(bytes: u64) -> u64 {
+    const LEAST: u64 = 64 << 10;
+    let b = bytes.max(LEAST);
+    let top = 63 - b.leading_zeros();
+    let step = 1u64 << top.saturating_sub(2);
+    b.div_ceil(step).saturating_mul(step)
+}
+
+/// The buffers [`classes`] keeps: by class, each with when it may be used
+/// again (oldest first); and their bytes.
+struct Classes<T> {
+    kept: BTreeMap<u64, VecDeque<(u64, T)>>,
+    bytes: u64,
+}
+
+impl<T> Classes<T> {
+    const fn new() -> Classes<T> {
+        Classes { kept: BTreeMap::new(), bytes: 0 }
+    }
+
+    /// A kept buffer of the class `size` that has rested, if there is one.
+    fn take(&mut self, size: u64, now: u64) -> Option<T> {
+        let list = self.kept.get_mut(&size)?;
+        if list.front().is_none_or(|&(ready, _)| ready > now) {
+            return None;
+        }
+        let (_, memory) = list.pop_front()?;
+        if list.is_empty() {
+            self.kept.remove(&size);
+        }
+        self.bytes -= size;
+        Some(memory)
+    }
+
+    /// Keeps a buffer of the class `size` within `most` bytes; hands it
+    /// back (to be let go of) past that, or with the switch off.
+    fn give(&mut self, size: u64, memory: T, now: u64) -> Option<T> {
+        self.give_within(size, memory, now, if classes() { classes_budget() } else { 0 })
+    }
+
+    fn give_within(&mut self, size: u64, memory: T, now: u64, most: u64) -> Option<T> {
+        if size != class(size) || self.bytes.saturating_add(size) > most {
+            return Some(memory);
+        }
+        self.bytes += size;
+        self.kept.entry(size).or_default().push_back((now + REST, memory));
+        None
+    }
+
+    /// Lets go of all of them.
+    fn clear(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.kept).into_values().flatten().map(|(_, memory)| memory).collect()
+    }
+}
+
+static CLASSES: Mutex<Classes<Upload>> = Mutex::new(Classes::new());
+
+/// Since the last frame line: staging buffers of a class taken from the
+/// kept ones, made, and let go of past the budget ([`classes`]).
+pub(crate) static CLASS_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The bytes [`classes`] keeps now.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn class_bytes() -> u64 {
+    lock(&CLASSES).bytes
+}
+
+/// [`staging`] of a buffer of a size class ([`classes`]); `None`: not asked,
+/// or past the budget.
+fn class_staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    if !classes() {
+        // Switched off while the title runs: what was kept goes.
+        let gone = {
+            let mut kept = lock(&CLASSES);
+            if kept.bytes == 0 { Vec::new() } else { kept.clear() }
+        };
+        drop(gone);
+        return None;
+    }
+    let size = class(bytes);
+    if size > classes_budget() {
+        return None;
+    }
+    let kept = lock(&CLASSES).take(size, now());
+    let memory = match kept {
+        Some(memory) => {
+            CLASS_STATS[0].fetch_add(1, Ordering::Relaxed);
+            // What is not detiled into it (an unmapped texture) uploads
+            // zeros, as from a buffer of its own.
+            // SAFETY: the buffer's mapping, `size` bytes, ours alone.
+            unsafe { std::ptr::write_bytes(memory.1, 0, bytes.min(size) as usize) };
+            memory
+        }
+        None => {
+            CLASS_STATS[1].fetch_add(1, Ordering::Relaxed);
+            let (buffer, data) = host.upload_buffer(size)?;
+            crate::host::name(&buffer, || format!("staging of textures (a buffer of {} KiB kept)", size >> 10));
+            Upload(buffer, data)
+        }
+    };
+    let (buffer, data) = (memory.0.clone(), memory.1);
+    Some((StagingPiece(Held::Class(size, memory)), buffer, 0, data))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -632,6 +803,43 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A class holds what was asked and is at most a quarter more, and is
+    /// its own class (`VICTORY_STAGING_CLASSES`).
+    #[test]
+    fn classes_are_at_most_a_quarter_more() {
+        for bytes in [1, 4096, 64 << 10, (64 << 10) + 1, 100_000, 1 << 20, (1 << 20) + 1, 3 << 20, 22_369_621, 1 << 30] {
+            let c = class(bytes);
+            let least = bytes.max(64 << 10);
+            assert!(c >= least && c <= least + least / 4, "{bytes} -> {c}");
+            assert_eq!(class(c), c);
+        }
+        assert_eq!(class(1), 64 << 10);
+        assert_eq!(class((1 << 20) + 1), (1 << 20) + (1 << 18));
+    }
+
+    /// Kept buffers are had again by class, after they rested, within the
+    /// budget; past it, or not of a class, they are handed back.
+    #[test]
+    fn kept_classes_rest_and_stay_within_the_budget() {
+        let mut kept = Classes::new();
+        let a = class(1 << 20);
+        assert!(kept.give_within(a, "a", 0, 3 << 20).is_none());
+        assert!(kept.give_within(a, "b", 10, 3 << 20).is_none());
+        assert_eq!(kept.give_within(class(2 << 20), "c", 0, 3 << 20), Some("c"));
+        assert_eq!(kept.give_within(a + 1, "d", 0, 3 << 20), Some("d"));
+        assert_eq!(kept.bytes, 2 * a);
+        assert_eq!(kept.take(a, REST - 1), None, "not rested");
+        assert_eq!(kept.take(a, REST), Some("a"));
+        assert_eq!(kept.take(a, REST), None, "the other rests till 10 ms later");
+        assert_eq!(kept.take(class(1 << 19), u64::MAX), None, "another class");
+        assert_eq!(kept.take(a, REST + 10), Some("b"));
+        assert_eq!(kept.bytes, 0);
+        assert!(kept.kept.is_empty());
+        assert!(kept.give_within(a, "e", 0, u64::MAX).is_none());
+        assert_eq!(kept.clear(), ["e"]);
+        assert_eq!(kept.bytes, 0);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {

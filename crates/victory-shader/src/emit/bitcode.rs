@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 pub mod census;
 pub mod opt;
+pub(super) mod paired;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -322,6 +323,165 @@ impl Module {
                 Const::Int(x) => Some(x),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is a 32-bit integer.
+    fn is_i32(&self, v: V) -> bool {
+        matches!(v, V::Const(_) | V::Inst(_)) && self.types[self.type_of(v).0 as usize] == TypeDef::Int(32)
+    }
+
+    /// The value of `v` where it is a 32-bit integer constant, or a short
+    /// expression of such constants (an `and` the lowering adds to a shift
+    /// amount, before the clean-up folds it). For `emit::disjoint`, after
+    /// ToLIManl/VIctory-Hydra's `known_u32`.
+    pub(crate) fn known_u32(&self, v: V) -> Option<u32> {
+        self.known_u32_within(v, 4)
+    }
+
+    fn known_u32_within(&self, v: V, depth: u8) -> Option<u32> {
+        if !self.is_i32(v) {
+            return None;
+        }
+        match v {
+            V::Const(_) => self.int_value(v).map(|x| x as u32),
+            V::Inst(i) if depth > 0 => {
+                let Op::Bin(op, a, b) = self.insts[i as usize].op else {
+                    return None;
+                };
+                let (x, y) = (self.known_u32_within(a, depth - 1)?, self.known_u32_within(b, depth - 1)?);
+                Some(match op {
+                    Bin::Add => x.wrapping_add(y),
+                    Bin::Sub => x.wrapping_sub(y),
+                    Bin::Mul => x.wrapping_mul(y),
+                    Bin::And => x & y,
+                    Bin::Or => x | y,
+                    Bin::Xor => x ^ y,
+                    Bin::Shl if y < 32 => x << y,
+                    Bin::LShr if y < 32 => x >> y,
+                    _ => return None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// An upper bound of the 32-bit integer `v` as unsigned, where one is
+    /// known: constants, a thread's index in its group (D3D12 groups hold at
+    /// most 1024 threads), and sums, products, shifts, `and`, `or`, selects
+    /// and `UMin` of those, without wrapping.
+    fn known_u32_max(&self, v: V, depth: u8) -> Option<u32> {
+        if let Some(c) = self.known_u32(v) {
+            return Some(c);
+        }
+        let V::Inst(i) = v else {
+            return None;
+        };
+        if depth == 0 || !self.is_i32(v) {
+            return None;
+        }
+        let max = |x: V| self.known_u32_max(x, depth - 1);
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
+                "dx.op.threadIdInGroup.i32" | "dx.op.flattenedThreadIdInGroup.i32" => Some(1023),
+                // UMin
+                "dx.op.binary.i32" if args.len() == 3 && self.known_u32(args[0]) == Some(40) => {
+                    match (max(args[1]), max(args[2])) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }
+                }
+                _ => None,
+            },
+            Op::Bin(Bin::And, a, b) => match (max(*a), max(*b)) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            },
+            Op::Bin(Bin::LShr, a, b) => {
+                let k = self.known_u32(*b).filter(|&k| k < 32)?;
+                Some(max(*a).unwrap_or(u32::MAX) >> k)
+            }
+            Op::Bin(Bin::Add | Bin::Or, a, b) => max(*a)?.checked_add(max(*b)?),
+            Op::Bin(Bin::Shl, a, b) => {
+                let k = self.known_u32(*b).filter(|&k| k < 32)?;
+                u32::try_from(u64::from(max(*a)?) << k).ok()
+            }
+            Op::Bin(Bin::Mul, a, b) => max(*a)?.checked_mul(max(*b)?),
+            Op::Select(_, a, b) => Some(max(*a)?.max(max(*b)?)),
+            _ => None,
+        }
+    }
+
+    /// A stride `s` (a multiple of 4 from 8 to 256) that the 32-bit integer
+    /// `v` is a multiple of, such that `v + o` for any `o` below `bound`
+    /// does not wrap modulo `s`: a power of two always (it divides 2^32),
+    /// any other stride only where `v` has a bound that keeps `v + o` below
+    /// 2^32. Recognised: `x << k`, `x * c`, `(x << k1) + (x << k2)` and a
+    /// multiple of the stride plus a constant multiple of it. For
+    /// `emit::disjoint`, after ToLIManl/VIctory-Hydra's `known_u32_stride`.
+    pub(crate) fn known_u32_stride(&self, v: V, bound: u64) -> Option<u32> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        if !self.is_i32(v) {
+            return None;
+        }
+        // Whether `v`, with the bound `top` of it, may take stride `s`.
+        let fits = |s: u32, top: Option<u32>| -> Option<u32> {
+            if !(8..=256).contains(&s) || !s.is_multiple_of(4) {
+                return None;
+            }
+            if s.is_power_of_two() || u64::from(top?) + bound <= u64::from(u32::MAX) {
+                Some(s)
+            } else {
+                None
+            }
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Shl, _, b) => {
+                let k = self.known_u32(b)?;
+                (3..=8).contains(&k).then(|| 1 << k)
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let (x, c) = match self.known_u32(b) {
+                    Some(c) => (a, c),
+                    None => (b, self.known_u32(a)?),
+                };
+                if c.is_power_of_two() {
+                    return fits(c, Some(0));
+                }
+                fits(c, self.known_u32_max(x, 10)?.checked_mul(c))
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                // `(x << k1) + (x << k2)`: x times 2^k1 + 2^k2.
+                if let (V::Inst(ia), V::Inst(ib)) = (a, b)
+                    && let (Op::Bin(Bin::Shl, xa, ka), Op::Bin(Bin::Shl, xb, kb)) =
+                        (&self.insts[ia as usize].op, &self.insts[ib as usize].op)
+                    && xa == xb
+                    && let (Some(ka), Some(kb)) = (self.known_u32(*ka), self.known_u32(*kb))
+                    && ka <= 7
+                    && kb <= 7
+                    && ka != kb
+                {
+                    let s = (1u32 << ka) + (1u32 << kb);
+                    let top = self.known_u32_max(*xa, 10).and_then(|x| x.checked_mul(s));
+                    if let Some(s) = fits(s, top) {
+                        return Some(s);
+                    }
+                }
+                // A multiple of the stride plus a constant multiple of it.
+                let (x, c) = match self.known_u32(b) {
+                    Some(c) => (a, c),
+                    None => (b, self.known_u32(a)?),
+                };
+                let s = self.known_u32_stride(x, bound)?;
+                if !c.is_multiple_of(s) {
+                    return None;
+                }
+                let top = if s.is_power_of_two() { Some(0) } else { self.known_u32_max(v, 10) };
+                fits(s, top)
+            }
             _ => None,
         }
     }

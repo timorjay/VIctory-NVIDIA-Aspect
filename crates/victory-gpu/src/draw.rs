@@ -68,8 +68,8 @@ thread_local! {
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
-    /// pass's own per frame.
-    static PASS_BUDGET: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    /// pass's own per frame, and whether it runs before a bake's draw.
+    static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -123,6 +123,86 @@ fn recheck_soon() -> bool {
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
 /// look reads 48 KiB, and a frame bakes up to sixteen times).
 const BAKE_AHEAD: [u64; 2] = [12, 2];
+
+/// Whether the pass over textures picked by index tells the queue what came
+/// of its slots a batch at a time ([`Tells`]; `VICTORY_QUEUE_BATCH=1`; off by
+/// default; also by `VICTORY_AB`: what is held is told when the pass ends
+/// either way).
+///
+/// trustno1-coder/VIctory-NVIDIA abf1020d (`VICTORY_QUEUE_BATCH`, on by
+/// default there; GPL-3.0): a take of the queue's lock for a batch, where
+/// each slot took it once or twice (90,000-250,000 slots in 5 s of a
+/// cutscene, while the title's recording threads took it for every record
+/// they made); the pass had spent 143-400 ms per 5 s of cutscene waiting
+/// for that lock (their lock-by-place counters, 4cee21f3). With the queue's
+/// marks (`VICTORY_QUEUE_MARKS`) and `VICTORY_STAGED_ASK_ALL=0` there, the
+/// gameplay frame 39.5 -> 33.9 ms, p95 54 -> 34.7 ms ("Chain z1"; no
+/// figure for this alone).
+fn queue_batch() -> bool {
+    crate::asked!("VICTORY_QUEUE_BATCH")
+}
+
+/// Whether the pass takes what the queue knows of a slot looked at again
+/// (`TextureQueue::checked`, a recheck's memory and fingerprint) with the
+/// slots due, in the same take of the lock, instead of asking it slot by
+/// slot under the lock each time (`VICTORY_QUEUE_DUE_KNOWN=1`; off by
+/// default; also by `VICTORY_AB`, read once a pass). What was taken is used
+/// only while the queue's marks say it holds the write handed out still;
+/// else asked then, as before. From the same commit (abf1020d, part of its
+/// `VICTORY_QUEUE_BATCH`).
+fn queue_due_known() -> bool {
+    crate::asked!("VICTORY_QUEUE_DUE_KNOWN")
+}
+
+/// What the pass over textures picked by index found of its slots, told to
+/// the queue [`Tells::BATCH`] slots at a time and when the pass ends
+/// (`HostHeap::texture_slots_told`), with [`queue_batch`]; else each at once,
+/// as before. A slot's entry is told of after a few more slots' work, as it
+/// would be had the pass's thread been held up for that long: the queue drops
+/// what is told of a write that is not the one it holds now
+/// (`TextureQueue::same`), as it does when another thread wrote the slot
+/// between the pass's look and its tell.
+struct Tells<'a> {
+    host: &'a crate::descriptor::host::HostHeap,
+    told: Vec<(u32, u64, crate::descriptor::host::Told)>,
+}
+
+impl Tells<'_> {
+    /// Few slots' work (some microseconds each), so that a pass that takes
+    /// the slots due meanwhile on another thread finds few of these told
+    /// late.
+    const BATCH: usize = 16;
+
+    fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
+        use crate::descriptor::host::Told;
+        if !queue_batch() {
+            let host = self.host;
+            match what {
+                Told::Done(again) => host.texture_slot_done(index, write, again),
+                Told::Recheck(due, at, print, looks, uploaded) => {
+                    host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
+                }
+                Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
+                Told::Held(due) => host.texture_slot_held(index, write, due),
+            }
+            return;
+        }
+        self.told.push((index, write, what));
+        if self.told.len() >= Self::BATCH {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        self.host.texture_slots_told(&mut self.told);
+    }
+}
+
+impl Drop for Tells<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
 
 /// What [`crate::descriptor::host::HostHeap::texture_news`] said when the
 /// pass before a bake last served all there was, plus one (0: it did not):
@@ -325,6 +405,13 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Mesh records launched by the card (`crate::launch`): nothing that
+    /// may write arguments was recorded since our last wait for every
+    /// shader write (where a batch would have been opened anew).
+    launch_ordered: bool,
+    /// A dispatch since the title's last wait, which under
+    /// `VICTORY_INDIRECT_BATCH=2`'s reading counts from that wait on.
+    launch_wrote: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -809,6 +896,10 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         crate::book::root(gpu, len);
         return Some(gpu);
     }
+    // (Behind a copy at its place that wrote them: as the card has them here.)
+    if let Some((_, gpu)) = list.place_constant(address as usize, len as usize) {
+        return Some(gpu);
+    }
     list.fill_scratch(address as *const u8, len)
 }
 
@@ -1049,6 +1140,7 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
+        crate::host::warm::offer(self.heaps[0]);
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -1539,6 +1631,13 @@ impl State {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
+        // A texture detiled on the card since the last bind (an upload for
+        // a copy, or the ones just above) set the shader's own compute root
+        // signature and pipeline (`crate::texture::card`).
+        if list.card_state.swap(false, Ordering::Relaxed) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1784,6 +1883,15 @@ impl State {
                     return false;
                 }
             }
+        }
+        // A texture this bind uploaded was detiled on the card, whose shader
+        // replaced the pipeline, and the compute root signature with a
+        // dispatch's root arguments (`crate::texture::card`): bound again.
+        // Its uploads are recorded by now, so that binding records none.
+        if list.card_state.swap(false, Ordering::Relaxed) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            return self.bind(list, p, compute);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -2086,9 +2194,9 @@ impl State {
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
-            (left, 2 << 30)
+            (left, 2 << 30, true)
         } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            (early_ms, 64 << 20, false)
         } else {
             return;
         };
@@ -2289,15 +2397,35 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        // (And with `queue_due_known`, what the queue knew of each, `known`;
+        // else none, and each is asked at its turn.)
+        let due_known = queue_due_known();
+        let take = |frame: u64, max: usize| {
+            if due_known {
+                host.texture_slots_due_known(frame, max)
+            } else {
+                let (due, census) = host.texture_slots_due(frame, max);
+                (due, Vec::new(), census)
+            }
+        };
+        let (mut due, mut known, census) = take(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
-            let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+            let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+            let (ahead, ahead_known, _) = take(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            let mut ahead_known = ahead_known.into_iter();
+            for slot in ahead {
+                let knew = ahead_known.next().flatten();
+                if !taken.contains(&slot.0) {
+                    due.push(slot);
+                    if due_known {
+                        known.push(knew);
+                    }
+                }
+            }
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -2357,15 +2485,33 @@ impl State {
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
         let (span, bytes_at_most) = match PASS_BUDGET.get() {
-            Some((ms, bytes)) => {
+            Some((ms, bytes, _)) => {
                 (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
             }
             None => (span, per_frame),
         };
+        // A frame's runs of the pass (its own and the early one, not those
+        // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
+        // ([`texspk_pass_ms`]).
+        let frame_pass = !baking && !PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let capped = texspk_pass_ms().filter(|_| frame_pass);
+        let span = match capped {
+            Some(cap) => {
+                if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+                }
+                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
+            }
+            None => span,
+        };
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        use crate::descriptor::host::Told;
+        let mut known = known.into_iter();
         for (index, write) in due {
+            let knew = known.next();
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
@@ -2395,15 +2541,20 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+            // What the queue knew of it when the slots due were taken
+            // (`queue_due_known`), while its marks say it holds the write
+            // handed out still; else asked now.
+            let checked = match knew {
+                Some(knew) if host.texture_slot_write(index) == Some(write) => knew,
+                _ => host.texture_slot_checked(index),
+            };
+            if let Some((at, len, print, looks, uploaded)) = checked {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
-                        }
-                        None => host.texture_slot_done(index, write, None),
-                    }
+                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                        None => Told::Done(None),
+                    });
                     continue;
                 }
                 if recheck_soon() {
@@ -2442,7 +2593,7 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
-                    host.texture_slot_later(index, write, frame, most);
+                    tells.tell(index, write, Told::Later(frame, most));
                     continue;
                 }
                 host.texture_slot_here(index);
@@ -2450,7 +2601,7 @@ impl State {
                 if mapped < len {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        host.texture_slot_later(index, write, frame, most);
+                        tells.tell(index, write, Told::Later(frame, most));
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {
@@ -2467,7 +2618,7 @@ impl State {
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
-                host.texture_slot_done(index, write, None);
+                tells.tell(index, write, Told::Done(None));
                 continue;
             }
             // From here on a host texture is made: not without room. The
@@ -2492,7 +2643,7 @@ impl State {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
+                        tells.tell(index, write, Told::Held(frame + most));
                         if refused > 1024 {
                             break;
                         }
@@ -2535,7 +2686,7 @@ impl State {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
                     at_once();
-                    host.texture_slot_done(index, write, None);
+                    tells.tell(index, write, Told::Done(None));
                     continue;
                 }
             };
@@ -2544,7 +2695,7 @@ impl State {
             if !title_fills {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
-                host.texture_slot_done(index, write, None);
+                tells.tell(index, write, Told::Done(None));
                 continue;
             }
             // A texture that has a staging buffer now is one draws read
@@ -2572,13 +2723,14 @@ impl State {
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                match memory {
+                let what = match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        Told::Recheck(frame + again_in, (at, len), print, 0, frame)
                     }
-                    None => host.texture_slot_done(index, write, again),
-                }
+                    None => Told::Done(again),
+                };
+                tells.tell(index, write, what);
                 continue;
             }
             // The first upload of a texture no list has used: on a queue of
@@ -2660,7 +2812,7 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, again);
+                tells.tell(index, write, Told::Done(again));
                 continue;
             }
             // Uploaded: the list holds the staging buffer until it has run;
@@ -2682,17 +2834,26 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            match memory {
+            let what = match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    Told::Recheck(frame + again_in, (at, len), print, 0, frame)
                 }
-                None => host.texture_slot_done(index, write, again),
-            }
+                None => Told::Done(again),
+            };
+            tells.tell(index, write, what);
         }
+        // Told before anything after the loop looks at the queue.
+        tells.flush();
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        if capped.is_some() {
+            PASS_FRAME_NANOS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if !served {
+                PASS_CAPPED.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -3169,8 +3330,15 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    match self.launch_stage() {
+                        // The pipeline's launch stage runs the groups
+                        // (`crate::launch`): the count as a root constant.
+                        Some(launch) => {
+                            crate::launch::record(list, launch.roots, crate::launch::Launch::Direct(x.min(65_535)));
+                        }
+                        // SAFETY: an open list with everything set.
+                        None => unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) },
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.add(1);
@@ -3580,12 +3748,24 @@ impl State {
                 let used = entries().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // (Behind a copy at its place that wrote them: as the
+                        // card has them here, `VICTORY_PLACED_SNAPSHOT`.)
+                        if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
+                        // (Shown on the host copy of their title memory, with no
+                        // fill to wait for, `VICTORY_DIRECT_CONSTANTS`.)
+                        if let Some((buffer, gpu)) = list.direct_constant(address as usize, size, (std::ptr::from_ref(heap) as usize, index)) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
+                        list.defer_constants(to, address as *const u8, size as usize, slot, (&buffer, gpu));
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
@@ -3843,6 +4023,11 @@ impl State {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
         }
+        if batches() == 2 {
+            self.launch_wrote = true;
+        } else {
+            self.launch_ordered = false;
+        }
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
@@ -3850,6 +4035,7 @@ impl State {
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+            self.launch_ordered = false;
         }
     }
 
@@ -3857,6 +4043,7 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.launch_ordered = false;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -3864,6 +4051,77 @@ impl State {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
+        if std::mem::take(&mut self.launch_wrote) {
+            self.launch_ordered = false;
+        }
+    }
+
+    /// The launch stage of the pipeline the next draw binds
+    /// (`crate::launch`), if it has one.
+    fn launch_stage(&self) -> Option<&'static crate::pipeline::host::Launch> {
+        crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)?.launch.as_ref()
+    }
+
+    /// Before a launched record: our wait for every earlier shader write,
+    /// where a batch of clamps would have been opened anew (something that
+    /// may write arguments since the last one, or a host list of its own).
+    fn launch_order(&mut self, list: &HostList) {
+        const LAUNCH_USE: usize = usize::MAX - 0x79;
+        let fresh = list.first_use(LAUNCH_USE);
+        if fresh || !self.launch_ordered {
+            crate::launch::wait(list);
+            self.launch_ordered = true;
+        }
+    }
+
+    /// Indirect mesh records without a count buffer launched by the
+    /// pipeline's stage (`crate::launch`): `max` records `stride` bytes
+    /// apart at `offset` of the copy `args`, each read by its draw where
+    /// the title wrote it. `None` if they go the clamp's way instead (no
+    /// stage, more records than are launched one by one, or not 4-byte
+    /// aligned).
+    #[allow(clippy::too_many_arguments)]
+    fn launched(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        offset: u64,
+        (stride, max, len): (u32, u32, u64),
+        p: &HostPipeline,
+    ) -> Option<bool> {
+        /// The most records of one call launched one by one.
+        const MOST: u32 = 64;
+        let launch = self.launch_stage()?;
+        if max > MOST || !offset.is_multiple_of(4) || !stride.is_multiple_of(4) {
+            return None;
+        }
+        self.window = None;
+        // As for the clamp: the title's CPU side of the records, at the
+        // submission; the list holds the copy from here on.
+        args.refresh(list, arguments, len);
+        if !self.prepare_for(list, false, true) {
+            return Some(false);
+        }
+        self.launch_order(list);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect kind 10 max {max} at {arguments:#x} launched"), false));
+        #[cfg(feature = "diagnostics")]
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, max, &self.user);
+        // SAFETY: a live buffer.
+        let base = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+        self.mesh_scissor(list, true);
+        let mut ran = true;
+        for i in 0..max {
+            let at = base + u64::from(i) * u64::from(stride);
+            ran &= crate::launch::record(list, launch.roots, crate::launch::Launch::Record(at));
+        }
+        self.mesh_scissor(list, false);
+        self.drew(Some(p));
+        if ran {
+            DRAWN.add(1);
+        }
+        Some(ran)
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
@@ -3993,6 +4251,19 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // Mesh records without a count buffer, of a pipeline with the launch
+        // stage: each draw reads its record itself (`crate::launch`), no
+        // clamp of ours before it.
+        if kind == MESH
+            && count.is_none()
+            && crate::launch::on()
+            && let Some(ran) = self.launched(list, &args, arguments, args.offset(arguments), (stride, max, len), p)
+        {
+            if !ran {
+                why("prepare failed, or no budget for the launch");
+            }
+            return ran;
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -4093,6 +4364,23 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // A mesh call the launch stage does not take (a count buffer, more
+        // records than are launched one by one): the same pipeline without
+        // the stage (`crate::launch`).
+        if kind == MESH
+            && let Some(launch) = self.launch_stage()
+        {
+            let Some(plain) = launch.plain() else {
+                why("no host pipeline without the launch stage");
+                return false;
+            };
+            // SAFETY: an open list and a live pipeline of the same root
+            // signature; the list keeps it.
+            unsafe { list.list.SetPipelineState(plain) };
+            list.keep(plain);
+            self.host_pipeline = plain.as_raw() as usize;
+            crate::launch::plain();
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -4631,6 +4919,63 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds its runs
+/// of the pass over textures picked by index took ([`texspk_pass_ms`]).
+static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: runs of that pass, under [`texspk_pass_ms`], that left
+/// slots due for a later run.
+static PASS_CAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// [`PASS_CAPPED`], for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pass_capped() -> u64 {
+    PASS_CAPPED.load(Ordering::Relaxed)
+}
+
+/// The milliseconds a frame's runs of the pass over textures picked by index
+/// take together at most (`VICTORY_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or 0,
+/// the default: each run within `VICTORY_TEXTURE_STAGE_MS` alone, as before;
+/// with `VICTORY_AB` naming it, 8 or the variable's value, and none). The
+/// slots left wait for the next frame's runs, as those past a run's time do
+/// now; the runs before a bake keep their own budget.
+///
+/// Upstream trustno1-coder/VIctory-NVIDIA `texspk_pass_ms` (set to 8 by
+/// KyleS98/VIctory-Neo's launcher): the pass runs several times a frame (its
+/// own, and the early one at the frame's first draw), on a thread that records
+/// the frame; walking through the world it took 2.2-2.7 s of each 5 seconds
+/// in the stretches with frames over 50 ms. With 8 (RTX 4090, Ryzen 9
+/// 7950X3D, DLSS Quality, no frame cap, the walking route of the first boat
+/// mission) the mean went from 39.4 to 47.0 fps. What changes for the
+/// picture: in such a burst a texture picked by index may show a frame or
+/// more later (its slot shows what it showed until then). Check with
+/// captures of a streaming stretch before keeping it.
+fn texspk_pass_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXSPK_PASS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms.min(1000))
+    });
+    #[cfg(feature = "diagnostics")]
+    let ms = match crate::ab::pick("VICTORY_TEXSPK_PASS_MS") {
+        Some(true) => ms.or(Some(8)),
+        Some(false) => None,
+        None => ms,
+    };
+    ms
+}
+
+/// A run's time within the frame's cap of `cap_ms` milliseconds when the
+/// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
+fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
+    let cap = std::time::Duration::from_millis(cap_ms);
+    span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -4647,6 +4992,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn a_frames_pass_runs_share_the_texspk_cap() {
+        use super::pass_span_left;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // The first run of a frame: the run's own time, or the cap if less.
+        assert_eq!(pass_span_left(ms(16), 8, 0), ms(8));
+        assert_eq!(pass_span_left(ms(4), 8, 0), ms(4));
+        // Later runs: what the frame has left.
+        assert_eq!(pass_span_left(ms(16), 8, 5_000_000), ms(3));
+        // Spent: nothing (the run stops at its first slot).
+        assert_eq!(pass_span_left(ms(16), 8, 9_000_000), Duration::ZERO);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
