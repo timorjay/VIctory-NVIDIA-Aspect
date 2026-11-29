@@ -916,24 +916,28 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// A copy's offsets that [`card_dirty`] took, in order and joined: shared
+/// with the copy's [`SentRuns`] with [`card_dirty_shared`].
+pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
+
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
-struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+struct SentRuns(Vec<(u64, DirtyRanges)>);
 
 impl SentRuns {
     #[cfg(test)]
     fn note(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
-        self.note_joined(number, joined(ranges));
+        self.note_joined(number, Arc::new(joined(ranges)));
     }
 
     /// `ranges` are in order and joined.
-    fn note_joined(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
+    fn note_joined(&mut self, number: u64, ranges: DirtyRanges) {
         if ranges.is_empty() {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => *all = Arc::new(joined([all.as_slice(), ranges.as_slice()].concat())),
             None => self.0.push((number, ranges)),
         }
     }
@@ -972,11 +976,12 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     let flags = dirty_flags();
+    let shared = card_dirty_shared();
     carded.retain(|(weak, touched)| {
         // (The asking below would find the same mark down and take nothing.)
         if flags && !touched.load(Ordering::Acquire) {
@@ -991,11 +996,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
+                    // (The same ranges, or a copy of them as before.)
+                    sent.note_joined(sent_as, if shared { ranges.clone() } else { Arc::new(ranges.to_vec()) });
                 }
                 // The masks with them, numbered as they are (a copy with
                 // masks alone is there with no range): the send takes their
@@ -1011,6 +1017,23 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         true
     });
     out
+}
+
+/// Whether the ranges [`card_dirty`] takes are shared by `Arc` with the
+/// copy's notes of what went up ([`SentRuns`]) instead of copied for them
+/// (with the relay, every send: thousands of ranges a copy), and two smaller
+/// steps of the same pull request: the hash passes over the ranges sent up
+/// do not work out the pieces again of a range that lies in the piece the
+/// last one did (`host::card_rec`), and `Batch::flush_one` with no refresh
+/// pending looks nothing up (`VICTORY_CARD_DIRTY_SHARED=1`, off by default;
+/// with `VICTORY_AB` naming it, on and off while the title runs). The same
+/// ranges, passes and refreshes either way (the tests in `card_rec`).
+/// trustno1-coder/VIctory-NVIDIA#1345 (qlfu), with the rest of it (in this
+/// tree as `VICTORY_DECLARE_ACROSS_LISTS`, `VICTORY_BATCH_DECLARED` and
+/// `VICTORY_SEND_ONE_PASS`): "copies in the card's memory" 11.7-12.6 ms to
+/// 8.7-11.4 ms, 1.6 % more frames.
+pub(crate) fn card_dirty_shared() -> bool {
+    crate::asked!("VICTORY_CARD_DIRTY_SHARED")
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -1385,9 +1408,95 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     (lo & !15, hi.next_multiple_of(16))
 }
 
+/// The hash passes' runs over offsets `each` of a copy of `len` bytes of
+/// title memory from `start` on, as [`Shadow::card_run`] makes them, the
+/// next of the same pieces folded in (`host::card_rec`'s folding with
+/// `joins`, before the same pieces are joined): with
+/// [`card_dirty_shared`], a range that lies in the one piece of the run
+/// before it only widens that run, and its pieces are not worked out again
+/// (tens of thousands of ranges a frame, mostly a few words each, beside
+/// one another). trustno1-coder/VIctory-NVIDIA#1345 (qlfu).
+fn card_runs_folded_of(start: usize, len: usize, each: impl Iterator<Item = (usize, usize)>) -> Vec<CardSpan> {
+    let mut runs: Vec<CardSpan> = Vec::new();
+    // The offsets of the last run's piece, if it has one alone.
+    let mut piece: Option<(usize, usize)> = None;
+    for (a, b) in each {
+        let to = b.min(len);
+        if let (Some((lo, hi)), Some(last)) = (piece, runs.last_mut()) {
+            // (`card_run`'s cut, and its one piece is the last run's.)
+            let from = a.min(to.saturating_sub(1));
+            if from < to && lo <= from && to <= hi {
+                last.to = last.to.max(to as u32);
+                continue;
+            }
+        }
+        let run = card_span_of(start, a.min(to.saturating_sub(1)), to);
+        match runs.last_mut() {
+            Some(last) if (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+            _ => {
+                piece = (run.pieces == 1).then(|| piece_at(start, len, run.first as usize));
+                runs.push(run);
+            }
+        }
+    }
+    runs
+}
+
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_here, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_runs_folded_of, card_span_of, joined, joined_here, joined_piece_runs};
+
+    /// The runs folded without working out again the pieces of a range in
+    /// the last run's one piece are those of working out every range's
+    /// (`card_run`) and folding the next of the same pieces in, as
+    /// `host::card_rec` does: ranges in order, few words beside one another,
+    /// over piece ends, past the copy's end, out of order (the masked
+    /// pages' ranges come after the others), at starts inside a piece.
+    #[test]
+    fn folded_runs_are_those_of_every_range() {
+        let folded = |start: usize, len: usize, ranges: &[(usize, usize)]| {
+            let mut runs: Vec<CardSpan> = Vec::new();
+            for &(a, b) in ranges {
+                let to = b.min(len);
+                let run = card_span_of(start, a.min(to.saturating_sub(1)), to);
+                match runs.last_mut() {
+                    Some(last) if (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                    _ => runs.push(run),
+                }
+            }
+            runs
+        };
+        let mut seed = 31u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for round in 0..500 {
+            let start = 0x1000_0000 + 16 * (random() % (2 * PIECE / 16));
+            let len = 1 + random() % (6 * PIECE);
+            let mut ranges = Vec::new();
+            let mut at = random() % 64;
+            while at < len + PIECE && ranges.len() < 400 {
+                let n = match random() % 6 {
+                    0 => PIECE / 2 + random() % (2 * PIECE),
+                    1 => 1 + random() % 300,
+                    _ => 4 * (1 + random() % 16),
+                };
+                ranges.push((at, at + n));
+                at += n + random() % (PIECE / 4);
+            }
+            // Some out of order after them, as the masked pages' are.
+            for _ in 0..random() % 4 {
+                let a = random() % (len + 64);
+                ranges.push((a, a + 1 + random() % (PIECE + 64)));
+            }
+            assert_eq!(card_runs_folded_of(start, len, ranges.iter().copied()), folded(start, len, &ranges), "round {round}");
+        }
+        // Each range in the last one's piece, and one back in the piece
+        // before after them.
+        let ranges = [(8, 16), (20, 40), (PIECE - 4, PIECE), (PIECE + 8, PIECE + 12), (PIECE - 8, PIECE - 4)];
+        assert_eq!(card_runs_folded_of(0x2000_0000, 4 * PIECE, ranges.iter().copied()), folded(0x2000_0000, 4 * PIECE, &ranges));
+    }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -3637,6 +3746,101 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Whether [`Shadow::take`] compares title memory with the CPU's side and
+/// writes what differs in one pass, 32 bytes at a time
+/// ([`word_runs_and_update`]; `VICTORY_SHADOW_FUSED_UPDATE=1`, off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+/// Off: [`dword_runs`] finds the runs byte by byte and each is copied after
+/// it. The same runs and the same bytes either way (the test in
+/// `merge_tests`). trustno1-coder/VIctory-NVIDIA#1637 (Bazovsky): about
+/// 80,000 runs and as many small copies a frame gone, part of 2.6 ms less on
+/// the submitting thread with the PR's other two changes.
+fn shadow_fused_update() -> bool {
+    crate::asked!("VICTORY_SHADOW_FUSED_UPDATE")
+}
+
+/// [`dword_runs`] (no gap) of `held` against `title`, with each run written
+/// from `title` into `held` as it is found: one pass over both, no copy a
+/// run. `before` is called once, before the first byte is written, if
+/// anything is (so that what has to go before a write, goes before it).
+/// The runs are those of `dword_runs(at, held, title, 0)` and `held` ends
+/// as `title`'s bytes in them, whichever way it is done.
+fn word_runs_and_update(at: usize, held: &mut [u8], title: &[u8], before: impl FnMut()) -> Vec<(usize, usize)> {
+    let mut before = before;
+    #[cfg(target_arch = "x86_64")]
+    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_and_update_avx2(held, title, &mut before) };
+    }
+    let runs = dword_runs(at, held, title, 0);
+    if !runs.is_empty() {
+        before();
+    }
+    for &(a, len) in &runs {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+    }
+    runs
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_and_update_avx2(held: &mut [u8], title: &[u8], before: &mut impl FnMut()) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    };
+    let mut first_write = true;
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let (tv, hv) = unsafe {
+                (_mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast()), _mm256_loadu_si256(held.as_ptr().add(i + 32 * k).cast()))
+            };
+            let m = !_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(tv, hv))) as u8;
+            if m != 0 {
+                if first_write {
+                    first_write = false;
+                    before();
+                }
+                // The dwords that are the same in both are stored as they
+                // are: all 32 bytes go, in one store.
+                // SAFETY: as above; `held` is the caller's alone.
+                unsafe { _mm256_storeu_si256(held.as_mut_ptr().add(i + 32 * k).cast(), tv) };
+            }
+            differ |= u64::from(m) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            if first_write {
+                first_write = false;
+                before();
+            }
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -3726,7 +3930,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_and_update};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -3922,6 +4126,69 @@ mod merge_tests {
         }
     }
 
+    /// One pass that compares and writes finds the runs of `dword_runs` and
+    /// leaves the bytes of copying each, with `before` called once before
+    /// any write and not at all when nothing differs: by 256 bytes and in
+    /// the tail after them, at a start that is not whole words, and over
+    /// lengths that are not.
+    #[test]
+    fn word_runs_and_update_are_dword_runs_and_their_copies() {
+        let mut seed = 19u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let check = |at: usize, held: &[u8], title: &[u8], what: &str| {
+            let runs = dword_runs(at, held, title, 0);
+            let mut copied = held.to_vec();
+            for &(a, len) in &runs {
+                copied[a..a + len].copy_from_slice(&title[a..a + len]);
+            }
+            let mut got = held.to_vec();
+            let mut calls = 0;
+            let got_runs = word_runs_and_update(at, &mut got, title, || calls += 1);
+            assert_eq!(got_runs, runs, "runs ({what})");
+            assert_eq!(got, copied, "bytes ({what})");
+            assert_eq!(got, title, "all of it ({what})");
+            assert_eq!(calls, usize::from(!runs.is_empty()), "before ({what})");
+        };
+        for round in 0..300 {
+            let n = 4 * (random() as usize % 1100);
+            let held: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut title = held.clone();
+            for _ in 0..random() % 200 {
+                if n == 0 {
+                    break;
+                }
+                let at = random() as usize % n;
+                let len = (random() as usize % 40).min(n - at);
+                for b in &mut title[at..at + len] {
+                    *b = random() as u8;
+                }
+            }
+            check(0x1000, &held, &title, &format!("round {round}"));
+            // Only the tail after the last 256 bytes differs.
+            let mut tail = held.clone();
+            if n % 256 != 0 {
+                tail[n - 1] ^= 0x80;
+            }
+            check(0x1000, &held, &tail, &format!("tail of round {round}"));
+        }
+        // The other way: a start or a length that is not whole words.
+        for &(at, n) in &[(0x1001, 0), (0x1001, 1), (0x1001, 19), (0x1003, 275), (0x1000, 37), (0x1002, 1030)] {
+            let held: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let title: Vec<u8> = held.iter().enumerate().map(|(i, &b)| if i % 3 == 0 { b ^ 0x5a } else { b }).collect();
+            check(at, &held, &title, &format!("at {at:#x}, {n} bytes"));
+        }
+        // All 64 words of a block differ (the loop's last run), and none.
+        for n in [0usize, 4, 252, 256, 512, 772, 4096] {
+            let held: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let all: Vec<u8> = held.iter().map(|&b| b ^ 0xff).collect();
+            check(0x1000, &held, &all, &format!("all of {n}"));
+            check(0x1000, &held, &held, &format!("none of {n}"));
+        }
+    }
+
     #[test]
     fn changed_runs_are_exactly_the_bytes_that_differ() {
         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
@@ -4113,6 +4380,25 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+    if stale_linear() {
+        return stale_pages_linear(base, copied, a, e, written);
+    }
+    stale_pages_searched(base, copied, a, e, written)
+}
+
+/// Whether [`stale_pages_in`] walks `written` once beside the pages
+/// ([`stale_pages_linear`]; `VICTORY_STALE_LINEAR=1`, off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs). Off: a binary
+/// search of `written` for each page of the range ([`stale_pages_searched`]).
+/// The same pages either way (the tests in `stale_tests`).
+/// trustno1-coder/VIctory-NVIDIA#1637 (Bazovsky), part of 2.6 ms less a
+/// frame on the submitting thread with the PR's other two changes.
+fn stale_linear() -> bool {
+    crate::asked!("VICTORY_STALE_LINEAR")
+}
+
+/// [`stale_pages_in`], one binary search of `written` a page.
+fn stale_pages_searched(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
         .filter(|&page| match copied.get(page - base) {
@@ -4123,6 +4409,32 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
                 .is_ok_and(|i| written[i].1 > at),
         })
         .collect()
+}
+
+/// [`stale_pages_in`], with `written` (by page in order, each once) walked
+/// once beside the pages of the range, from the first at or after its own.
+fn stale_pages_linear(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+    let lo = (a / PAGE).max(base);
+    let hi = e.div_ceil(PAGE).min(base + copied.len());
+    if lo >= hi {
+        return Vec::new();
+    }
+    let mut wi = written.partition_point(|&(p, _)| p < lo);
+    let mut out = Vec::new();
+    for page in lo..hi {
+        let at = copied[page - base];
+        if at == 0 {
+            out.push(page);
+            continue;
+        }
+        while wi < written.len() && written[wi].0 < page {
+            wi += 1;
+        }
+        if wi < written.len() && written[wi].0 == page && written[wi].1 > at {
+            out.push(page);
+        }
+    }
+    out
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -4244,6 +4556,48 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+        for find in [stale_pages_searched, stale_pages_linear] {
+            assert_eq!(find(base, &copied, at(0x100), at(0x104), &written), [0x101, 0x102]);
+            assert_eq!(find(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
+            assert!(find(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+            // Pages written before the copy's first, between those of the
+            // range, and after its last.
+            let copied = [5, 5, 0, 5, 5, 5];
+            let sparse = [(0x0f0, 9), (0x0ff, 9), (0x100, 4), (0x103, 9), (0x105, 7), (0x110, 9)];
+            assert_eq!(find(base, &copied, at(0x100), at(0x106), &sparse), [0x102, 0x103, 0x105]);
+        }
+    }
+
+    /// The walk finds the pages one search a page did, on random copies,
+    /// ranges and writes, ranges that begin before the copy or end after it
+    /// among them.
+    #[test]
+    fn the_walk_finds_the_pages_the_searches_did() {
+        let mut seed = 23u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for round in 0..2000 {
+            let base = 0x100 + random() % 8;
+            let mut copied = Vec::new();
+            for _ in 0..random() % 40 {
+                copied.push(if random() % 5 == 0 { 0 } else { 1 + (random() % 9) as u64 });
+            }
+            let mut written: Vec<(usize, u64)> = Vec::new();
+            for page in 0x0f8..0x140 {
+                if round % 7 != 0 && random() % 3 == 0 {
+                    written.push((page, (random() % 11) as u64));
+                }
+            }
+            let a = 0x0f8 * PAGE + random() % (0x40 * PAGE);
+            let e = a + 1 + random() % (0x30 * PAGE);
+            assert_eq!(
+                stale_pages_linear(base, &copied, a, e, &written),
+                stale_pages_searched(base, &copied, a, e, &written),
+                "round {round}"
+            );
+        }
     }
 }
 
@@ -5908,6 +6262,7 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let fused_update = shadow_fused_update();
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -5922,14 +6277,25 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                if !runs.is_empty() {
-                    self.card_fused_drop(at - start, at - start + n);
-                }
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
-                }
+                let runs = if whole || !fused_update {
+                    let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                    if !runs.is_empty() {
+                        self.card_fused_drop(at - start, at - start + n);
+                    }
+                    for &(a, len) in &runs {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    runs
+                } else {
+                    // (The notes over the page go before its first byte is
+                    // written, as above.)
+                    let runs = word_runs_and_update(at, held, title, || self.card_fused_drop(at - start, at - start + n));
+                    for &(a, len) in &runs {
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    runs
+                };
                 // (Not of a copy whose card side the CPU writes, [`rebar`]: its
                 // runs mostly do not go up.)
                 if !runs.is_empty() && crate::host::send_fused() && self.bar.is_null() {
@@ -6435,7 +6801,7 @@ impl Shadow {
         let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
         sent.forget(RELAY_FETCHED.load(Ordering::Acquire));
-        sent.note_joined(sent_as, ranges.to_vec());
+        sent.note_joined(sent_as, Arc::new(ranges.to_vec()));
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -6496,6 +6862,12 @@ impl Shadow {
     pub(crate) fn card_span(&self, address: usize, end: usize) -> Option<CardSpan> {
         let (from, to) = self.inside(address, end.saturating_sub(address));
         (from < to).then(|| card_span_of(self.start as usize, from, to))
+    }
+
+    /// [`Shadow::card_run`] of each of `each`, the next of the same pieces
+    /// folded in ([`card_runs_folded_of`]).
+    pub(crate) fn card_runs_folded(&self, each: impl Iterator<Item = (usize, usize)>) -> Vec<CardSpan> {
+        card_runs_folded_of(self.start as usize, self.len as usize, each)
     }
 
     /// The pieces that hold offsets `[from, to)` of the copy (cut to it),
