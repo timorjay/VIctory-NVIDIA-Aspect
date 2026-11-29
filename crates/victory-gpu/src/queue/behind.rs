@@ -112,6 +112,23 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// What [`Work::warm`] is given of a submission.
+    type Warm;
+    /// Whether the next submissions are handed over to be made ready beside
+    /// the one being done ([`Work::warm`]): read at each entry done.
+    fn warms() -> bool {
+        false
+    }
+    /// What [`Work::warm`] needs of a submission, taken with the line's lock
+    /// held (and nothing more: the title's threads wait for that lock).
+    fn warm_ready(&self) -> Option<Self::Warm> {
+        None
+    }
+    /// Told of a submission among the next ones in the line, once, while one
+    /// before it is done, without the line's lock: what can be made ready for
+    /// it beside (`crate::host::warming`, `VICTORY_WARM`; ReZOnGithub/VIctory-lap
+    /// 3dc581ca's `Work::warm`, which was told with the lock held).
+    fn warm(_: Self::Warm) {}
 }
 
 struct Entry<W> {
@@ -123,6 +140,8 @@ struct Entry<W> {
     mark: u64,
     /// [`Work::mark_now`] when it was put in the line (`crate::heap_marks`).
     heaps: u64,
+    /// [`Work::warm`] was told of it.
+    warmed: bool,
 }
 
 struct State<W> {
@@ -202,7 +221,7 @@ impl<W: Work> Lane<W> {
         state.next += 1;
         // (With the lock held: after what the title wrote before its call.)
         let mark = if crate::watch::marks_kept() { crate::watch::asking_now() } else { 0 };
-        state.items.push_back(Entry { number, queue, what, mark, heaps });
+        state.items.push_back(Entry { number, queue, what, mark, heaps, warmed: false });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -321,7 +340,7 @@ impl<W: Work> Lane<W> {
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what, mark, heaps });
+            state.items.insert(at + i, Entry { number, queue, what, mark, heaps, warmed: false });
         }
     }
 
@@ -426,7 +445,7 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what, mark: theirs, heaps: their_heaps } = next;
+            let Entry { number, queue, what, mark: theirs, heaps: their_heaps, warmed } = next;
             let wait = crate::watch::marks_kept() && what.ask().is_some();
             let raises = W::marks() && what.ask().is_some() && what.raises();
             match entry.what.take_along(what) {
@@ -445,7 +464,7 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, heaps: their_heaps });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, heaps: their_heaps, warmed });
                     break;
                 }
             }
@@ -469,6 +488,27 @@ impl<W: Work> Lane<W> {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(heaps.max(floor));
         }
+        if (runs > 0 || shows) && W::warms() {
+            // The next submissions in the line: made ready beside this one.
+            let mut ready = Vec::new();
+            {
+                let mut state = self.lock();
+                let mut left = crate::host::warming::AHEAD;
+                for next in state.items.iter_mut() {
+                    if left == 0 {
+                        break;
+                    }
+                    if next.what.runs() && !next.what.folded() {
+                        left -= 1;
+                        if !next.warmed {
+                            next.warmed = true;
+                            ready.extend(next.what.warm_ready());
+                        }
+                    }
+                }
+            }
+            ready.into_iter().for_each(W::warm);
+        }
         entry.what.go(forced);
         {
             let mut state = self.lock();
@@ -482,6 +522,15 @@ impl<W: Work> Lane<W> {
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
+
+/// A host list of a submission in the line, for [`Work::warm`], which reads
+/// it without the line's lock. Valid while that call runs: entries are taken
+/// out of the line, changed (`Work::take_along`, `Lane::unfold`) and dropped
+/// only by the thread that does them, which makes the call before it does
+/// anything else to the line; the title's threads only add entries at its
+/// end, which moves a [`Job`] but not the memory of its lists' `Vec`, where
+/// the host lists lie.
+pub(super) struct HostListAt(*const crate::host::HostList);
 
 /// What the title's queues put in the line.
 enum Job {
@@ -651,6 +700,26 @@ impl Work for Job {
         crate::heap_marks::set_mark(mark);
     }
 
+    type Warm = Vec<HostListAt>;
+
+    fn warms() -> bool {
+        crate::host::warming::on()
+    }
+
+    fn warm_ready(&self) -> Option<Vec<HostListAt>> {
+        match self {
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                Some(order.iter().filter_map(|&i| lists.get(i)).map(|l| HostListAt(std::ptr::from_ref(l.host()))).collect())
+            }
+            _ => None,
+        }
+    }
+
+    fn warm(lists: Vec<HostListAt>) {
+        // SAFETY: see [`HostListAt`].
+        crate::host::warming::warm(lists.iter().map(|l| unsafe { &*l.0 }));
+    }
+
     fn go(self, forced: bool) {
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
@@ -714,7 +783,7 @@ impl Work for Job {
                 // The frame is done when its copy to the back buffer, sent
                 // behind everything of the frame, has landed; at once if it
                 // was waited for, or nothing was shown ([`Ahead`]).
-                AHEAD.gone(FLOWN.get());
+                AHEAD.gone(FLOWN.get(), crate::host::submissions().1);
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -890,11 +959,14 @@ impl Ahead {
     }
 
     /// The oldest present of the line went; its copy as submission
-    /// `number` (0: none in the air).
-    pub(super) fn gone(&self, number: u64) {
+    /// `number` (0: none in the air). Frames done by `finished` are let go of
+    /// here too: without `VICTORY_ASYNC_PRESENT` nothing waits ([`Ahead::wait`]),
+    /// and every frame was kept for the rest of the run.
+    pub(super) fn gone(&self, number: u64, finished: u64) {
         let mut state = self.lock();
         state.queued = state.queued.saturating_sub(1);
         state.sent.push_back(number);
+        Self::count(&mut state, finished);
         drop(state);
         self.moved.notify_all();
     }
@@ -1293,6 +1365,19 @@ mod tests {
         fn mark_later() -> u64 {
             LATER.get()
         }
+        type Warm = String;
+        fn warms() -> bool {
+            WARMS.get()
+        }
+        fn warm_ready(&self) -> Option<String> {
+            match self {
+                T::Run(name, _) => Some(name.to_string()),
+                _ => None,
+            }
+        }
+        fn warm(name: String) {
+            WARMED.with(|w| w.borrow_mut().push(name));
+        }
         fn marked(&mut self, mark: u64) {
             let name = match self {
                 T::Run(name, _) | T::Slow(name, ..) => name.to_string(),
@@ -1310,6 +1395,39 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// [`Work::warms`] in a test, and the submissions [`Work::warm`] was
+        /// told of, in order.
+        static WARMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static WARMED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// (After ReZOnGithub/VIctory-lap 3dc581ca.) While one is done, the next
+    /// [`crate::host::warming::AHEAD`] submissions of the line are told of,
+    /// each once, whatever their queue; waits are not, and nothing is told
+    /// with the switch off.
+    #[test]
+    fn the_next_submissions_are_told_of_once_while_one_is_done() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let run = |name| T::Run(name, log.clone());
+        let f = fence();
+        WARMS.set(false);
+        lane.push(1, [run("off")]);
+        lane.push(1, [run("off 2")]);
+        look(&lane);
+        assert!(WARMED.take().is_empty());
+        WARMS.set(true);
+        lane.push(1, [run("a"), T::Wait(f, 1), run("b")]);
+        lane.push(2, [run("c"), run("d"), run("e")]);
+        look(&lane);
+        // a: b, c, d (the wait is passed over); c: e (b stands at its wait);
+        // d and e: nothing new.
+        assert_eq!(WARMED.take(), ["b", "c", "d", "e"]);
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert!(WARMED.take().is_empty(), "b was told of already");
+        assert_eq!(*log.lock().unwrap(), ["off", "off 2", "a", "c", "d", "e", "b"]);
+        WARMS.set(false);
     }
 
     /// (After trustno1-coder/VIctory-NVIDIA d2e24b3b, Belobug/VIctory-Belobug-AMD
@@ -1375,8 +1493,8 @@ mod tests {
         let waited = ahead.wait(2, at, tick, long);
         assert_eq!((waited.frames, waited.gave_up), (1, false));
         // The first went as submission 7; the second without a copy.
-        ahead.gone(7);
-        ahead.gone(0);
+        ahead.gone(7, 0);
+        ahead.gone(0, 0);
         // A third comes: the first is on the card, the second behind it.
         ahead.put();
         let waiter = std::thread::spawn(move || ahead.wait(2, at, tick, long));
@@ -1391,7 +1509,7 @@ mod tests {
         let waiter = std::thread::spawn(move || ahead.wait(1, at, tick, long));
         std::thread::sleep(Duration::from_millis(20));
         assert!(!waiter.is_finished());
-        ahead.gone(9);
+        ahead.gone(9, 0);
         finished.store(9, Relaxed);
         let waited = waiter.join().unwrap();
         assert!(waited.line > Duration::ZERO && !waited.gave_up);

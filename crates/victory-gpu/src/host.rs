@@ -4052,14 +4052,30 @@ fn late_helper() {
     }
 }
 
+/// [`late_helper`]'s thread was made.
+static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has [`late_helper`]'s thread look at what queues hold
+/// (`crate::queue::release_held`), as it does when flights were settled:
+/// whether there is that thread (`VICTORY_RELEASE_BESIDE`).
+pub(crate) fn release_beside() -> bool {
+    if !LATE_HELPER_UP.load(Ordering::Acquire) {
+        return false;
+    }
+    line().poke = true;
+    LINE_MOVED.notify_one();
+    true
+}
+
 /// Starts the threads of [`late`], once: the one that settles flights when
 /// the card has run them and looks at what queues hold, and with [`relay`]
 /// the one that lands flights.
 fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
-            tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
+        match std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
+            Ok(_) => LATE_HELPER_UP.store(true, Ordering::Release),
+            Err(e) => tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow"),
         }
         tracing::info!(
             most = late_most(),
@@ -4491,6 +4507,7 @@ mod traffic;
 pub(crate) mod upcheck;
 mod uma;
 pub(crate) mod warm;
+pub(crate) mod warming;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -4662,6 +4679,9 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
+                // (`VICTORY_ASK_SHARED`: a floor where it lies once the rows
+                // are in; the journal is not told of them.)
+                let _floor = crate::watch::we_write(*at, rows.saturating_sub(1) * pitch + row);
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
@@ -8424,13 +8444,17 @@ impl HostList {
                         }
                     }
                     let _step = crate::timeline::span("a step of ours");
+                    crate::watch::run_begins();
                     work();
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
-                        // (And every submission's mark, `VICTORY_ASK_SHARED`.)
-                        crate::watch::wrote_unnoted();
+                        // (And every submission's mark, `VICTORY_ASK_SHARED`,
+                        // unless the step told where: then the floors there.)
+                        if !crate::watch::run_ends() {
+                            crate::watch::wrote_unnoted();
+                        }
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -8674,6 +8698,7 @@ fn split_line(frames: f64) {
     crate::shadow::rebar::line(frames);
     crate::watch::hot_log(frames);
     crate::watch::reservation_line(frames);
+    warming::line(frames);
     let w = crate::shadow::waits();
     let wide = crate::shadow::wide_settings();
     let sends = sender::stats();
