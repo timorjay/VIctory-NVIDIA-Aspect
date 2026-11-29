@@ -1713,6 +1713,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// The generation of `deferred`'s set of refreshed ranges: moved under
+    /// its lock before the set is emptied ([`refresh_memo`]).
+    refreshed_gen: refresh_memo::Generation,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// Left open with nothing recorded since its last reset or making, as
@@ -3064,8 +3067,10 @@ impl Deferred {
     }
 
     /// The steps recorded last write title memory: what was brought up to
-    /// date before them is not any more.
-    fn title_written(&mut self) {
+    /// date before them is not any more. (`generation`: the list's, of
+    /// `refreshed`, moved first.)
+    fn title_written(&mut self, generation: &refresh_memo::Generation) {
+        generation.moved();
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
@@ -4709,6 +4714,7 @@ mod panel;
 // The PC's size and its high-performance card (VICTORY_SIZE_FROM_PC, VICTORY_ADAPTER_PREFER_HIGH).
 pub(crate) mod pc;
 mod place;
+pub(crate) mod refresh_memo;
 mod ring;
 pub(crate) mod room;
 mod send;
@@ -5155,6 +5161,7 @@ impl Host {
                 batches_used: std::sync::atomic::AtomicUsize::new(0),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                refreshed_gen: refresh_memo::Generation::new(),
                 _alive: Counted::new(),
                 pristine: std::sync::atomic::AtomicBool::new(false),
                 card_state: std::sync::atomic::AtomicBool::new(false),
@@ -7532,10 +7539,16 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        // (`VICTORY_DEFERRED_ROOM`: emptied in place, keeping some room.)
-        match room::deferred_keep() {
-            room::Keep::Anew => *self.deferred() = Deferred::default(),
-            keep => self.deferred().emptied(keep),
+        // (`VICTORY_DEFERRED_ROOM`: emptied in place, keeping some room.
+        // The generation of its refreshed ranges moved first, under the
+        // lock: `refresh_memo`.)
+        {
+            let mut deferred = self.deferred();
+            self.refreshed_gen.moved();
+            match room::deferred_keep() {
+                room::Keep::Anew => *deferred = Deferred::default(),
+                keep => deferred.emptied(keep),
+            }
         }
         // Emptied, keeping room for [`RESET_ROOM`] entries: a list that once
         // named thousands of textures kept a table that size through every
@@ -8122,7 +8135,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.title_written();
+        deferred.title_written(&self.refreshed_gen);
         self.changed_something();
     }
 
@@ -8179,12 +8192,27 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
+        // (`VICTORY_REFRESH_MEMO`: this thread put the range in the set in
+        // the set's present generation; the insert would find it.)
+        let memo = refresh_memo::on();
+        if memo && refresh_memo::MEMO.with_borrow(|m| m.holds(key, self.refreshed_gen.get())) {
+            refresh_memo::COUNTS[0].add(1);
+            return;
+        }
+        let mut deferred = self.deferred();
+        let new = deferred.refreshed.insert(key);
+        if new {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+        }
+        #[cfg(feature = "diagnostics")]
+        refresh_memo::COUNTS[if new { 2 } else { 1 }].add(1);
+        if memo {
+            // (Read under the lock: the generation the range is in the set in.)
+            let generation = self.refreshed_gen.get();
+            refresh_memo::MEMO.with_borrow_mut(|m| m.note(key, generation));
         }
     }
 
@@ -8664,7 +8692,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.title_written();
+        deferred.title_written(&self.refreshed_gen);
         deferred.placed.title_run();
         drop(deferred);
         self.changed_something();
@@ -9140,6 +9168,9 @@ fn split_line(frames: f64) {
     crate::launch::line(frames);
     crate::draw::bind_line(frames);
     crate::descriptor::host::listed_line(frames);
+    crate::descriptor::host::blocks_line(frames);
+    refresh_memo::line(frames);
+    crate::descriptor::host::copies::line(frames);
     crate::texture::card::line(frames);
     merge::line(frames);
     crate::inplace::pool::line(frames);
