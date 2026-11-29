@@ -131,6 +131,8 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_LAUNCH",
             // stellarr-studio/kelvaroq patch 0052: refused wave64 programs with two console lanes a host lane.
             "VICTORY_WAVE64_PAIRED",
+            // trustno1-coder/VIctory-NVIDIA #1880, #550: the constant table after the instructions.
+            "VICTORY_CODE_TABLE_AFTER",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
