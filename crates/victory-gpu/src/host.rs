@@ -1649,6 +1649,41 @@ impl Drop for BudgetSlot {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// Whether a list's reset gives the scratch buffers of its batched clamps
+/// (`VICTORY_INDIRECT_BATCH`, which the launcher sets) to a pool of spares,
+/// [`BATCH_SPARES`], where the next list to batch takes them
+/// ([`HostList::batch_place`]), instead of each list keeping those of its
+/// busiest recording until [`HostList::trim_indirect`] looks (every 30 s,
+/// and only at a list that waits). Off by default, `VICTORY_BATCH_SPARES=1`
+/// on; also by `VICTORY_AB`. Upstream #1441 (saltdam36, fb0a48b6), on an RX
+/// 7800 XT with `VICTORY_INDIRECT_BATCH=1`: without it the lists held 12,719
+/// buffers, 3.2 GB of the 16 GB card by the system's count, after eight
+/// minutes of play, past its budget and over 200 ms a frame on the card from
+/// there; with it under the budget for all of 17 minutes, no 5 s reading
+/// over 40 ms, about 200 buffers made a minute. Not measured with `=2` (the
+/// launcher's) nor on an NVIDIA card, there or here.
+fn batch_spares() -> bool {
+    crate::asked!("VICTORY_BATCH_SPARES")
+}
+
+/// Scratch buffers of batched clamps that lists which have run gave back
+/// ([`HostList::reset`], [`batch_spares`]), in the common state, for the next
+/// list to batch. Taken from whether the switch is on or not, so that
+/// switching it off within a run strands none.
+static BATCH_SPARES: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+/// How many of them are kept (64 KiB each; the system counts 256 KiB):
+/// 128 MiB by its count at most; more are retired.
+const BATCH_SPARES_KEPT: usize = 512;
+
+/// `given` goes to `spares`, which keeps `kept` at most: what did not fit,
+/// to be let go.
+fn spares_take<T>(spares: &mut Vec<T>, mut given: Vec<T>, kept: usize) -> Vec<T> {
+    let room = kept.saturating_sub(spares.len());
+    let gone = given.split_off(room.min(given.len()));
+    spares.append(&mut given);
+    gone
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     /// Its allocator, and when it was made ([`now_ms`]): one made again at a
@@ -7717,6 +7752,24 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        // Nor reads the scratch buffers of its batched clamps, which its last
+        // recording left in the common state (`batches_common`): with
+        // [`batch_spares`] the next list to batch takes them. (Before the
+        // allocator's trim: [`HostList::trim_indirect`] then finds none.)
+        if batch_spares() {
+            let given = {
+                let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+                args.1 = 0;
+                std::mem::take(&mut args.0)
+            };
+            if !given.is_empty() {
+                let gone = {
+                    let mut spares = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+                    spares_take(&mut spares, given, BATCH_SPARES_KEPT)
+                };
+                gone.into_iter().for_each(retire_resource);
+            }
+        }
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
         // (A full reset: the allocator holds a recording.)
         let made = allocator.0.as_raw();
@@ -8722,9 +8775,18 @@ impl HostList {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
+            // One a list that has run gave back ([`batch_spares`]), else a
+            // new one.
+            let spare = BATCH_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let made = match spare {
+                Some(spare) => spare,
+                None => {
+                    let size = u64::from(BATCHES * JOBS * SLOT);
+                    let made = host()?.uav_buffer(size)?;
+                    name(&made, || format!("indirect batches {size:#x}"));
+                    made
+                }
+            };
             args.0.push(made);
         }
         args.1 += 1;
@@ -9388,6 +9450,33 @@ fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> b
         Some("1") => true,
         Some("0") => false,
         _ => logical_cpus.is_some_and(|n| n >= 4),
+    }
+}
+
+#[cfg(test)]
+mod batch_spares_tests {
+    use super::{BATCH_SPARES_KEPT, spares_take};
+
+    /// What a list gives back is kept for the next, up to the cap; the rest
+    /// comes back to be retired, and nothing is lost on the way.
+    #[test]
+    fn spares_are_kept_up_to_the_cap() {
+        let mut spares: Vec<u32> = Vec::new();
+        assert!(spares_take(&mut spares, vec![1, 2, 3], BATCH_SPARES_KEPT).is_empty());
+        assert_eq!(spares, [1, 2, 3]);
+        // A list takes one back (`batch_place` pops) and gives it again.
+        let taken = spares.pop().unwrap();
+        assert!(spares_take(&mut spares, vec![taken], BATCH_SPARES_KEPT).is_empty());
+        assert_eq!(spares, [1, 2, 3]);
+        let many: Vec<u32> = (100..100 + BATCH_SPARES_KEPT as u32).collect();
+        let gone = spares_take(&mut spares, many, BATCH_SPARES_KEPT);
+        assert_eq!(spares.len(), BATCH_SPARES_KEPT);
+        assert_eq!(gone.len(), 3);
+        assert_eq!(gone, [609, 610, 611]);
+        // Full: everything given goes.
+        assert_eq!(spares_take(&mut spares, vec![7, 8], BATCH_SPARES_KEPT), [7, 8]);
+        assert_eq!(spares.len(), 512);
+        assert!(spares_take(&mut spares, Vec::new(), BATCH_SPARES_KEPT).is_empty());
     }
 }
 
