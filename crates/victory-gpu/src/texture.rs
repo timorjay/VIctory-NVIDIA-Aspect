@@ -448,9 +448,15 @@ impl Last {
 }
 
 /// The longest interval of a guarded texture's turns, in frames
-/// (`VICTORY_TEXTURE_TURN_MAX`, 8 unless said, the shortest [`hash_every`];
-/// with `VICTORY_AB` naming it, 64 or the variable's value, and 8 while the
-/// title runs).
+/// (`VICTORY_TEXTURE_TURN_MAX`, 64 unless said; 8, the shortest
+/// [`hash_every`], as before; with `VICTORY_AB` naming it, the value (64
+/// unless said) while on and 8 while off).
+///
+/// Measured here (RTX 5070, in turns of 23 s, 30 Nov): -0.38 +- 0.60 ms of
+/// frame, texture refreshes -0.58 ms, the submitting thread's waits behind
+/// -1.05 ms, CPU -16.6 ms a frame over all threads; another fork's
+/// own form of it (`TEXTURE_HASH_BACKOFF`) measured -1.67 and
+/// -0.76 ms with no texture late on a recorded tour.
 ///
 /// A turn hashes the whole texture to find a write the guard cannot see
 /// (through another view of its pages). Elsewhere those turns read about
@@ -467,15 +473,11 @@ impl Last {
 fn turn_max() -> u64 {
     static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_TURN_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 1024)
+        std::env::var("VICTORY_TEXTURE_TURN_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64).clamp(1, 1024)
     });
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_TURN_MAX") {
-        return match (on, max) {
-            (false, _) => 8,
-            (true, 8) => 64,
-            (true, max) => max,
-        };
+        return if on { max } else { 8 };
     }
     max
 }
@@ -506,11 +508,12 @@ mod turn_tests {
         assert_eq!([0, 1, 2, 3, 4].map(|b| every(b, 64)), [8, 16, 32, 64, 64]);
         assert_eq!([0, 1, 9].map(|b| every(b, 8)), [8, 8, 8]);
         assert_eq!(every(200, 1024), 1024, "no overflow");
-        // With the default cap nothing changes.
-        assert_eq!(super::turn_max(), 8);
+        // With the default cap of 64: every 8th frame first, doubled up to 64.
+        assert_eq!(super::turn_max(), 64);
         assert_eq!(super::turn_every(0), 8);
-        assert_eq!(super::turn_every(5), 8);
-        assert_eq!(super::turn_backed_off(0), 0, "no doubling past the cap");
+        assert_eq!(super::turn_every(3), 64);
+        assert_eq!(super::turn_every(5), 64);
+        assert_eq!(super::turn_backed_off(3), 3, "no doubling past the cap");
         // Every 8th frame by the address, every 64th once backed off.
         let at = 5usize << 16;
         let due = |frame: u64, n: u64| frame.wrapping_add((at >> 16) as u64).is_multiple_of(n);
