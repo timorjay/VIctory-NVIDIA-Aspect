@@ -382,14 +382,19 @@ card's busy time a frame.
 
 ### `VICTORY_EARLY_DEPTH`
 
-A picture fix first (glass behind a character's head took the head's place) and a possible card-side gain.
-1. **Set**: `-NewMore @{VICTORY_EARLY_DEPTH='1'}`. Use a save with glass in front of and behind characters. The
-   cache must be warm for the timing, and cold for the acted check.
+A picture fix first (glass behind a character's head took the head's place; objects showed through hair) and a
+possible card-side gain. On by default, with its two guards (`VICTORY_EARLY_DEPTH_COVERAGE_LATE`,
+`VICTORY_EARLY_DEPTH_KILL_LATE`, each on; `=0` turns one off).
+1. **Set**: the old side `-OldMore @{VICTORY_EARLY_DEPTH='0'}` (or the new side `-NewMore` with a guard at `'0'`).
+   Use a save with glass in front of and behind characters. The cache must be warm for the timing, and cold for
+   the acted check.
 2. **Read**:
-   `pixel programs translated so far whose console code tests depth before them: given the host's early test \(VICTORY_EARLY_DEPTH=1\)`
-   (`given=`, `off=`, `exports=`; translations the cache serves are not counted).
-3. **Acted**: `given=` above 0 in the cold run; on the old side the same programs count under `off=`.
-4. **Broke**: depth or stencil wrong (objects through walls, missing shadows), more dropped draws, a device loss.
+   `pixel programs translated so far whose console code tests depth before them: given the host's early test \(VICTORY_EARLY_DEPTH`
+   (`given=`, `off=`, `exports=`, `coverage=`, `discards=`; translations the cache serves are not counted).
+3. **Acted**: `given=` above 0 in the cold run; on the old side the same programs count under `off=`. `coverage=`
+   and `discards=` count the programs each guard left with the late test.
+4. **Broke**: depth or stencil wrong (objects through walls, missing shadows), more dropped draws, a device loss;
+   models flashing black as they fade in (`discards=` 0 with the switch on), holes in hair or foliage edges.
 5. **Verdict**: the picture decides. PASS if glass, hair edges and heat haze look right and nothing else changed,
    then the timing by the card's busy time.
 

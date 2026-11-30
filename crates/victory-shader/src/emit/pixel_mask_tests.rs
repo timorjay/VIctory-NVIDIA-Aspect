@@ -148,8 +148,9 @@ fn the_sample_mask_keeps_pixels_by_their_place_in_the_quad() {
 #[test]
 fn a_masked_pixel_program_reads_the_mask_and_loses_early_depth() {
     let el = |name: &str, kind: u8, row: u32, interp: u8| SigElement { interp, usage: 15, ..element(name, kind, row) };
-    // (The title's transparent pass: depth before the program.)
-    let early = 0x1450;
+    // (Depth before the program, early Z then late Z, no kill: a program that may discard
+    // and writes no views keeps the late test by default, `VICTORY_EARLY_DEPTH_KILL_LATE`.)
+    let early = 0x1410;
     let attribute = el("TEXCOORD", 0, 0, 2);
     let position = el("SV_Position", 3, 1, 4);
     let without = (vec![attribute.clone()], PERSP_CENTER);
