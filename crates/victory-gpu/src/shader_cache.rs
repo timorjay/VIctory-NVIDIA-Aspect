@@ -146,6 +146,9 @@ fn build() -> [u8; 32] {
             // trustno1-coder/VIctory-NVIDIA 64d4931b (foxhound 9f8838b): LDS atomics in loops
             // get a fence, not a meeting of the host waves.
             "VICTORY_LDS_LOOP_ATOMICS",
+            // trustno1-coder/VIctory-NVIDIA 9eb44fa6: the face programs keep shared memory past
+            // their header's size.
+            "VICTORY_LDS_BOUNDS_EXEMPT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -186,7 +189,12 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // (The translator is told which program it translates, as run logs name
+    // it: settings that name programs, `VICTORY_LDS_BOUNDS_EXEMPT`.)
+    let translate = |c: &[u8]| {
+        let digest = blake3::hash(c).to_hex();
+        victory_shader::emit::with_program(&digest[..16], || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),

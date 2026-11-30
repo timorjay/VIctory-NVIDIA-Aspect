@@ -1482,6 +1482,63 @@ pub fn host_settings() -> [u32; 4] {
     [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
 }
 
+/// Programs the bound on shared memory (the LDS accesses' lowering) is not
+/// applied to: `VICTORY_LDS_BOUNDS_EXEMPT=<16 hex digits>[,..]` (the BLAKE3 of
+/// the title's container, as run logs name shaders; `0` or empty: none;
+/// unset: these). The face network's operations (the matrix products, dot
+/// products and reductions) and the two programs that rebuild a face's
+/// normals from its blend shapes use shared memory past the size their
+/// headers give; held to that size their results were zeros, and cutscene
+/// faces were drawn but for the eyes and teeth (upstream issues #100, #586).
+/// From trustno1-coder/VIctory-NVIDIA 9eb44fa6 (Victorywillbeours222,
+/// GPL-3.0): there, on an RTX 5080, faces drawn in the interview and the store
+/// flashback, and every other program keeps the bound.
+const FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+thread_local! {
+    /// The 16 hex digits of the container being translated on this thread
+    /// ([`with_program`]).
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` (a translation) with `hash` (16 hex digits of the container's
+/// BLAKE3) as the program being translated, for the settings that name
+/// programs ([`lds_bounds_exempt`]).
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    PROGRAM.with(|p| hash.clone_into(&mut p.borrow_mut()));
+    let out = f();
+    PROGRAM.with(|p| p.borrow_mut().clear());
+    out
+}
+
+/// Whether the program being translated is exempt from the bound on shared
+/// memory ([`FACE_PROGRAMS`]).
+fn lds_bounds_exempt() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| exempt_list(std::env::var("VICTORY_LDS_BOUNDS_EXEMPT").ok().as_deref()));
+    !list.is_empty()
+        && PROGRAM.with(|p| {
+            let p = p.borrow();
+            !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+        })
+}
+
+/// [`lds_bounds_exempt`]'s list from the variable's text (`None`: unset).
+fn exempt_list(set: Option<&str>) -> Vec<String> {
+    match set {
+        None => FACE_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
+        Some(v) => v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty() && h != "0").collect(),
+    }
+}
+
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
@@ -5645,12 +5702,20 @@ impl<'a> Lower<'a> {
             StageIo::Ms(ms) => ms.lds_bytes.div_ceil(4),
             _ => self.s.lds_dwords,
         };
+        // (The face programs reach past their header's size: unbounded, as
+        // before the bound, [`FACE_PROGRAMS`].)
+        let exempt = lds_bounds_exempt();
         let dword = |l: &mut Self, bytes: u32| -> (V, V) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
+            if exempt {
+                let lds = l.s.lds();
+                let inside = l.s.m.bool(true);
+                return (l.s.m.element(c, lds, index), inside);
+            }
             let n = l.s.m.i32(title_dwords);
             let inside = l.s.m.cmp(c, pred::IULT, index, n);
             let zero = l.s.m.i32(0);
@@ -13695,6 +13760,23 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+mod exempt_tests {
+    /// The programs exempt from the bound on shared memory: the face
+    /// programs unless the variable names others; `0` or empty, none.
+    #[test]
+    fn the_face_programs_are_exempt_unless_the_variable_says_otherwise() {
+        assert_eq!(super::exempt_list(None).len(), 25);
+        assert!(super::exempt_list(None).iter().any(|h| h == "38a65783327c30b6"));
+        assert!(super::exempt_list(Some("0")).is_empty());
+        assert!(super::exempt_list(Some("")).is_empty());
+        assert_eq!(super::exempt_list(Some(" ABCD, ,0,ef12")), ["abcd", "ef12"]);
+        // Only while a program is named (`with_program`).
+        assert!(!super::lds_bounds_exempt());
+        assert!(super::with_program("38a65783327c30b6", super::lds_bounds_exempt) == (std::env::var_os("VICTORY_LDS_BOUNDS_EXEMPT").is_none()));
+    }
 }
 
 #[cfg(test)]
