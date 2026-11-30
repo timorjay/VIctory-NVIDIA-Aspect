@@ -10,7 +10,7 @@
 //! needs code of its own gets it in memory within a `jmp rel32` of the place
 //! ([`stub_near`]), and only whole instructions of the title, compared, are replaced.
 //!
-//! The patches: [`crate::submit_merge`].
+//! The patches: [`crate::submit_merge`], [`crate::stream_limits`].
 
 /// What became of a patch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +147,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, callbacks: Callbacks) {
     // SAFETY (each): as the caller says.
     unsafe {
         crate::submit_merge::apply_asked(base, size);
+        crate::stream_limits::apply_asked(base, size);
     }
 }
 
@@ -181,7 +182,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn stubs_lie_near_and_apart() {
-        let here = stubs_lie_near_and_apart as usize;
+        let here = stubs_lie_near_and_apart as *const () as usize;
         let (a, b) = (stub_near(here).unwrap(), stub_near(here).unwrap());
         assert!(a.abs_diff(here) < 0x7000_0000 && b.abs_diff(here) < 0x7000_0000);
         assert!(a.abs_diff(b) >= STUB_LEN);
