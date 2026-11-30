@@ -4921,6 +4921,8 @@ mod lazy;
 pub(crate) mod merge;
 // The send thread's part of a late submission beyond its calls (VICTORY_SUBMIT_SPLIT).
 mod off_line;
+// A submission's steps walked once for its asking and its refreshes in front (VICTORY_ONE_WALK).
+mod one_walk;
 // A late submission's preludes recorded on their own thread (VICTORY_PRELUDE_OFF_LINE).
 mod prelude_line;
 // The run's numbers at the top left of the picture (VICTORY_OVERLAY=1; off).
@@ -7029,7 +7031,8 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            // (`VICTORY_ONE_WALK`: and what the refreshes in front need.)
+            batch.copy_spans_for(runs, &parts);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -9625,6 +9628,7 @@ fn split_line(frames: f64) {
     card_table::line(frames);
     card_rec::line(frames);
     off_line::line(frames);
+    one_walk::line(frames);
     prelude_line::line(frames);
     crate::watch::first_line(frames);
     fetch_runs::line(frames);
@@ -9842,6 +9846,9 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// With `VICTORY_ONE_WALK`: what the refreshes in front need, found by
+    /// `copy_spans`' walk ([`one_walk`]).
+    walked: Option<one_walk::Walked>,
     /// With [`one_join`]: work handed to the helpers and not waited for yet
     /// ([`Batch::joined`]). Empty without the switch.
     behind: Vec<Behind>,
@@ -10326,6 +10333,7 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.walked = None;
         self.last_ahead = (0, 0, 0);
         self.last_index = (0, 0);
         self.declared_since.clear();
@@ -10714,29 +10722,35 @@ impl Batch {
         }
         let mut due = Vec::new();
         self.touches.clear();
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                self.touches.push(Touch::Part);
-            }
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+        // Found by the asking's walk (`VICTORY_ONE_WALK`, [`one_walk`]), or here.
+        let found = match self.walked.take().filter(|walked| walked.fits(runs, parts)) {
+            Some(walked) => walked.front(self, &mut due),
+            None => {
+                for (n, list) in runs.iter().enumerate() {
+                    if parts.contains(&n) {
+                        self.touches.push(Touch::Part);
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging, staging.memory()) {
-                            due.push(staging.clone());
+                    for step in &list.deferred().copies {
+                        match step {
+                            Step::Refresh(shadow, at, len) => {
+                                self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                            }
+                            Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                            Step::Texture(staging) if wide_textures() => {
+                                if self.texture_due(staging, staging.memory()) {
+                                    due.push(staging.clone());
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
                 }
+                front_spans(self.touches.drain(..))
             }
-        }
+        };
         // The longest pieces first, the textures largest first: the join
         // waits for whichever piece is started last (research 2026-11-28).
         due.sort_unstable_by_key(|staging: &std::sync::Arc<crate::texture::Staging>| std::cmp::Reverse(staging.memory().1));
-        let found = front_spans(self.touches.drain(..));
         let spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
