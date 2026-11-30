@@ -1664,7 +1664,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 
 mod reservation;
 
-// A late submission's asking begun beside its first steps (VICTORY_ASK_FIRST).
+// A late submission's asking begun beside its first steps (VICTORY_ASK_FIRST,
+// VICTORY_ASK_HIGHEST).
 mod first;
 #[cfg(feature = "diagnostics")]
 pub(crate) use first::line as first_line;

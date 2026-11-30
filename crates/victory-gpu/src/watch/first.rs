@@ -24,12 +24,26 @@
 //! of steps done on the card, made after it was begun) are asked there
 //! ([`ask_more`]). An asking that ended meanwhile (title memory written by us,
 //! [`super::ask_once_end`]) is made again whole.
+//!
+//! `VICTORY_ASK_HIGHEST=1` (off by default; with `VICTORY_AB` naming it, on
+//! and off while the title runs, read at each asking): that thread runs at
+//! the highest priority, not above normal. From readmet3xt-lab/foxhound pull
+//! request #93 (open, 78ae3845): with the helpers and the title's threads on
+//! every core the woken thread waited about 150 us a job before it ran, 2.5
+//! to 3.0 ms a frame; at the highest priority the submitting thread waited
+//! 5.93 -> 3.11 ms a frame for it, the frame median about 1.3 ms less (21 of
+//! 25 paired windows; RTX 4070 + Ryzen 5 5600X).
 
 use super::*;
 
 /// Whether a late submission's asking is begun first ([`ask_first`]).
 pub(crate) fn first() -> bool {
     once() && crate::asked!("VICTORY_ASK_FIRST")
+}
+
+/// Whether the asking thread runs at the highest priority.
+fn highest() -> bool {
+    crate::asked!("VICTORY_ASK_HIGHEST")
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
@@ -70,13 +84,20 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
         std::thread::Builder::new()
             .name("victory-ask".into())
             .spawn(move || {
-                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+                };
                 crate::cores::keep_helper_on_fast_cores("victory-ask");
                 // (The submitting thread waits for it: above normal, as that
-                // thread is.)
-                // SAFETY: this thread's own priority.
-                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                // thread is, or the highest with `VICTORY_ASK_HIGHEST`.)
+                let mut given = None;
                 for job in jobs {
+                    let want = if highest() { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
+                    if given != Some(want) {
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), want) };
+                        given = Some(want);
+                    }
                     job();
                 }
             })
@@ -171,11 +192,12 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "the submissions' askings begun beside their first steps, per frame (VICTORY_ASK_FIRST): {:.1}, {:.1} made again whole \
          after flights were waited for or settled, {:.1} asked for more where it was made before, {:.2} ms the submitting thread \
-         waited for them",
+         waited for them (VICTORY_ASK_HIGHEST is {})",
         begun / frames,
         again / frames,
         more / frames,
         waited / 1e6 / frames,
+        if highest() { "on" } else { "off" },
     );
 }
 
