@@ -4919,6 +4919,12 @@ pub(crate) mod indirects;
 mod lane;
 mod lazy;
 pub(crate) mod merge;
+// The send thread's part of a late submission beyond its calls (VICTORY_SUBMIT_SPLIT).
+mod off_line;
+// A submission's steps walked once for its asking and its refreshes in front (VICTORY_ONE_WALK).
+mod one_walk;
+// A late submission's preludes recorded on their own thread (VICTORY_PRELUDE_OFF_LINE).
+mod prelude_line;
 // The run's numbers at the top left of the picture (VICTORY_OVERLAY=1; off).
 mod overlay;
 #[cfg(feature = "diagnostics")]
@@ -6889,12 +6895,21 @@ impl Host {
         // the planning of steps done on the card and the look at flights.
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let mut waited_for_flights = false;
+        // `VICTORY_ASK_FIRST`: the one asking begun now on a thread of its
+        // own, beside what follows; waited for where it is made below.
+        let mut batch = Batch::reused();
+        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
+            batch.copy_spans(runs);
+            crate::watch::ask_first(batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect())
+        });
+        let mut swept = false;
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs, &forwards) } else { None };
+        // (`VICTORY_OFF_LINE`: the slots its fills make kept for the sender.)
+        let own = if late { self.card_steps(runs, &forwards, off_line::off_line_now(self)) } else { None };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
@@ -6981,6 +6996,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            swept = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -7006,7 +7022,6 @@ impl Host {
         let mut lists = room::Spare::take(&room::LISTS, 2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = room::Spare::take(&room::FIRSTS, runs.len());
-        let mut batch = Batch::reused();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -7016,14 +7031,19 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            // (`VICTORY_ONE_WALK`: and what the refreshes in front need.)
+            batch.copy_spans_for(runs, &parts);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&batch.ranges);
+            match asked_first {
+                // Made again whole if flights landed or were settled since.
+                Some(first) => crate::watch::asked_first(first, &batch.ranges, waited_for_flights || swept),
+                None => crate::watch::ask_once(&batch.ranges),
+            }
             if late_sync && heaps_synced.is_none() {
                 heaps_synced = Some(begin_heaps());
             }
@@ -7070,9 +7090,18 @@ impl Host {
         // Each list after its prelude, if it has one; with [`beside`] all
         // the preludes are recorded during the last flush.
         let beside = beside::on();
+        // (`VICTORY_PRELUDE_OFF_LINE`: recorded on a thread of their own and
+        // waited for before the lists go, [`prelude_line`].)
+        let away = late && prelude_line::here_not(runs);
+        let mut handed = Vec::new();
         let mut put = |list: &HostList| {
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            if away {
+                if let Some((prelude, recording)) = list.prelude_work().and_then(prelude_line::Work::hand) {
+                    lists.push(Some(prelude));
+                    handed.push(recording);
+                }
+            } else if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7182,15 +7211,20 @@ impl Host {
         });
         #[cfg(feature = "diagnostics")]
         split.part(4);
-        stage.next("submit: waiting for the heaps' records");
-        let heaps_began = std::time::Instant::now();
-        drop(heaps_synced);
-        if crate::heap_marks::on() {
-            crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
+        // With `VICTORY_SUBMIT_SPLIT` both are the send thread's, before the
+        // lists go to the queue ([`off_line`]).
+        let heaps_later = (late && off_line::split_now(self)).then(|| off_line::Heaps::new(heaps_synced.take()));
+        if heaps_later.is_none() {
+            stage.next("submit: waiting for the heaps' records");
+            let heaps_began = std::time::Instant::now();
+            drop(heaps_synced);
+            if crate::heap_marks::on() {
+                crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
+            }
+            // The slots that waited for a texture's host copy, before the
+            // lists that may read them run.
+            crate::descriptor::make_waiting();
         }
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
         #[cfg(feature = "diagnostics")]
         split.part(15);
         #[cfg(feature = "diagnostics")]
@@ -7240,6 +7274,9 @@ impl Host {
                 value: *submitted,
                 // (Its compare, recorded before the calls: `card_rec`.)
                 record: card.as_mut().and_then(|c| c.check_later.take()),
+                heaps: heaps_later,
+                slots: own.as_ref().and_then(card_steps::Taken::slots),
+                preludes: handed,
                 #[cfg(feature = "diagnostics")]
                 sending,
                 #[cfg(feature = "diagnostics")]
@@ -8237,6 +8274,12 @@ impl HostList {
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind.
     fn prelude(&self) -> Option<ID3D12CommandList> {
+        self.prelude_work().and_then(prelude_line::Work::record_here)
+    }
+
+    /// [`HostList::prelude`] decided, not recorded ([`prelude_line`]): the
+    /// textures' real states move here, in submission order.
+    fn prelude_work(&self) -> Option<prelude_line::Work> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8291,11 +8334,15 @@ impl HostList {
                 }
             }
         }
+        // (The textures named, held until recorded: the barriers borrow.)
+        let mut keep = Vec::new();
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            (real != *first).then(|| {
+                keep.push(copy.clone());
+                transition(&copy.texture, host_state(real), host_state(*first))
+            })
         }));
         if barriers.is_empty() && syncs.is_empty() {
             return None;
@@ -8320,30 +8367,7 @@ impl HostList {
         // before the prelude records again. Not when it was left open: its
         // list is open on the old one.)
         let fresh = !open && allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        let allocator = &*allocator;
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
-        let recorded = unsafe {
-            (if open || fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                if !open {
-                    list.Reset(allocator, None)?;
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        Some(prelude_line::Work { allocator: allocator.clone(), list: list.clone(), open, fresh, to_copy, syncs, barriers, keep })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -9604,6 +9628,10 @@ fn split_line(frames: f64) {
     lane::line(frames);
     card_table::line(frames);
     card_rec::line(frames);
+    off_line::line(frames);
+    one_walk::line(frames);
+    prelude_line::line(frames);
+    crate::watch::first_line(frames);
     fetch_runs::line(frames);
     crate::launch::line(frames);
     crate::draw::bind_line(frames);
@@ -9820,6 +9848,9 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// With `VICTORY_ONE_WALK`: what the refreshes in front need, found by
+    /// `copy_spans`' walk ([`one_walk`]).
+    walked: Option<one_walk::Walked>,
     /// With [`one_join`]: work handed to the helpers and not waited for yet
     /// ([`Batch::joined`]). Empty without the switch.
     behind: Vec<Behind>,
@@ -10304,6 +10335,7 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.walked = None;
         self.last_ahead = (0, 0, 0);
         self.last_index = (0, 0);
         self.declared_since.clear();
@@ -10692,29 +10724,35 @@ impl Batch {
         }
         let mut due = Vec::new();
         self.touches.clear();
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                self.touches.push(Touch::Part);
-            }
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+        // Found by the asking's walk (`VICTORY_ONE_WALK`, [`one_walk`]), or here.
+        let found = match self.walked.take().filter(|walked| walked.fits(runs, parts)) {
+            Some(walked) => walked.front(self, &mut due),
+            None => {
+                for (n, list) in runs.iter().enumerate() {
+                    if parts.contains(&n) {
+                        self.touches.push(Touch::Part);
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging, staging.memory()) {
-                            due.push(staging.clone());
+                    for step in &list.deferred().copies {
+                        match step {
+                            Step::Refresh(shadow, at, len) => {
+                                self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                            }
+                            Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                            Step::Texture(staging) if wide_textures() => {
+                                if self.texture_due(staging, staging.memory()) {
+                                    due.push(staging.clone());
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    _ => {}
                 }
+                front_spans(self.touches.drain(..))
             }
-        }
+        };
         // The longest pieces first, the textures largest first: the join
         // waits for whichever piece is started last (research 2026-11-28).
         due.sort_unstable_by_key(|staging: &std::sync::Arc<crate::texture::Staging>| std::cmp::Reverse(staging.memory().1));
-        let found = front_spans(self.touches.drain(..));
         let spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
@@ -12146,6 +12184,9 @@ impl Host {
         let state = D3D12_RESOURCE_STATES(state as i32);
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
+            // The last `Present`, if the send thread makes it, is made: the
+            // current buffer moves there (`VICTORY_PRESENT_OFF_LINE`).
+            sender::presented();
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -12247,10 +12288,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             // The present's copy is on the queue first (crbns/victory-tapin
-            // d86d0ebb: without this wait the device was lost).
-            sender::drain();
+            // d86d0ebb: without this wait the device was lost). Or the send
+            // thread presents, behind it (`VICTORY_PRESENT_OFF_LINE`).
+            let handed = sender::present(&p.swap_chain);
+            if !handed {
+                sender::drain();
+            }
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if !handed {
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());

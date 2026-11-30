@@ -8,6 +8,28 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## The submitting thread's set: work moved off the thread a frame waits for (2026-12-01)
+
+A played session (65 min, RTX 5070 + Ryzen 7 7700) had the title's submitting thread as the frame's wall, 87 % of it
+inside `queue::execute`. Seven ports from the forks that measured this thread, each behind its own switch, all off
+and all switchable while the title runs (`VICTORY_AB`). Branch `port-submit-split`; files
+`crates/victory-gpu/src/host.rs`, `host/sender.rs`, `host/card_steps.rs`, `watch.rs`, and new `host/off_line.rs`,
+`host/prelude_line.rs`, `host/one_walk.rs`, `watch/first.rs`. Not built or run here: build, run the tests and measure
+each in-run before taking.
+
+| Commit | Change | Default / source |
+|---|---|---|
+| `21e2517` | `VICTORY_SUBMIT_SPLIT=1` (with `VICTORY_SEND_THREAD`): a late submission's heaps' records waited for, and the slots waiting for textures made, by the send thread before its calls | **Off**. Biskwit/VIctory-reloaded d5bd9d8 via Leslie-d-a/VIctory-NVIDIA-HWRT 0f953c09 and readmet3xt-lab/foxhound 662ed959 (upstream PR #1066, yeedgrthfgv); +4-6 % on an RTX 5080 with the whole split |
+| `339ae65` | `VICTORY_OFF_LINE=1` (with `VICTORY_SEND_THREAD`): the card steps' slots made by the send thread after the heaps' records | **Off**. Biskwit 821867c via foxhound 1af17abf; 39.7 -> 38.0 ms a frame there |
+| `104d6a4` | `VICTORY_ASK_FIRST=1`: a late submission's write-watch asking begun on its own thread beside the first steps | **Off**. foxhound 1af17abf (upstream edbf86e8, 1mosce) |
+| `f469ef5` | `VICTORY_ASK_HIGHEST=1`: that thread at the highest priority | **Off**. foxhound PR #93; the submitting thread's wait for it 5.93 -> 3.11 ms a frame |
+| `23a73f9` | `VICTORY_PRELUDE_OFF_LINE=1`: preludes decided in order, recorded on their own thread | **Off**. foxhound PR #89 (Biskwit 75daf09); about -1 ms of frame median |
+| `df976e2` | `VICTORY_PRESENT_OFF_LINE=1` (with `VICTORY_SEND_THREAD`): `Present` made by the send thread behind the present's copy | **Off**. Biskwit a82c8c6; 35.9 -> 35.0 ms a frame |
+| `38d75d6` | `VICTORY_ONE_WALK=1`: the asking's walk also takes what the refreshes in front need | **Off**. Biskwit 0217262; -0.55 and -0.60 ms a frame |
+
+Tests: the asking begun first is made and more is asked for (after foxhound's), the missing range, a list named twice,
+the one walk against `front_spans`.
+
 ## Coherence, refresh and table-slot ports from part 3 (#23, #12, #16) (2026-12-01)
 
 Part 3 of the performance research found the submitting thread 87 % in `queue::execute` (6.6 % in the write watch's
