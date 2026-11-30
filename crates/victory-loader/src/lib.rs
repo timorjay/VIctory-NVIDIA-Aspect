@@ -36,6 +36,8 @@ mod profile;
 mod stacks;
 #[cfg(windows)]
 mod threads;
+// LOCAL (ReTerryDavis/ReVIctory, zeex64): opt-in patches of the title's code (VICTORY_TITLE_*).
+pub mod title_patch;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
