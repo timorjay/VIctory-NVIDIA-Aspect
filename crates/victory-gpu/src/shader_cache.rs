@@ -138,6 +138,9 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE64_PAIRED",
             // trustno1-coder/VIctory-NVIDIA #1880, #550: the constant table after the instructions.
             "VICTORY_CODE_TABLE_AFTER",
+            // TaynanGT (fxceless cd935520): the water light's tile lists,
+            // one slot a lane, on 32-lane hosts.
+            "VICTORY_WATER_TILE_SLOTS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
