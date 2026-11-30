@@ -131,9 +131,32 @@ Take these only where a checkpoint shows their thread or the card limits the fra
 |---|---|---|---|
 | R1-R4 | The ray-tracing structure builder on NVIDIA (nightmarecatt) | About 10 fps outdoors: an opt-in quality mode, not a default | **in, opt-in** (`47a28c3`): inert without `VICTORY_BVH_BUILDER=1`. The builder runs here only with `VICTORY_FIRSTLANE_OWN=1` too (without it 3 of its 53 programs do not translate: a first-lane read where not every lane runs); then 19.0 fps against about 21.4, no crash, captures right. One crash in the first, cold, builder-on run (before the world, a write to 0 in the title; the builder was not running yet) did not come back in five runs |
 | #24, #72 | Title patches (submission merge; streaming ring and caps) | They rewrite the title's code in memory at fixed offsets of build 1.0.2.1: confirm the build, decide on a patch framework | **decision for the user**, not started |
-| #75 | Fat LTO, one codegen unit | Build time; measure once | measuring: branch `lto-fat` against `main`, `ab.ps1` 4 pairs |
+| #75 | Fat LTO, one codegen unit | Build time; measure once | **not taken**: pairs 1-3 -0.1, +1.0, -0.5 fps (pair 4 disturbed by builds); no gain for much longer builds. Branch and its caches deleted |
 | P5 | Reflection stand-in without rays | A stand-in: by eye, with the user | decision |
 | P13 | Empty vehicle palettes fall back to palette 0 | Only if lime cars show here | n/a until seen |
+
+### Batch 5: the lower-scored items (54-99), measured together
+
+The user asked for these to be tried together, so that small gains add up to one that a run can measure. Each item
+that applies has its own switch and also follows the umbrella `VICTORY_SWEEP_LOW` (`fe7e389`). One in-run A/B of the
+umbrella measures them all with the precision of one switch; where it wins, the items are split out.
+
+A read-only triage of all 46 against this tree (evidence with file:line in the session's scratchpad,
+`up-prs/items-54-99.txt`):
+
+| Verdict | Items |
+|---|---|
+| Already here | 55 (`NOTHING_NEW_BATCH`, `REFRESH_STAMPS`, sorted ahead), 63 (`SAFE_COPY_AVX2`), 75 (fat LTO, measuring), 77 (`SEND_DMA`), 80's #125 (`WIDE_WAIT_SPIN`, `WIDE_SPIN`), 81 (`RETIRE_SHARDS`, `keep_ref`'s same-object return), 89 (`HEAVY_CARD_RUNS`), 91 (launcher) |
+| Do not apply here | 54, 90 (card time; the card idles about 11.7 ms a frame); 56, 58 (no camera turns, not hybrid, 8 GB policy); 57, 92, 94, 95 (designs); 59 (under 200 `mapped()` waits a run); 60 (preludes not in the profile); 62's #1909 (no linear-plane path); 64 (native bridge, little streaming); 65 (no Reflex); 66, 67, 69, 83, 85, 87, 97 (VRAM only; the card is never full); 68 (builder fixes; builder off by default); 70's #1802 (`settle_now` has no caller); 71, 72 (deferred: little streaming; title patches a decision); 73, 96, 98, 99 (load or warm-up only); 78 (RAM only); 79 (0.0 ms here; picture risk); 80's #127 (1.1 ms overlap; `ASK_EARLY` exists); 82 (VRAM admission); 84 (needs `JOIN_PARTS`, off); 86 (little streaming); 93 (0.01 ms a frame) |
+| Port | 62 (#1908 `OPEN_DONE`: 126.9 waits a frame, 3.46 ms on the title's threads, spinning on `writable()`), 88 (#653 `KEEP_GUARD_LOCK`: the guards' lock 175 spins, 4.75 ms a frame), 70 (#1786 `FORWARD_PLACED`: 3.7 ms a frame of the submitting thread waiting for flights over fills), 61 (#1848 `CBV_ONCE`), 74 (#941 `FILE_BUFFERED`, load time), 76 (#499: `VICTORY_LAND_THREADS`, `VICTORY_UNDER_THREADS` as settings) |
+
+| Item | Status |
+|---|---|
+| 62, 88 | merged (`47539b5`): `VICTORY_OPEN_DONE`, `VICTORY_KEEP_GUARD_LOCK`, off, in the umbrella. The watch tests failed 2 of 30 parallel runs on that branch (0 of 120 on its base), in older tests: address-reuse and timing races, open |
+| 70, 61 | merged (`868097d`): `VICTORY_FORWARD_PLACED`, `VICTORY_CBV_ONCE`, off, in the umbrella, with frame-line counters |
+| 74, 76 | 74 merged (`d62c537`): `VICTORY_FILE_BUFFERED`, off, read at the first open. 76: `VICTORY_LAND_THREADS=6`, `VICTORY_UNDER_THREADS=8` (#499's values for 16 logical processors; defaults 4 and 6). Both to a launch A/B |
+| Picture: P1, P7, P9-P12 | merged (`c91dcfa`): P1 (`SMALL_WHEN_FULL`, `SHRINK_UNREAD`, on; act only past the card's line) and P12 (`STALE_FOOTPRINT`, on); P7 (`RECHECK_HOT`), P10 (`RECHECK_PARTLY`), P11 (`BOUND_BUFFER_REFRESH`), P9 (`SHOW_MAPPED`) off |
+| Umbrella A/B | measuring: two 900 s in-run runs |
 
 ### Not planned
 
@@ -159,3 +182,5 @@ Port any of these only when cheap, with no measurement here, and say so.
 | 2026-11-29 | Second 900 s run of `CARD_DIRTY_SHARED` and `SAFE_COPY_AVX2`: -1.66 +- 1.19 and +1.91 +- 1.28 ms of frame. `CARD_DIRTY_SHARED` (about -1.4 +- 0.85 over both runs, preparing -1.47 +- 0.99 in the second) made the default (`2f25eda`); `SAFE_COPY_AVX2` off (-0.91, then +1.91). A power cut stopped the PC before that commit; the edit, the build and the repository were intact. Batch 3 started: CPU-WORK-2's 16 switches for the title's threads, four a run, 900 s |
 | 2026-11-29 | Batch 3: CPU-WORK-2's 16 switches for the title's threads, four a run, 900 s (ms of frame): `HLE_FAST_WAIT` -0.04, `XASYNC_SHARDS` +1.34, `XTASK_TIMER` +0.12, `HLE_FAST_THREAD` +0.13 (preparing -2.53 +- 0.85), `XTASK_LEAN` -0.62, `XTASK_MONITORS_ARC` -0.10, `SWEEP_BESIDE` -0.01, `XASYNC_WAIT_GONE` +0.83, `GUARD_OPEN_KB` +3.47 +- 1.48 (CPU +21), `GUARD_ADAPT` +0.20, `IO_UNLOCKED` -0.81, `DSTORAGE_BATCH` -1.43, `GUARD_BATCH` +0.13, `MAP_SAME_SKIP` -2.57 +- 1.15, `MAP_KEEP_SPLITS` +0.87, `MAP_BATCH` -0.89 (each about +-0.8 to 1.5). Confirmation of the two: `MAP_SAME_SKIP` -1.03 +- 1.21 with 0 views kept by it in the run (it acts on nothing here), `DSTORAGE_BATCH` +1.34 +- 1.18. None taken; no crash or device loss in any run. The rest of batch 3 does not apply to this scene (see its rows) |
 | 2026-11-30 | Batch 4: R1-R4 merged (`47a28c3`, by a worker in its own worktree). The builder needed `VICTORY_FIRSTLANE_OWN=1` as well to run (3 programs refused otherwise); with both: 53 pipelines, 19.0 fps, no crash. One crash in the first cold builder-on run, not reproduced (bisected: each of R1, R2, R4 alone, all off, the pre-sweep build, and all on warm, all pass). Fat LTO in measurement |
+| 2026-11-30 | Storage: my run folders in %TEMP% and `target/release` deleted (free space 42 -> 82 GB). Batch 5 triaged (6 of 46 to port); four workers porting in parallel (picture fixes; groups A, B, C). The fat-LTO A/B overlaps their builds |
+| 2026-11-30 | Fat LTO: no gain. All four workers' branches merged (picture fixes, groups A, B, C); 24 GB more of A/B caches freed (133 GB free). The umbrella `VICTORY_SWEEP_LOW` measured in two 900 s runs |
