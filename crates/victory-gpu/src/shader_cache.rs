@@ -222,6 +222,11 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Constant buffers read through the heap as raw bytes (docs/bindless-cbv.md): only when on,
+    // so that with it off every key is the one before.
+    if victory_shader::emit::cbv_in_place() {
+        hash.update(b"VICTORY_CBV_IN_PLACE=1");
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -310,7 +315,11 @@ fn paired_override(container: &[u8], mut shader: HostShader) -> HostShader {
     let Some(dir) = DIR.get_or_init(|| std::env::var_os("VICTORY_PAIRED_SHADER_DIR").map(PathBuf::from)) else {
         return shader;
     };
-    if shader.stage != HwStage::Cs || victory_shader::emit::host_settings() != [32, 999_999, 0, 0] {
+    // (Nor with VICTORY_CBV_IN_PLACE: those programs read constant buffers as such.)
+    if shader.stage != HwStage::Cs
+        || victory_shader::emit::host_settings() != [32, 999_999, 0, 0]
+        || victory_shader::emit::cbv_in_place()
+    {
         return shader;
     }
     let digest = blake3::hash(container).to_hex();
