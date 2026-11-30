@@ -4937,6 +4937,8 @@ fn late_line(frames: f64) {
     }
 }
 
+// AddressHash's rounds; byte slices eight bytes a round (VICTORY_HASH_WIDE; off).
+mod address_hash;
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod beside;
@@ -9439,7 +9441,8 @@ pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::Build
 
 /// A hash for addresses of ours: the bits that tell them apart, spread. The
 /// tables it serves are asked 40,000 times a frame, and hold no one's keys
-/// but our own.
+/// but our own. Byte slices (array keys) a byte a round, or eight with
+/// `VICTORY_HASH_WIDE` (`host/address_hash.rs`).
 #[derive(Default)]
 pub(crate) struct AddressHash(u64);
 
@@ -9448,13 +9451,14 @@ impl std::hash::Hasher for AddressHash {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
-        }
+        self.0 = if address_hash::wide() {
+            address_hash::wide_bytes(self.0, bytes)
+        } else {
+            address_hash::narrow(self.0, bytes)
+        };
     }
     fn write_usize(&mut self, n: usize) {
-        let h = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = h ^ (h >> 32);
+        self.0 = address_hash::mix(self.0, n as u64);
     }
     fn write_u64(&mut self, n: u64) {
         self.write_usize(n as usize);
