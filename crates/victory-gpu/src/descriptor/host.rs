@@ -5085,14 +5085,59 @@ fn buffer_uav(
     Some(Some(shadow.buffer.clone()))
 }
 
+/// Whether the host lets a shader view of a typed texture name another
+/// format of its family (`D3D12_OPTIONS3.CastingFullyTypedFormatSupported`,
+/// D3D12's relaxed casting of fully typed formats: within a family, never
+/// between FLOAT and other types nor UNORM and SNORM), which [`fits`] uses
+/// for sRGB and linear twins only (`VICTORY_SRGB_CAST`, on unless `0`;
+/// TaynanGT, from Marvisak #331). Asked once.
+fn casts_typed() -> bool {
+    static CASTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CASTS.get_or_init(|| {
+        if !crate::toggled!("VICTORY_SRGB_CAST") {
+            return false;
+        }
+        let Some(host) = host() else { return false };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: the query writes its own structure of the given size.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        let casts = asked.is_ok() && options.CastingFullyTypedFormatSupported.as_bool();
+        if !casts {
+            tracing::warn!(
+                "the host does not cast typed formats: sRGB views of linear textures (and the reverse) read in the texture's own format"
+            );
+        }
+        casts
+    })
+}
+
+/// Whether a shader view of a typed texture of format `own` keeps its
+/// own `view` format instead of taking the texture's: only an sRGB or
+/// linear twin ([`crate::resource::srgb_twins`]) of a shader-resource view,
+/// where the host `casts` (sRGB formats have no unordered views; asked
+/// last, so other views never ask the host).
+fn keeps_twin(view: u32, own: u32, unordered: bool, casts: impl FnOnce() -> bool) -> bool {
+    !unordered && view != own && crate::resource::srgb_twins(view, own) && casts()
+}
+
 /// Whether the host can make a shader (or unordered access) view of
 /// `texture` in `format` (none: the texture's own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
-/// typed resource's. A view of a typed texture in another format of its
-/// family takes the texture's format.
-/// shortcut: such a view (sRGB of UNORM, say) reads without its
-/// conversion; cast with castable formats if colors come out wrong.
+/// typed resource's, but for the casts it allows. A view of a typed
+/// texture in another format of its family takes the texture's format,
+/// unless it is the texture's sRGB or linear twin and the host casts
+/// ([`casts_typed`], [`keeps_twin`]): then it reads with (or without) the
+/// sRGB curve as on the console, where it used to read without its
+/// conversion (TaynanGT, from Marvisak #331).
+/// shortcut: other casts within a family (UINT of UNORM, say) read as the
+/// texture's own format.
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -5153,6 +5198,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     if let Some(format) = format
         && !typeless
+        && !keeps_twin(view, own, unordered, casts_typed)
     {
         *format = d.Format;
     }
@@ -6080,6 +6126,23 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an sRGB or linear twin of a shader-resource view keeps its own
+    /// format, and only where the host casts; the host is asked only then.
+    #[test]
+    fn only_srgb_twins_keep_their_format_where_the_host_casts() {
+        let never = || -> bool { panic!("asked the host for a view that is no twin") };
+        // R8G8B8A8_UNORM_SRGB of R8G8B8A8_UNORM and the reverse; BC1's twins.
+        for (view, own) in [(29, 28), (28, 29), (91, 87), (93, 88), (72, 71), (98, 99)] {
+            assert!(keeps_twin(view, own, false, || true));
+            assert!(!keeps_twin(view, own, false, || false));
+            assert!(!keeps_twin(view, own, true, never));
+        }
+        // UINT of UNORM, the same format, SNORM of UNORM: the texture's own.
+        for (view, own) in [(30, 28), (28, 28), (31, 28), (90, 87)] {
+            assert!(!keeps_twin(view, own, false, never));
+        }
+    }
 
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.

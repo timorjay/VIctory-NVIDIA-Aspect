@@ -626,8 +626,18 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
-/// sRGB formats and their linear twins.
+/// sRGB formats and their linear twins (the uncompressed ones, which
+/// also have linear unordered views).
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
+
+/// Whether `a` and `b` are the sRGB and linear readings of the same data:
+/// [`SRGB`]'s pairs and the block-compressed BC1, BC2, BC3 and BC7 ones
+/// (TaynanGT, from Marvisak #331).
+pub(crate) fn srgb_twins(a: u32, b: u32) -> bool {
+    const BC_SRGB: [(u32, u32); 4] = [(72, 71), (75, 74), (78, 77), (99, 98)];
+    let pair = (a.max(b), a.min(b));
+    SRGB.contains(&pair) || BC_SRGB.contains(&pair)
+}
 
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
