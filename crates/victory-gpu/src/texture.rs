@@ -1024,6 +1024,26 @@ pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { st
 /// would save is the "written" share (list review T-0, T-1).
 pub(crate) static HASHED_WHY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Whether a texture's refresh asks the write watch into the thread's buffer
+/// (`crate::watch::with_writes`) and keeps no list of the pages written but
+/// where it needs one: whether any was written since its last look is all
+/// the guarded texture's look and an unchanged write-watched texture need
+/// (`VICTORY_TEXTURE_ASK_SCRATCH=1`; off by default; with `VICTORY_AB` naming
+/// it, on and off while the title runs; read once a refresh). Each refresh
+/// made a list of the pages written since tracking began over the texture's
+/// memory (`crate::watch::writes`), thousands a frame, mostly to find none
+/// newer than its last look. The same answers either way.
+///
+/// After trustno1-coder/VIctory-NVIDIA 06ff01a6 (ghptc, 29 Nov, GPL-3.0;
+/// "Skip collecting write journal pages for texture refreshes",
+/// `writes_since`; unmeasured there; part 3's #23). Here the thread's
+/// buffer of `VICTORY_REFRESH_SCRATCH` (on) holds the pages instead of a
+/// journal walk of its own, and a write-watched texture that was written
+/// gets its list as before.
+fn ask_scratch() -> bool {
+    crate::asked!("VICTORY_TEXTURE_ASK_SCRATCH")
+}
+
 /// `f`'s result, its time added to [`REFRESH_WAITS`]' place `slot`.
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     let started = std::time::Instant::now();
@@ -2136,7 +2156,27 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
+        // (`VICTORY_TEXTURE_ASK_SCRATCH`: the pages in the thread's buffer,
+        // a list of its own only when something was written since.)
+        let lean = ask_scratch();
+        if !alone && lean {
+            let asked = last.asked;
+            let answer = waited(1, || {
+                crate::watch::with_writes(start, start + size, false, |now, written| {
+                    let unwritten = asked != 0 && written.iter().all(|&(_, w)| w <= asked);
+                    (now, (!unwritten).then(|| written.to_vec()))
+                })
+            });
+            match answer {
+                Some((_, None)) => return 0,
+                Some((now, Some(written))) => {
+                    let before = std::mem::replace(&mut last.asked, now);
+                    return self.refresh_watched(last, before, &written);
+                }
+                None => {}
+            }
+        }
+        if !alone && !lean && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
@@ -2166,10 +2206,20 @@ impl Staging {
         if !alone
             && self.guard_view
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, unwritten_since)) = waited(1, || {
+                // Only whether a page was written since the last look:
+                // with `VICTORY_TEXTURE_ASK_SCRATCH`, read from the thread's
+                // buffer, no list made.
+                let asked = last.asked;
+                if lean {
+                    crate::watch::with_writes(start, start + size, true, |now, written| (now, written.iter().all(|&(_, w)| w <= asked)))
+                } else {
+                    crate::watch::writes(start, start + size, true).map(|(now, written)| (now, written.iter().all(|&(_, w)| w <= asked)))
+                }
+            })
         {
             let first = last.asked == 0;
-            let unwritten = !first && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = !first && unwritten_since;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame

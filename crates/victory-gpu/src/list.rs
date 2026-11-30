@@ -965,6 +965,14 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    // The unused end of the list's block of dynamic slots goes back
+    // (`VICTORY_LIST_BLOCKS`; looked at only once a list took a block).
+    #[cfg(windows)]
+    if !this.is_null() && crate::draw::LIST_BLOCKS_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state.lock().unwrap_or_else(|e| e.into_inner()).closed();
+    }
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {

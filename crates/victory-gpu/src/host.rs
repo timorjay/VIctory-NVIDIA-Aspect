@@ -9526,6 +9526,7 @@ fn split_line(frames: f64) {
     crate::watch::hot_log(frames);
     crate::watch::fault_line(frames);
     crate::watch::reservation_line(frames);
+    crate::watch::refused_line(frames);
     crate::shadow::lookup_line(frames);
     crate::watch::sites_line(frames);
     warming::line(frames);
@@ -9609,6 +9610,7 @@ fn split_line(frames: f64) {
     crate::descriptor::host::listed_line(frames);
     crate::descriptor::host::stamped_line(frames);
     crate::descriptor::host::blocks_line(frames);
+    crate::descriptor::host::list_blocks_line(frames);
     refresh_memo::line(frames);
     crate::descriptor::host::copies::line(frames);
     crate::texture::card::line(frames);

@@ -1164,11 +1164,40 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
+/// Whether [`copy_all`] (and [`copy_all_streamed`]) also spreads many short
+/// copies over the helper threads (`VICTORY_COPY_RUNS_WIDE=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs;
+/// read once a call): at least [`WIDE_RUNS`] of them and more than one piece
+/// of work's bytes ([`WIDE_JOB`]), so that there are two pieces at least.
+/// Without it only copies of more than 4 MiB in all were spread, whatever
+/// their number: a submission's runs out of the CPU sides into its send
+/// memory (`crate::host::send::take`) are thousands of a few KiB each, a few
+/// MiB in all, on the submitting thread.
+///
+/// From trustno1-coder/VIctory-NVIDIA abf4fe07 (wrq2007, 29 Nov, GPL-3.0;
+/// "Parallelize many small submission-owned copy runs": at least 64 runs,
+/// and bytes for more than one task; unmeasured there; part 3's #23). There
+/// the pieces of work are 128 KiB and the copies went wide from 256 KiB;
+/// here they are [`WIDE_JOB`] and 4 MiB, kept as they are: the rule is the
+/// same, at this tree's sizes. The same bytes are copied either way.
+fn copy_runs_wide() -> bool {
+    crate::asked!("VICTORY_COPY_RUNS_WIDE")
+}
+
+/// The fewest copies [`copy_runs_wide`] spreads.
+const WIDE_RUNS: usize = 64;
+
+/// Whether `copies` copies of `bytes` in all go wide ([`copy_all`]); `runs`:
+/// [`copy_runs_wide`].
+fn goes_wide(copies: usize, bytes: usize, runs: bool) -> bool {
+    bytes > 4 << 20 || (runs && copies >= WIDE_RUNS && bytes > WIDE_JOB)
+}
+
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
+    if goes_wide(copies.len(), bytes, copy_runs_wide()) {
         wide(copy_jobs(copies));
         return;
     }
@@ -1182,7 +1211,7 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// `crate::host::send`) by streaming stores ([`crate::safecopy::stream`]).
 pub(crate) fn copy_all_streamed(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
+    if goes_wide(copies.len(), bytes, copy_runs_wide()) {
         wide(copy_jobs_with(copies, true));
         return;
     }
@@ -3356,6 +3385,22 @@ mod wide_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// `VICTORY_COPY_RUNS_WIDE`: many short copies go wide only with it, and
+    /// only when they make two pieces of work at least; long ones as before.
+    #[test]
+    fn many_short_copies_go_wide_with_the_switch() {
+        use super::{WIDE_RUNS, goes_wide};
+        assert!(goes_wide(1, (4 << 20) + 1, false));
+        assert!(!goes_wide(10_000, 4 << 20, false), "as before without it");
+        assert!(goes_wide(WIDE_RUNS, WIDE_JOB + 1, true));
+        assert!(!goes_wide(WIDE_RUNS, WIDE_JOB, true), "one piece of work");
+        assert!(!goes_wide(WIDE_RUNS - 1, 3 << 20, true));
+        assert!(goes_wide(1, (4 << 20) + 1, true));
+        // The pieces of work they make: two at least.
+        let copies: Vec<(usize, usize, usize)> = (0..WIDE_RUNS).map(|i| (i << 20, (i << 20) + (1 << 30), WIDE_JOB / WIDE_RUNS + 1)).collect();
+        assert!(job_groups(copies, false).len() >= 2);
+    }
+
     /// `VICTORY_WIDE_THREADS`: a number, `auto38`, or a quarter as before.
     #[test]
     fn the_helpers_are_as_many_as_asked() {
@@ -4546,10 +4591,29 @@ fn stale_pages_linear(base: usize, copied: &[u64], a: usize, e: usize, written: 
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
 fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
+    by_parts_as(runs, pages, parts, take_lean())
+}
+
+/// [`by_parts`]; `lean` ([`take_lean`]): a page's written parts gone through
+/// a run of them at a time ([`part_runs`]), not part by part. The runs are
+/// the same either way: parts next to each other were joined as they came.
+fn by_parts_as(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16], lean: bool) -> Vec<(usize, usize, bool)> {
     const PART: usize = PAGE / 16;
     if parts.iter().all(|&p| p == u16::MAX) {
         return runs;
     }
+    // Parts `[k, past)` of `page`, cut to `[from, to)`, joined to the run
+    // before where they meet it.
+    let put = |out: &mut Vec<(usize, usize, bool)>, page: usize, (k, past): (usize, usize), (from, to): (usize, usize)| {
+        let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + past * PART).min(to));
+        if a >= b {
+            return;
+        }
+        match out.last_mut() {
+            Some((_, end, true)) if *end == a => *end = b,
+            _ => out.push((a, b, true)),
+        }
+    };
     let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + pages.len());
     let mut pages = pages.iter().zip(parts).peekable();
     for (from, to, known) in runs {
@@ -4558,19 +4622,60 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
-                if a >= b {
-                    continue;
+            if lean {
+                for run in part_runs(parts) {
+                    put(&mut out, page, run, (from, to));
                 }
-                match out.last_mut() {
-                    Some((_, end, true)) if *end == a => *end = b,
-                    _ => out.push((a, b, true)),
+            } else {
+                for k in (0..16).filter(|k| parts >> k & 1 != 0) {
+                    put(&mut out, page, (k, k + 1), (from, to));
                 }
             }
         }
     }
     out
+}
+
+/// The runs of written 4 KiB parts of a 64 KiB page (`parts`, a bit each),
+/// in address order: first part and past the last. From
+/// trustno1-coder/VIctory-NVIDIA 9780f5c4 (Brazzo978, `part_runs`).
+fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
+    // (Widened, so that a run that ends at the last part clears as any.)
+    let mut left = u32::from(parts);
+    std::iter::from_fn(move || {
+        if left == 0 {
+            return None;
+        }
+        let first = left.trailing_zeros();
+        let end = first + (left >> first).trailing_ones();
+        left &= u32::MAX << end;
+        Some((first as usize, end as usize))
+    })
+}
+
+/// Whether a refresh's work on a copy is done with fewer locks and shared
+/// counters (`VICTORY_TAKE_LEAN=1`; off by default; with `VICTORY_AB` naming
+/// it, on and off while the title runs; read once a call):
+/// - [`Shadow::take`] and [`Shadow::take_landed`] note the runs they changed
+///   for the card ([`Shadow::card_changed_runs`]: the card side's dirty list,
+///   under its lock) and add to the counters of what is sent ([`SEND`],
+///   [`ECHO`]: atomics every helper writes) once a call, not once for each
+///   64 KiB (or 4 KiB) page;
+/// - a refresh that took no page again asks no parts of the journal
+///   ([`crate::watch::parts_written`], its lock) for none, and [`by_parts`]
+///   goes through a page's written parts a run at a time;
+/// - [`Shadow::update_free`] writes the copy's watch state only when it
+///   changes (a store of the same value made every helper's cache line of
+///   the copy stale).
+///
+/// The same bytes copied, the same runs noted, in the same order: only when
+/// within a call. From trustno1-coder/VIctory-NVIDIA f37bf099 (qlfu, "avoid
+/// redundant locks ... in refresh hot path") and 9780f5c4 (Brazzo978,
+/// "coalesce written page parts into copy runs"), 29 Nov, GPL-3.0; part 3's
+/// #23; unmeasured there. Written for this tree, whose `take` differs (the
+/// fused arena, the card's memory mapped by the CPU).
+fn take_lean() -> bool {
+    crate::asked!("VICTORY_TAKE_LEAN")
 }
 
 #[cfg(test)]
@@ -4642,6 +4747,54 @@ mod parts_tests {
                 (at(14, 9), at(14, 9) + 7, true),
             ]
         );
+    }
+
+    /// [`super::part_runs`] (`VICTORY_TAKE_LEAN`) gives every written part
+    /// once, in runs as long as they go, in order.
+    #[test]
+    fn part_runs_cover_exactly_the_written_parts() {
+        use super::part_runs;
+        for mask in 0..=u16::MAX {
+            let mut again = 0u16;
+            let mut before: Option<usize> = None;
+            for (first, end) in part_runs(mask) {
+                assert!(first < end && end <= 16, "{mask:#b}");
+                // Apart from the run before: runs as long as they go.
+                assert!(before.is_none_or(|b| b < first), "{mask:#b}");
+                for part in first..end {
+                    again |= 1 << part;
+                }
+                before = Some(end);
+            }
+            assert_eq!(again, mask);
+        }
+    }
+
+    /// [`super::by_parts`] gives the same runs with `VICTORY_TAKE_LEAN` as
+    /// without, for every page's parts, whole runs and cut ones.
+    #[test]
+    fn by_parts_is_the_same_lean() {
+        use super::by_parts_as;
+        const P: usize = PAGE / 16;
+        let at = |page: usize, part: usize| page * PAGE + part * P;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..4000 {
+            let pages = [(10, 5), (11, 5), (14, 6), (15, 6)];
+            let parts: Vec<u16> = (0..4).map(|_| next() as u16).collect();
+            let cut = (next() % P as u64) as usize;
+            let runs = vec![
+                (at(10, (next() % 16) as usize) + cut, at(12, 0), true),
+                (at(12, 0), at(13, 0), false),
+                (at(14, 0), at(15, (next() % 16) as usize) + cut, true),
+            ];
+            assert_eq!(by_parts_as(runs.clone(), &pages, &parts, true), by_parts_as(runs, &pages, &parts, false), "{parts:?}");
+        }
     }
 
     /// [`super::part_ranges`]: runs of written parts as ranges, cut to the
@@ -6094,8 +6247,17 @@ impl Shadow {
             // (`VICTORY_REFRESH_SCRATCH`: the pages in a buffer the thread keeps.)
             if let Some(copied) = crate::watch::with_writes(from, to, true, |now, written| {
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                if take_lean() {
+                    // (Written only when it changes: `VICTORY_TAKE_LEAN`.)
+                    let was = self.watched.load(Ordering::Relaxed);
+                    let next = if was == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+                    if next != was {
+                        self.watched.store(next, Ordering::Relaxed);
+                    }
+                } else {
+                    let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                    self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                }
                 self.copy_stale(from, to, now, written)
             }) {
                 self.refresh_check(from, to);
@@ -6230,7 +6392,13 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        // (`VICTORY_TAKE_LEAN`: no page taken again, no parts asked: the
+        // runs are the same, `by_parts` of no pages.)
+        let runs = if again_at.is_empty() && take_lean() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -6341,6 +6509,29 @@ impl Shadow {
             }
             return to - from;
         }
+        // (`VICTORY_TAKE_LEAN`: the runs that differed, noted for the card
+        // once for the call, and the counters likewise.)
+        let lean = take_lean();
+        let mut differed: Vec<(usize, usize)> = Vec::new();
+        let mut echoed = [0u64; 2];
+        let mut echo = |same: bool, (a, b): (usize, usize)| {
+            if !lean {
+                ECHO[usize::from(!same)].fetch_add((b - a) as u64, Ordering::Relaxed);
+                if !same {
+                    self.changed(a, b);
+                    self.card_changed(a, b);
+                }
+                return;
+            }
+            echoed[usize::from(!same)] += (b - a) as u64;
+            if !same {
+                self.changed(a, b);
+                match differed.last_mut() {
+                    Some(last) if last.1 == a => last.1 = b,
+                    _ => differed.push((a, b)),
+                }
+            }
+        };
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -6367,13 +6558,7 @@ impl Shadow {
                         if !there {
                             break;
                         }
-                        if bits.iter().any(|&b| b != 0) {
-                            ECHO[1].fetch_add(KERNEL_PAGE as u64, Ordering::Relaxed);
-                            self.changed(from - start, next - start);
-                            self.card_changed(from - start, next - start);
-                        } else {
-                            ECHO[0].fetch_add(KERNEL_PAGE as u64, Ordering::Relaxed);
-                        }
+                        echo(bits.iter().all(|&b| b == 0), (from - start, next - start));
                         from = next;
                     }
                     if from >= to {
@@ -6391,18 +6576,23 @@ impl Shadow {
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), next - at) };
-                    if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
-                    } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                    let same = title == held;
+                    if !same {
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
                     }
+                    echo(same, (at - start, next - start));
                     at = next;
                 }
             }
         });
+        if lean {
+            for (counter, n) in ECHO.iter().zip(echoed) {
+                if n != 0 {
+                    counter.fetch_add(n, Ordering::Relaxed);
+                }
+            }
+            self.card_changed_runs(differed.into_iter());
+        }
         to - from
     }
 
@@ -6437,6 +6627,11 @@ impl Shadow {
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         let fused_update = shadow_fused_update();
+        // (`VICTORY_TAKE_LEAN`: the runs for the card and the counters, once
+        // for the call.)
+        let lean = take_lean();
+        let mut changed: Vec<(usize, usize)> = Vec::new();
+        let mut sent = [0u64; 4];
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -6475,19 +6670,40 @@ impl Shadow {
                 if !runs.is_empty() && crate::host::send_fused() && self.bar.is_null() {
                     self.card_fused_put(at - start, title, &runs);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                if lean {
+                    changed.extend(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                } else {
+                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                let counts: [u64; 4] =
+                    [n as u64, if runs.is_empty() { n as u64 } else { 0 }, runs.iter().map(|r| r.1 as u64).sum::<u64>(), runs.len() as u64];
+                if lean {
+                    for (sum, n) in sent.iter_mut().zip(counts) {
+                        *sum += n;
+                    }
+                } else {
+                    SEND[0].fetch_add(counts[0], Ordering::Relaxed);
+                    if runs.is_empty() {
+                        SEND[1].fetch_add(counts[1], Ordering::Relaxed);
+                    }
+                    SEND[2].fetch_add(counts[2], Ordering::Relaxed);
+                    SEND[3].fetch_add(counts[3], Ordering::Relaxed);
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
+        if lean {
+            // In order and apart, as they would have come page by page.
+            self.card_changed_runs(changed.into_iter());
+            for (counter, n) in SEND.iter().zip(sent) {
+                if n != 0 {
+                    counter.fetch_add(n, Ordering::Relaxed);
+                }
+            }
+        }
         to - from
     }
 

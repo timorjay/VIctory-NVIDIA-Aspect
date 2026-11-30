@@ -2064,6 +2064,62 @@ const BLOCK_ROOM: u32 = 8;
 /// under one take of the lock, and their tables.
 pub(crate) static BLOCKS: [crate::striped::Striped; 7] = [const { crate::striped::Striped::new() }; 7];
 
+/// Whether a list takes the dynamic slots of its tables a block at a time
+/// and hands them out to its tables itself (`VICTORY_LIST_BLOCKS=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs;
+/// read at each table; `crate::draw::State::take_slots`). Not with thin
+/// lists (`VICTORY_THIN`), whose recordings are closed elsewhere.
+///
+/// Every fresh table and one-view table took the heap's lock of its dynamic
+/// slots ([`HostHeap::dynamic`]), shared by every recording thread, and gave
+/// its slots back one by one as the list's submission ran; lists recorded
+/// side by side interleaved their tables, and lists ran in another order
+/// than they were recorded, so the free slots lay in pieces. With the switch
+/// a list takes [`LIST_BLOCK`] slots under one take of the lock
+/// ([`HostHeap::dynamic_block`]) while more than one slot in [`BLOCK_ROOM`]
+/// is free, hands its tables out of them with no lock (the list's state is
+/// its recording thread's), gives back the block's unused end when it is
+/// closed, and the rest whole with its other slots, under the same rules as
+/// before (its submission has run, it is reset or released). A table longer
+/// than the block, or one when no block is to be had, is placed as before.
+///
+/// Unlike [`dyn_blocks`] (a block to each recording thread, its tables given
+/// back one by one; +1.06 +- 0.50 ms of frame here), the block is the
+/// list's: what a list takes goes back together. From voidopcode/vilocity
+/// d52fdcb (voidopcode, 29 Nov, GPL-3.0; "each list takes its slots in
+/// blocks, given back whole", `VILOCITY_TABLE_BLOCK`, 1024, on there): on an
+/// RTX 5080 its night walk went from 111-999 refused tables and dropped draws
+/// to 11-99 and none; vilocity's profile had lock waits at 21 % of its list
+/// threads' samples (4315c77). Part 3's #16; written for this tree, without
+/// vilocity's longest-run search (a block is taken whole or not at all).
+pub(crate) fn list_blocks() -> bool {
+    crate::asked!("VICTORY_LIST_BLOCKS") && !crate::list::thin::on()
+}
+
+/// Dynamic slots a list takes at once ([`list_blocks`]).
+pub(crate) const LIST_BLOCK: u32 = 1024;
+
+/// Since the last frame line ([`list_blocks`]): blocks taken, tables and
+/// one-view tables handed out of a list's block, tables placed as before
+/// (longer than a block, or no block to be had), slots of blocks given back
+/// unused when their list was closed or took another.
+pub(crate) static LIST_BLOCKS: [crate::striped::Striped; 4] = [const { crate::striped::Striped::new() }; 4];
+
+/// For the frame-rate line (`split_line`), once lists took blocks.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn list_blocks_line(frames: f64) {
+    let [taken, handed, placed, tails] = std::array::from_fn(|i| LIST_BLOCKS[i].take() as f64 / frames);
+    if !list_blocks() && taken + handed + placed + tails == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "dynamic descriptor slots per frame (VICTORY_LIST_BLOCKS {}): {taken:.0} blocks of {LIST_BLOCK} taken by lists, \
+         {handed:.0} tables handed out of a list's block (without the heap's lock), {placed:.0} placed as before (longer, or \
+         no block to be had), {tails:.0} slots of blocks given back unused at their list's close",
+        if list_blocks() { "on" } else { "off" }
+    );
+}
+
 /// `n` slots out of `block` (`[first, end)`), if it has them: the first's
 /// place.
 fn hand_out(block: &mut (u32, u32), n: u32) -> Option<u32> {
@@ -2355,6 +2411,26 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         Some(self.count + first)
+    }
+
+    /// For a list's block ([`list_blocks`]): `want` free slots in a row
+    /// (more than `n`), taken under one take of `next`'s lock, while more
+    /// than one dynamic slot in [`BLOCK_ROOM`] is free; else `n` as
+    /// [`HostHeap::dynamic`] takes them. The first's index, and how many were
+    /// taken.
+    pub(crate) fn dynamic_block(&self, n: u32, want: u32) -> Option<(u32, u32)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.sampler && n > 0 && want > n && want <= self.dynamic && self.free.load(Relaxed) >= self.dynamic / BLOCK_ROOM {
+            // (A search that finds no run of `want` notes it, as any does:
+            // the search for `n` below still looks.)
+            let found = self.search(&mut self.next.lock().unwrap_or_else(|e| e.into_inner()), want);
+            if let Some(first) = found {
+                LIST_BLOCKS[0].add(1);
+                return Some((self.count + first, want));
+            }
+        }
+        LIST_BLOCKS[2].add(1);
+        self.dynamic(n).map(|first| (first, n))
     }
 
     /// Under `next`'s lock (`guard`): `n` free slots in a row, taken; the
@@ -3719,7 +3795,12 @@ impl HostHeap {
             match hold {
                 Some(list) => {
                     if let Some(kept) = &made.kept {
-                        list.keep(kept);
+                        // (`VICTORY_KEEP_BY_LIST`: asked of the list once.)
+                        if keep_by_list() {
+                            keep_by(list, kept);
+                        } else {
+                            list.keep(kept);
+                        }
                     }
                     self.keep(index, None);
                 }
@@ -8045,6 +8126,81 @@ pub(crate) fn list_views() -> bool {
 /// before that are only read by its own submission.
 pub(crate) fn list_holds() -> bool {
     crate::asked!("VICTORY_LIST_HOLDS")
+}
+
+/// Whether the host list recording a draw holds what its tables' listed
+/// views show, as with [`list_holds`] (which it implies), and the recording
+/// thread remembers which resources it had that list keep, so that each is
+/// asked of the list once (`VICTORY_KEEP_BY_LIST=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs; read once a
+/// table). With [`list_holds`] alone every slot asked the list
+/// ([`crate::host::HostList::keep`]: the lock of its deferred work and a
+/// look in its set), for the same few resources most of the time.
+///
+/// What a thread remembers is for one list and one epoch of it
+/// ([`crate::host::HostList::epoch`], a number of its own, taken anew at
+/// every reset and every change of the list's: never the same for two
+/// lists or two resets): a resource remembered under it is in the list's
+/// set until the list is reset, and the list keeps it till then. When the
+/// epoch moves the thread asks the list again, which keeps each resource
+/// once whatever the thread remembers.
+///
+/// From ReZOnGithub/VIctory-lap 1641cb6 (ReZ, 28 Nov; `VICTORY_KEEP_BY_LIST`,
+/// on there; GPL-3.0), measured in another fork (runs d65, by turns
+/// of 4 s on an RTX 4060 Ti + Ryzen 5 7600X: the frame -1.33 and -0.51 ms;
+/// `keep_ref` had been 5.4 % of the list threads' samples); part 3's #12.
+/// This tree had the list's half already ([`list_holds`], measured -0.53 and
+/// -0.34 +- 0.5 ms here): what is new is the thread's memory. Unlike
+/// VIctory-lap's, the slot is still emptied ([`HostHeap::keep`] of none) as
+/// with [`list_holds`]: what a dynamic slot keeps is read by others (levels
+/// on demand look for the slots that show a texture, `slots_showing`).
+pub(crate) fn keep_by_list() -> bool {
+    crate::asked!("VICTORY_KEEP_BY_LIST")
+}
+
+/// [`keep_by_list`]: `list` keeps `resource`, asked of the list only if this
+/// thread did not have it kept under the list's epoch already.
+fn keep_by(list: &crate::host::HostList, resource: &ID3D12Resource) {
+    thread_local! {
+        /// (The list's address, its epoch), and the resources this thread
+        /// had it keep under them, by address.
+        static SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+            std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    }
+    let key = (std::ptr::from_ref(list) as usize, list.epoch());
+    let raw = windows::core::Interface::as_raw(resource) as usize;
+    if SEEN.with_borrow_mut(|seen| first_kept(seen, key, raw)) {
+        list.keep(resource);
+    }
+}
+
+/// [`keep_by`]'s memory (`seen`: the list and epoch it is of, and the
+/// resources): whether `raw` is new under `key`, now remembered. What was
+/// remembered under another key is forgotten.
+fn first_kept(seen: &mut ((usize, u64), std::collections::HashSet<usize>), key: (usize, u64), raw: usize) -> bool {
+    if seen.0 != key {
+        seen.0 = key;
+        seen.1.clear();
+    }
+    seen.1.insert(raw)
+}
+
+#[cfg(test)]
+mod keep_by_list_tests {
+    use super::first_kept;
+
+    #[test]
+    fn a_resource_is_asked_of_its_list_once_an_epoch() {
+        let mut seen = ((0, 0), std::collections::HashSet::new());
+        assert!(first_kept(&mut seen, (0x1000, 7), 0xa0));
+        assert!(!first_kept(&mut seen, (0x1000, 7), 0xa0));
+        assert!(first_kept(&mut seen, (0x1000, 7), 0xb0));
+        // The epoch moved (a reset, or a change in the list): asked again.
+        assert!(first_kept(&mut seen, (0x1000, 8), 0xa0));
+        // Another list: asked again, and the first one's forgotten.
+        assert!(first_kept(&mut seen, (0x2000, 8), 0xa0));
+        assert!(first_kept(&mut seen, (0x1000, 8), 0xa0));
+    }
 }
 
 /// Whether a thread keeps the views it made for lists' tables from one
