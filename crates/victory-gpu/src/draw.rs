@@ -24,7 +24,12 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+mod heap_sweep;
+#[cfg(test)]
+mod heap_sweep_tests;
 mod roots;
+
+pub(crate) use heap_sweep::HeapSweep;
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
@@ -723,6 +728,8 @@ fn heap_spread() -> bool {
 /// walked, by what is there, not over every slot up to the highest (a walk
 /// of hundreds of thousands of empty slots at every pass before; after
 /// tiadiff/VIctory-NVIDIA-LowStutter a18910fb, written here for this tree).
+/// The legacy form of [`HeapSweep`] (`VICTORY_INDEX_HEAP_SPANS=0`): the
+/// spans of a pass are made from all of its ranges.
 #[derive(Default)]
 pub(crate) struct HeapRanges<T> {
     /// Per part: (slot, range).
@@ -1164,6 +1171,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // (`HostHeap::buffer_ranges`), so they go with it.
     let mut kept = host.buffer_ranges.lock().unwrap_or_else(|e| e.into_inner());
     let (passes, ranges) = &mut *kept;
+    // The form the ranges are kept in, asked once a pass: the spans kept as
+    // the slots change, or made from every slot's range below
+    // (`VICTORY_INDEX_HEAP_SPANS`, [`heap_sweep`]). A switch while the title
+    // runs carries every range over to the other form here.
+    ranges.select(heap_sweep::index_heap_spans());
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
@@ -1172,7 +1184,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        ranges.forget_part(part);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
         // A slot of this part written since is in both: looked at once
@@ -1260,18 +1272,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    drop(kept);
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    // Per host copy, the span its picked views cover: made from every slot's
+    // range, or as kept with the slots ([`heap_sweep`]). (The heap's ranges
+    // stay locked while they are read, to the refreshes' list below.)
+    let spans = ranges.spans();
+    let (views, copies) = (spans.views(), spans.copies());
+    let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1282,8 +1288,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     static WHOLE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
     let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
     let whole = whole.get_or_insert_with(Default::default);
-    let mut found = Vec::with_capacity(spans.len());
-    for (shadow, from, to) in spans.values() {
+    let mut found = Vec::with_capacity(copies);
+    for (shadow, from, to) in spans.iter() {
         if shadow.unwatched() {
             // By the copy's number: a copy made where one let go was
             // (`shadow::let_go_idle`) has never been refreshed.
@@ -1305,6 +1311,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
     }
+    drop(spans);
+    drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
     crate::watch::look_at_holes();
@@ -1320,7 +1328,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
