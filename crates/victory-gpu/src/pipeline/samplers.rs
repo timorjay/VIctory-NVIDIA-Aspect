@@ -257,9 +257,14 @@ pub(crate) fn before(device: &ID3D12Device, samplers: &[D3D12_STATIC_SAMPLER_DES
     }
     let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let first = order.is_none();
-    let order = order.get_or_insert_with(|| match (dir, READ_ONLY.get()) {
-        (None, Some(listed)) => Order::read(device, listed),
-        _ => Order::start(device, dir),
+    // A process given a list to read ([`read_order_from`]: `victory warm`'s)
+    // reads it and never writes it, whether or not it also has a library
+    // folder: its processes open the runs' library read-only (from 30 Nov),
+    // and sixteen of them appending to the list at once would have changed
+    // the numbers a run's pipelines name their samplers by.
+    let order = order.get_or_insert_with(|| match READ_ONLY.get() {
+        Some(listed) => Order::read(device, listed),
+        None => Order::start(device, dir),
     });
     #[cfg(feature = "diagnostics")]
     if first {
