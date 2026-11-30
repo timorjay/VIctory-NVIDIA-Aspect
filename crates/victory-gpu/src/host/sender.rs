@@ -59,6 +59,9 @@ pub(super) struct Lists {
     /// The slots its steps done on the card fill, made after the heaps'
     /// records and before the calls (`VICTORY_OFF_LINE`, [`off_line`]).
     pub(super) slots: Option<off_line::Slots>,
+    /// Preludes among `calls` being recorded on their own thread, waited for
+    /// before the calls (`VICTORY_PRELUDE_OFF_LINE`, [`prelude_line`]).
+    pub(super) preludes: Vec<prelude_line::Recording>,
     /// When the sending began, and the stamp slot, for the timeline.
     #[cfg(feature = "diagnostics")]
     pub(super) sending: u64,
@@ -75,6 +78,12 @@ impl Lists {
         }
         if let Some(slots) = self.slots.take() {
             slots.write();
+        }
+        if let Err(e) = prelude_line::wait_all(std::mem::take(&mut self.preludes)) {
+            // As for the compare below.
+            // SAFETY: the host's queue and fence.
+            let _ = unsafe { host.queue.Signal(&host.fence, self.value) };
+            fail(format_args!("a host state prelude did not record ({e})"));
         }
         if let Some(check) = &self.record
             && let Err(e) = check.record(host)

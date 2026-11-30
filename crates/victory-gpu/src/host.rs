@@ -4921,6 +4921,8 @@ mod lazy;
 pub(crate) mod merge;
 // The send thread's part of a late submission beyond its calls (VICTORY_SUBMIT_SPLIT).
 mod off_line;
+// A late submission's preludes recorded on their own thread (VICTORY_PRELUDE_OFF_LINE).
+mod prelude_line;
 // The run's numbers at the top left of the picture (VICTORY_OVERLAY=1; off).
 mod overlay;
 #[cfg(feature = "diagnostics")]
@@ -7085,9 +7087,18 @@ impl Host {
         // Each list after its prelude, if it has one; with [`beside`] all
         // the preludes are recorded during the last flush.
         let beside = beside::on();
+        // (`VICTORY_PRELUDE_OFF_LINE`: recorded on a thread of their own and
+        // waited for before the lists go, [`prelude_line`].)
+        let away = late && prelude_line::here_not(runs);
+        let mut handed = Vec::new();
         let mut put = |list: &HostList| {
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            if away {
+                if let Some((prelude, recording)) = list.prelude_work().and_then(prelude_line::Work::hand) {
+                    lists.push(Some(prelude));
+                    handed.push(recording);
+                }
+            } else if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7262,6 +7273,7 @@ impl Host {
                 record: card.as_mut().and_then(|c| c.check_later.take()),
                 heaps: heaps_later,
                 slots: own.as_ref().and_then(card_steps::Taken::slots),
+                preludes: handed,
                 #[cfg(feature = "diagnostics")]
                 sending,
                 #[cfg(feature = "diagnostics")]
@@ -8259,6 +8271,12 @@ impl HostList {
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind.
     fn prelude(&self) -> Option<ID3D12CommandList> {
+        self.prelude_work().and_then(prelude_line::Work::record_here)
+    }
+
+    /// [`HostList::prelude`] decided, not recorded ([`prelude_line`]): the
+    /// textures' real states move here, in submission order.
+    fn prelude_work(&self) -> Option<prelude_line::Work> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8313,11 +8331,15 @@ impl HostList {
                 }
             }
         }
+        // (The textures named, held until recorded: the barriers borrow.)
+        let mut keep = Vec::new();
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            (real != *first).then(|| {
+                keep.push(copy.clone());
+                transition(&copy.texture, host_state(real), host_state(*first))
+            })
         }));
         if barriers.is_empty() && syncs.is_empty() {
             return None;
@@ -8342,30 +8364,7 @@ impl HostList {
         // before the prelude records again. Not when it was left open: its
         // list is open on the old one.)
         let fresh = !open && allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        let allocator = &*allocator;
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
-        let recorded = unsafe {
-            (if open || fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                if !open {
-                    list.Reset(allocator, None)?;
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        Some(prelude_line::Work { allocator: allocator.clone(), list: list.clone(), open, fresh, to_copy, syncs, barriers, keep })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -9626,6 +9625,7 @@ fn split_line(frames: f64) {
     card_table::line(frames);
     card_rec::line(frames);
     off_line::line(frames);
+    prelude_line::line(frames);
     crate::watch::first_line(frames);
     fetch_runs::line(frames);
     crate::launch::line(frames);
