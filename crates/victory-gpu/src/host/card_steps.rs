@@ -581,14 +581,21 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// its place in it). `written`: what flights may write. The fills of
+/// `forwards` are left out: they read no title memory, but a copy's bytes
+/// taken at submission, and nothing on the card is in their way
+/// (`place::forwards`; a buffer copy between gives a fill back to title
+/// memory).
+fn does_of(written: &[(usize, usize)], runs: &[&HostList], forwards: &place::Forwards) -> (Vec<Does>, Vec<(usize, usize)>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
-    for list in runs {
+    for (n, list) in runs.iter().enumerate() {
         for (i, step) in list.deferred().copies.iter().enumerate() {
+            if matches!(step, Step::Fill(..)) && forwards.has(n, i) {
+                continue;
+            }
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -650,8 +657,11 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     let written = line().blocking().clone();
-    blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    // (Before the submission decides which fills take a copy's bytes: none
+    // do here, and a plan kept is taken only where none do.)
+    let none = place::Forwards::default();
+    blocked_by(&written, runs, false, &none)?;
+    let (does, steps) = does_of(&written, runs, &none);
     let mut behind = None;
     let chosen = plan(&does, stage(), true, &mut behind);
     if chosen != Err(BEHIND_PLACED) {
@@ -727,17 +737,20 @@ fn lists_of(runs: &[&HostList]) -> Vec<(usize, usize, u64)> {
 
 /// What [`does_of`] and [`plan`] say of `runs` (in [`placed_order`]): the
 /// plan [`cut_for`] kept if it is of the same ([`plan_once`]), else made now.
-/// The kept one is let go either way.
+/// The kept one is let go either way, and not taken where fills take a
+/// copy's bytes (`forwards`: [`cut_for`] made it without them).
 #[allow(clippy::type_complexity)]
 fn plan_of(
     written: &[(usize, usize)],
     runs: &[&HostList],
+    forwards: &place::Forwards,
 ) -> (Vec<Does>, Vec<(usize, usize)>, Result<Vec<(usize, u32)>, &'static str>) {
     let by_order = placed_order();
     let kept = PLANNED.with(|p| p.borrow_mut().take());
     if let Some(p) = kept
         && by_order
         && plan_once()
+        && forwards.is_empty()
         && p.stage == stage()
         && p.written == written
         && p.lists == lists_of(runs)
@@ -745,7 +758,7 @@ fn plan_of(
         PLANS_KEPT.fetch_add(1, Ordering::Relaxed);
         return (p.does, p.steps, p.chosen);
     }
-    let (does, steps) = does_of(written, runs);
+    let (does, steps) = does_of(written, runs, forwards);
     let chosen = plan(&does, stage(), by_order, &mut None);
     (does, steps, chosen)
 }
@@ -924,8 +937,9 @@ impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
-    /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    /// way or the old wait is due. Under the submission lock. `forwards`: the
+    /// submission's fills that take a copy's bytes (`place::forwards`).
+    pub(super) fn card_steps(&self, runs: &[&HostList], forwards: &place::Forwards) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
             return None;
         }
@@ -936,11 +950,11 @@ impl Host {
             }
             (line.blocking().clone(), copies(&line))
         };
-        blocked_by(&written, runs, false)?;
+        blocked_by(&written, runs, false, forwards)?;
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, forwards)
         };
         match taken {
             Ok(taken) => taken,
@@ -954,10 +968,15 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(
+        &self,
+        written: &[(usize, usize)],
+        runs: &[&HostList],
+        forwards: &place::Forwards,
+    ) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let timed = Parts::begin();
-        let (does, steps, chosen) = plan_of(written, runs);
+        let (does, steps, chosen) = plan_of(written, runs, forwards);
         let chosen = chosen?;
         timed.part(0);
         if chosen.is_empty() {

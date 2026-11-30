@@ -148,6 +148,18 @@ impl Fills {
         false
     }
 
+    /// The fill `(dst, len, to)` is not bound: it takes a copy's bytes into
+    /// its upload memory (`super::place::forwards`), which its slot shows, as
+    /// recorded.
+    pub(super) fn not_bound(&mut self, slots: &mut Slots, dst: usize, len: usize, to: &Option<card_steps::FillTo>) {
+        if let Some(card_steps::FillTo::Slot(heap, index)) = *to
+            && let Some(scratch) = slots.scratch.get(&dst)
+            && slots.bound.remove(&dst)
+        {
+            crate::descriptor::constant_slot(heap, index, &scratch.0, scratch.1, len as u32);
+        }
+    }
+
     /// We are about to write title memory `[at, at + len)` on the CPU at
     /// this point of the submission's steps: the fills bound before it that
     /// read any of it are done on the CPU now, from the bytes before the

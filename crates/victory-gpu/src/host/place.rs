@@ -216,9 +216,10 @@ impl Placed {
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
     /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+    /// the bytes if it took them (always if `keep`: fills of [`forwards`]
+    /// take them), and whether title memory holds them.
+    pub(super) fn prepare(&self, free: bool, keep: bool) -> Option<(Vec<u8>, bool)> {
+        if !free && self.from.is_none() && !keep {
             return None;
         }
         let mut bytes = vec![0u8; self.len];
@@ -229,13 +230,14 @@ impl Placed {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
         if !free {
-            return None;
+            return Some((bytes, false));
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+        let held = read_into(self.dst as *const u8, &mut there) && there == bytes;
+        Some((bytes, held))
     }
 }
 
@@ -248,15 +250,16 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads one of `ranges` on the CPU.
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
+/// Whether a step of `runs` reads one of `ranges` on the CPU (the fills of
+/// `forwards` read a copy's bytes instead).
+pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>, forwards: &Forwards) -> bool {
     join_ranges(&mut ranges, []);
-    runs.iter().any(|list| {
+    runs.iter().enumerate().any(|(n, list)| {
         let deferred = list.deferred();
         deferred.copies.iter().enumerate().any(|(i, step)| match step {
             &Step::Copy(_, src, len) => touches(&ranges, src, src + len),
             // (Not a fill whose slot shows the host copy: `super::direct`.)
-            &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len) && !deferred.direct.kept(i),
+            &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len) && !deferred.direct.kept(i) && !forwards.has(n, i),
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)
@@ -266,6 +269,223 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
             _ => false,
         })
     })
+}
+
+/// Whether fills of upload memory that read only bytes an earlier copy at its
+/// place in the submission put take the bytes that copy took at submission
+/// ([`forwards`]; `VICTORY_FORWARD_PLACED=1`, or the umbrella
+/// `VICTORY_SWEEP_LOW=1`; off by default: out of title memory, as before;
+/// with `VICTORY_AB` naming it, on and off while the title runs, read once a
+/// submission).
+///
+/// Before: such a fill reads the copy's destination in title memory. Where
+/// flights in the air may write the copy's source or destination, title
+/// memory is not given the copy at submission ([`Placed::prepare`]), so the
+/// fill waits for those flights (`blocked_by`: "a fill of upload memory";
+/// with steps done on the card the plan refuses, `card_steps::PLACED_WAITS`,
+/// and the submission waits all the same). Yet the copy stands over what
+/// they write there, and what the fill read after the wait is the copy's
+/// bytes. Now the fill takes those bytes from the copy at submission and
+/// does not wait. A copy counts only where its bytes are known at
+/// submission: its source is taken on the CPU, or no flight may write its
+/// source (title memory there is what the wait would have found). A buffer
+/// copy done on the CPU over the bytes, another copy at its place over
+/// part of them, or a step of ours, between the copy and the fill, give
+/// the fill back to title memory ([`Standing`]).
+///
+/// Ported from trustno1-coder/VIctory-NVIDIA#1786 (101Leafy, fce316bc,
+/// GPL-3.0), where it was on by default on its author's branch ("two of the
+/// three longest waits in one run"). Here a run of main logged 3.7 ms a frame
+/// of the submitting thread waiting for flights over 0.91 waits for a fill of
+/// upload memory, behind the plan's refusal "a copy at its place waits"; but
+/// most copies at their place here are out of what shaders wrote, which
+/// count only where no flight writes their source: the frame line's
+/// [`forward_line`] says how many of the fills waited for could take a copy's
+/// bytes. The bytes a fill takes are the ones it read after the wait.
+pub(super) fn forward_on() -> bool {
+    crate::asked!("VICTORY_FORWARD_PLACED") || crate::switch::sweep_low()
+}
+
+/// A fill that takes its bytes from a copy at its place: each by its list's
+/// place in the submission and its own in the list; `at`, where in the copy
+/// the fill's bytes begin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Forward {
+    pub(super) fill: (usize, usize),
+    pub(super) copy: (usize, usize),
+    pub(super) at: usize,
+}
+
+/// The fills of one submission that take a copy's bytes ([`forwards`]),
+/// decided once for it so that the look at flights (`blocked_by`,
+/// [`read_by`]), the plan of steps done on the card and the steps
+/// themselves (`run_deferred`) agree. Empty with the switch off.
+#[derive(Default)]
+pub(super) struct Forwards {
+    /// By fill, in order.
+    fills: Vec<Forward>,
+    /// The copies they take from, in order.
+    copies: Vec<(usize, usize)>,
+}
+
+impl Forwards {
+    pub(super) fn is_empty(&self) -> bool {
+        self.fills.is_empty()
+    }
+
+    /// The fill at step `i` of the `n`th list, if it takes a copy's bytes.
+    pub(super) fn of(&self, n: usize, i: usize) -> Option<&Forward> {
+        self.fills.binary_search_by_key(&(n, i), |f| f.fill).ok().map(|k| &self.fills[k])
+    }
+
+    pub(super) fn has(&self, n: usize, i: usize) -> bool {
+        !self.fills.is_empty() && self.of(n, i).is_some()
+    }
+
+    /// Whether the copy at step `i` of the `n`th list keeps its bytes for
+    /// fills.
+    pub(super) fn keeps(&self, n: usize, i: usize) -> bool {
+        !self.copies.is_empty() && self.copies.binary_search(&(n, i)).is_ok()
+    }
+}
+
+/// At a submission of `runs` with flights in the air, under the submission
+/// lock and before anything looks at its steps: the fills that read only what
+/// a copy at its place put in front of them, with no step between that
+/// writes there, and whose copy's bytes are known at submission
+/// ([`forward_on`]). Against everything flights may write (not only what
+/// the look at them blocks on): what may write a copy's source here may
+/// still be in the air when the steps are done.
+pub(super) fn forwards(runs: &[&HostList]) -> Forwards {
+    if !on() || !forward_on() {
+        return Forwards::default();
+    }
+    let written = {
+        let line = line();
+        if line.written.is_empty() {
+            return Forwards::default();
+        }
+        line.written.clone()
+    };
+    let mut fills = Vec::new();
+    walk(&written, runs, |fill, found| {
+        if let Some((copy, at, true)) = found {
+            fills.push(Forward { fill, copy, at });
+        }
+        false
+    });
+    let mut copies: Vec<(usize, usize)> = fills.iter().map(|f| f.copy).collect();
+    copies.sort_unstable();
+    copies.dedup();
+    Forwards { fills, copies }
+}
+
+/// The fills of `runs` in the order of the steps, each with the copy at its
+/// place whose bytes it reads alone, if one ([`Standing::fill`]); `each`
+/// says to stop. Fills whose slot shows the host copy (`super::direct`) are
+/// not done, and not given.
+fn walk(
+    written: &[(usize, usize)],
+    runs: &[&HostList],
+    mut each: impl FnMut((usize, usize), Option<((usize, usize), usize, bool)>) -> bool,
+) {
+    let mut standing = Standing::default();
+    // (Most submissions have no copy at their place.)
+    if !runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_)))) {
+        return;
+    }
+    for (n, list) in runs.iter().enumerate() {
+        let deferred = list.deferred();
+        for (i, step) in deferred.copies.iter().enumerate() {
+            match step {
+                &Step::Fill(_, src, len, _) if !deferred.direct.kept(i) => {
+                    if each((n, i), standing.fill(src, len)) {
+                        return;
+                    }
+                }
+                &Step::Copy(dst, _, len) => standing.written(dst, len),
+                Step::Placed(p) => {
+                    let known = p.from.is_some() || !touches(written, p.src, p.src + p.len);
+                    standing.copy((n, i), p.dst, p.len, known);
+                }
+                Step::Run(_) => standing.0.clear(),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Copies at their place whose bytes stand in title memory's place, in the
+/// order of the steps: destination, its end, the copy, whether its bytes are
+/// known at submission. They never overlap: a later write over one ends it.
+#[derive(Default)]
+struct Standing(Vec<(usize, usize, (usize, usize), bool)>);
+
+impl Standing {
+    /// Title memory `[dst, dst + len)` is written on the CPU at submission.
+    fn written(&mut self, dst: usize, len: usize) {
+        let end = dst.saturating_add(len);
+        self.0.retain(|s| !(s.0 < end && dst < s.1));
+    }
+
+    /// `known`: its bytes are known at submission.
+    fn copy(&mut self, copy: (usize, usize), dst: usize, len: usize, known: bool) {
+        self.written(dst, len);
+        if len > 0 {
+            self.0.push((dst, dst + len, copy, known));
+        }
+    }
+
+    /// The copy whose bytes are all that `[src, src + len)` reads, where in
+    /// it they begin, and whether its bytes are known.
+    fn fill(&self, src: usize, len: usize) -> Option<((usize, usize), usize, bool)> {
+        let &(dst, _, copy, known) = self.0.iter().find(|s| len > 0 && s.0 <= src && src.saturating_add(len) <= s.1)?;
+        Some((copy, src - dst, known))
+    }
+}
+
+/// Since the last frame line: fills that took a copy's bytes ([`forwards`]);
+/// of the fills waited for (`blocked_by`, counted), those that read only a
+/// copy's bytes, known at submission (would take them with the switch), and
+/// those of a copy whose source flights may write (would not); and all of
+/// them.
+#[cfg(feature = "diagnostics")]
+pub(super) static FORWARD_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A fill (step `i` of the `n`th list) is waited for: whether it reads only
+/// a copy's bytes, for the frame line, against what [`forwards`] looks at.
+/// (A walk of the steps up to it, at a wait for flights only; not under the
+/// line's lock.)
+#[cfg(feature = "diagnostics")]
+pub(super) fn waited_fill(runs: &[&HostList], n: usize, i: usize) {
+    FORWARD_STATS[3].fetch_add(1, Ordering::Relaxed);
+    let written = line().written.clone();
+    walk(&written, runs, |fill, found| {
+        if fill != (n, i) {
+            return false;
+        }
+        match found {
+            Some((_, _, true)) => FORWARD_STATS[1].fetch_add(1, Ordering::Relaxed),
+            Some((_, _, false)) => FORWARD_STATS[2].fetch_add(1, Ordering::Relaxed),
+            None => 0,
+        };
+        true
+    });
+}
+
+/// [`FORWARD_STATS`] on a line of its own, at the frame line.
+#[cfg(feature = "diagnostics")]
+pub(super) fn forward_line(frames: f64) {
+    let [took, known, flown, waited] = std::array::from_fn(|i| FORWARD_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if took == 0.0 && waited == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "fills of upload memory waited for per frame: {waited:.2}, of them {known:.2} read only a copy at its place whose \
+         bytes are known (they take them with VICTORY_FORWARD_PLACED) and {flown:.2} only one whose source flights may \
+         write; {took:.2} fills took a copy's bytes (VICTORY_FORWARD_PLACED={})",
+        u8::from(forward_on())
+    );
 }
 
 /// Everything recorded so far is done, and seen, before what follows.
@@ -595,6 +815,54 @@ mod tests {
         assert_eq!(left.len(), 2, "next to them, not over them");
         super::forget_under(&mut left, 1300, 1301);
         assert_eq!(super::last_cover(&left, 1300, 1400), None, "both go");
+    }
+
+    /// A fill takes a copy's bytes only if all it reads is that copy's, and
+    /// nothing wrote over them in between ([`super::forwards`]; the test of
+    /// trustno1-coder/VIctory-NVIDIA#1786, with the copies whose source
+    /// flights may write kept and told apart for the frame line).
+    #[test]
+    fn fills_take_the_bytes_of_the_copy_in_front() {
+        use super::Standing;
+        let found = |s: &Standing, src, len| s.fill(src, len);
+        let mut s = Standing::default();
+        assert_eq!(found(&s, 2000, 8), None);
+        s.copy((0, 1), 2000, 64, true);
+        assert_eq!(found(&s, 2000, 64), Some(((0, 1), 0, true)));
+        assert_eq!(found(&s, 2032, 16), Some(((0, 1), 32, true)));
+        assert_eq!(found(&s, 2032, 64), None, "past its end");
+        assert_eq!(found(&s, 1990, 16), None, "ahead of it");
+        assert_eq!(found(&s, 2000, 0), None, "nothing read");
+        // A later copy over part of it: the bytes there are its, and the
+        // first one's stand no more.
+        s.copy((1, 0), 2040, 8, true);
+        assert_eq!(found(&s, 2000, 8), None);
+        assert_eq!(found(&s, 2040, 8), Some(((1, 0), 0, true)));
+        // One whose source flights may write: found, but not known.
+        s.copy((1, 1), 2040, 8, false);
+        assert_eq!(found(&s, 2040, 8), Some(((1, 1), 0, false)));
+        // A buffer copy on the CPU over one byte of it.
+        s.copy((1, 2), 3000, 16, true);
+        s.written(3008, 1);
+        assert_eq!(found(&s, 3000, 4), None);
+        assert_eq!(found(&s, 2040, 8), Some(((1, 1), 0, false)), "elsewhere, kept");
+    }
+
+    /// The fills of a submission that take a copy's bytes are looked up by
+    /// their place, the copies they take from too.
+    #[test]
+    fn forwards_are_found_by_place() {
+        use super::{Forward, Forwards};
+        let f = |fill, copy, at| Forward { fill, copy, at };
+        let forwards = Forwards {
+            fills: vec![f((0, 3), (0, 1), 0), f((0, 9), (0, 1), 64), f((2, 0), (1, 4), 8)],
+            copies: vec![(0, 1), (1, 4)],
+        };
+        assert_eq!(forwards.of(0, 9), Some(&f((0, 9), (0, 1), 64)));
+        assert!(forwards.has(2, 0) && !forwards.has(0, 1) && !forwards.has(1, 4));
+        assert!(forwards.keeps(0, 1) && forwards.keeps(1, 4) && !forwards.keeps(0, 3));
+        let none = Forwards::default();
+        assert!(none.is_empty() && !none.has(0, 3) && !none.keeps(0, 1));
     }
 
     /// What copies with two sides cost to make (ignored: a measurement for
