@@ -289,6 +289,50 @@ fn most() -> f32 {
     })
 }
 
+/// `VICTORY_AMBIENT_TYPICAL_BOUND=1` (off unless set; with `VICTORY_AB`
+/// naming it, in diagnostics builds, on and off while the title runs): the
+/// light the title's own resolve left is bounded at `VICTORY_AMBIENT_MOST`
+/// times the estimate or times the title's own typical light this frame,
+/// whichever is more ([`SOURCE`]'s `typical` and its raise).
+///
+/// The estimate is made of what the screen shows. Out of doors, looking down
+/// at dark asphalt, it falls to a fraction of the sky's light, which the
+/// title's probes hold whichever way the camera looks, and bounding their
+/// light by a multiple of it darkens the whole world for that frame (a
+/// one-frame "light bulb flicker" was seen in play). The title's typical
+/// light is the median of what its resolve left on the surfaces seen (the
+/// sky and the two kinds of garbage the raise drops left out), at four places
+/// around each of the 160x90 points: about 0 indoors, where it leaves black,
+/// so nothing changes there; the sky's light out of doors.
+///
+/// From ReTerryDavis/ReVIctory 8236863be1 (zeex64), GPL-3.0-or-later: its
+/// bound alone. Left out of it: the raise by the share of the estimate the
+/// typical light does not give, and the typical light in the bounds of the
+/// reflections and the air (passes of its own this code does not have).
+/// There the tally sums into a byte buffer with atomics; here one group of
+/// 1024 threads tallies in shared memory and keeps the median after the
+/// cells ([`TYPICAL_BYTES`]).
+fn typical_bound() -> bool {
+    crate::asked!("VICTORY_AMBIENT_TYPICAL_BOUND")
+}
+
+/// Whether [`typical_bound`]'s passes are made: its switch set, or named by
+/// `VICTORY_AB`. Not made otherwise, and the raise is the one before.
+fn typical_made() -> bool {
+    static MADE: OnceLock<bool> = OnceLock::new();
+    *MADE.get_or_init(|| {
+        let made = crate::switch::on("VICTORY_AMBIENT_TYPICAL_BOUND")
+            || hold::ab_bit("VICTORY_AMBIENT_TYPICAL_BOUND").is_some();
+        if made {
+            tracing::info!(
+                "the title's own diffuse light bounded by the estimate or by its own typical light, whichever is \
+                 more (VICTORY_AMBIENT_TYPICAL_BOUND)"
+            );
+        }
+        made
+    })
+}
+
 /// The least bounced light the estimate puts anywhere, as the constant
 /// stand-in's level (`VICTORY_AMBIENT_FLOOR=<level>`; 0.1 when unset, 0:
 /// none). The estimate is made of what is on screen: without a floor a room
@@ -617,7 +661,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(HOLD) || defined(HISTORY)
+#if defined(RAISE) || defined(HOLD) || defined(HISTORY) || defined(TYPICAL)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -694,7 +738,60 @@ void history(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
+#ifdef TYPICAL
+// The title's own typical light this frame (VICTORY_AMBIENT_TYPICAL_BOUND;
+// zeex64's, ReTerryDavis/ReVIctory 8236863be1): the median of what its
+// resolve left at four places around each of the 160x90 points (not the sky,
+// not the two kinds of garbage the raise drops), by octaves of brightness,
+// at TYPICAL_AT (x; y: how many places were tallied). About 0 indoors, where
+// it leaves black; the sky's light out of doors, whichever way the camera
+// looks. One group: the bins in its shared memory.
+#define TYPICAL_AT (2 * CELLS + 1)
+#define BINS 32
+groupshared uint bins[BINS];
+[RootSignature(RS)]
+[numthreads(32, 32, 1)]
+void typical(uint index : SV_GroupIndex) {
+    if (index < BINS) bins[index] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float2 size = float2(width, height);
+    float2 cell = size / float2(PX, PY);
+    [loop]
+    for (uint n = index; n < PX * PY * 4; n += 1024) {
+        uint q = n >> 2;
+        uint k = n & 3;
+        int2 p = int2((float2(q % PX, q / PX) + float2(k & 1, k >> 1) * 0.5 + 0.25) * cell);
+        if (seen(p, size).z > 900.0) continue;
+        float3 c = unpack(light[p]);
+        if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) continue;
+        if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) continue;
+        float l = dot(c, LUMA);
+        uint bin = l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
+        InterlockedAdd(bins[bin], 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (index != 0) return;
+    uint count = 0;
+    for (uint i = 0; i < BINS; i++) count += bins[i];
+    // (Fewer than 64 places: the view is sky, or nothing is known.)
+    float middle = float(count) * 0.5, before = 0.0, t = 0.0;
+    if (count >= 64) {
+        for (uint j = 0; j < BINS; j++) {
+            float m = float(bins[j]);
+            if (before + m >= middle) {
+                // Within the octave by the share below the middle; the
+                // lowest octave is black.
+                t = j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / max(m, 1.0)));
+                break;
+            }
+            before += m;
+        }
+    }
+    cells[TYPICAL_AT] = float4(t, float(count), 0.0, 0.0);
+}
+#endif
+
+#if defined(RAISE) || defined(TYPICAL)
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -789,6 +886,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // place before (TaynanGT; 0: always `most`).
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
+#ifdef TYPICAL
+    // Nor below `most` times the title's own typical light (`typical`): a
+    // frame whose estimate dips (dark asphalt below the camera, while the
+    // title's probes still hold the sky's light) does not darken the world
+    // for that frame. Indoors it is about 0: as before. For `fresh` seconds
+    // after a jump of the light around it counts from nothing up, as its
+    // history holds the place before.
+    float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
+    top = max(top, cells[TYPICAL_AT].x * ramp * most);
+#endif
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     light[p] = pack(max(was, found));
@@ -802,6 +909,9 @@ const WORDS: usize = 16;
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+/// After them, with [`typical_bound`]'s passes: the title's typical light
+/// (`TYPICAL_AT` in [`SOURCE`]).
+const TYPICAL_BYTES: u64 = 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -821,6 +931,9 @@ struct Pass {
     hold: Option<ID3D12PipelineState>,
     /// The hold of the reflections' history, as `hold` (`VICTORY_REFLECT_MOST`).
     history: Option<ID3D12PipelineState>,
+    /// The title's typical light and the raise that bounds by it too
+    /// ([`typical_bound`]): made only while that may run, both or none.
+    typical: Option<(ID3D12PipelineState, ID3D12PipelineState)>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -870,6 +983,17 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     } else {
         None
     };
+    let typical = if typical_made() {
+        match (pipeline("TYPICAL", s!("typical")), pipeline("TYPICAL", s!("raise"))) {
+            (Ok(typical), Ok(raise)) => Some((typical, raise)),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "no bound by the title's typical light");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -883,7 +1007,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         bound,
         hold,
         history,
-        cells: made(CELL_BYTES)?,
+        // (Room for the typical light only where it is kept.)
+        cells: made(CELL_BYTES + if typical.is_some() { TYPICAL_BYTES } else { 0 })?,
+        typical,
         points: made(POINT_BYTES)?,
     })
 }
@@ -1196,7 +1322,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, 20, 45, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                // The title's typical light first, from what its resolve
+                // left, then the raise that bounds by it too
+                // (`VICTORY_AMBIENT_TYPICAL_BOUND`); else the raise as before.
+                let raise = match &pass.typical {
+                    Some((typical, raise)) if constant == 0.0 && typical_bound() => {
+                        run(typical, 1, 1, 1);
+                        raise
+                    }
+                    _ => &pass.raise,
+                };
+                run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1275,6 +1411,106 @@ mod tests {
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
     }
 
+    /// The raise's bound with `VICTORY_AMBIENT_TYPICAL_BOUND`, as the source
+    /// has it: `most` times the estimate (by the fresh seconds' `bound`) or
+    /// times the title's typical light (by their `ramp`), whichever is more.
+    fn typical_top(estimate: f32, bound: f32, most: f32, typical: f32, ramp: f32) -> f32 {
+        (estimate * bound).max(1e-6).max(typical * ramp * most)
+    }
+
+    /// The octave a light is tallied in, as the source's `typical`.
+    fn typical_bin(l: f32) -> usize {
+        if l < 2f32.powi(-16) { 0 } else { (l.log2().floor() + 17.0).clamp(1.0, 31.0) as usize }
+    }
+
+    /// The median of the tally, as the source's `typical`.
+    fn typical_of(bins: &[u32; 32]) -> f32 {
+        let count: u32 = bins.iter().sum();
+        if count < 64 {
+            return 0.0;
+        }
+        let middle = count as f32 * 0.5;
+        let mut before = 0.0;
+        for (j, &n) in bins.iter().enumerate() {
+            let m = n as f32;
+            if before + m >= middle {
+                if j == 0 {
+                    return 0.0;
+                }
+                return 2f32.powf(j as f32 - 17.0 + ((middle - before) / m.max(1.0)).clamp(0.0, 1.0));
+            }
+            before += m;
+        }
+        0.0
+    }
+
+    fn tally(lights: &[(f32, u32)]) -> [u32; 32] {
+        let mut bins = [0u32; 32];
+        for &(l, n) in lights {
+            bins[typical_bin(l)] += n;
+        }
+        bins
+    }
+
+    /// The bound is `most` times the estimate or the title's typical light,
+    /// whichever is more: indoors (typical 0) as before; out of doors a dip
+    /// of the estimate does not take the title's light down.
+    #[test]
+    fn the_typical_bound_takes_the_larger() {
+        // Indoors: as before, whatever the estimate.
+        assert_eq!(typical_top(0.3, 2.0, 2.0, 0.0, 1.0), 0.6);
+        assert_eq!(typical_top(0.0, 2.0, 2.0, 0.0, 1.0), 1e-6);
+        // Dark asphalt below the camera, the sky's light in the probes.
+        let top = typical_top(0.02, 2.0, 2.0, 0.8, 1.0);
+        assert_eq!(top, 1.6);
+        // The title's light at the sky's level is kept whole, not cut to
+        // 0.04 (a twentieth of it).
+        let has = 1.2f32;
+        assert_eq!((top / has).min(1.0), 1.0);
+        // A bright estimate is the bound, as before.
+        assert_eq!(typical_top(2.0, 2.0, 2.0, 0.5, 1.0), 4.0);
+        // Fresh after a jump: the typical light counts from nothing up.
+        assert_eq!(typical_top(0.02, 1.0, 2.0, 0.8, 0.0), 0.02);
+        assert_eq!(typical_top(0.02, 1.0, 2.0, 0.8, 0.5), 0.8);
+    }
+
+    /// The typical light is the median of the tally, within its octave; 0
+    /// where most of the surfaces seen are black (indoors) or too few were
+    /// tallied.
+    #[test]
+    fn the_typical_light_is_the_median() {
+        assert_eq!(typical_bin(0.0), 0);
+        assert_eq!(typical_bin(1e-6), 0);
+        assert_eq!(typical_bin(1.0), 17);
+        assert_eq!(typical_bin(3.0), 18);
+        assert_eq!(typical_bin(1e9), 31);
+        // All at 1: in [1, 2).
+        let t = typical_of(&tally(&[(1.0, 100)]));
+        assert!((1.0..2.0).contains(&t), "{t}");
+        // Out of doors, a third of it black asphalt: in the sky's octave.
+        let t = typical_of(&tally(&[(0.0, 30), (3.0, 70)]));
+        assert!((2.0..4.0).contains(&t), "{t}");
+        // Indoors: most of it black.
+        assert_eq!(typical_of(&tally(&[(0.0, 70), (3.0, 30)])), 0.0);
+        // Too few places.
+        assert_eq!(typical_of(&tally(&[(3.0, 63)])), 0.0);
+    }
+
+    /// The rules tested above are the source's.
+    #[test]
+    fn the_typical_bound_is_the_sources() {
+        for line in [
+            "float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;",
+            "top = max(top, cells[TYPICAL_AT].x * ramp * most);",
+            "uint bin = l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));",
+            "t = j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / max(m, 1.0)));",
+            "if (count >= 64) {",
+            "#define TYPICAL_AT (2 * CELLS + 1)",
+        ] {
+            assert!(SOURCE.contains(line), "{line}");
+        }
+    }
+
     #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
@@ -1304,6 +1540,8 @@ mod tests {
             ("BOUND", s!("bound_light")),
             ("HOLD", s!("hold")),
             ("HISTORY", s!("history")),
+            ("TYPICAL", s!("typical")),
+            ("TYPICAL", s!("raise")),
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"));

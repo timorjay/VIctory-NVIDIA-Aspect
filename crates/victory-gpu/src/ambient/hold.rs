@@ -113,7 +113,7 @@ fn names(set: &str) -> Vec<String> {
 
 /// The number `VICTORY_AB` gives `name` among the switches it turns on and
 /// off, if it names it (diagnostics builds; never otherwise).
-fn ab_bit(name: &str) -> Option<u32> {
+pub(super) fn ab_bit(name: &str) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     {
         crate::ab::bit(name)
