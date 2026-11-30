@@ -1086,6 +1086,8 @@ mod samplers;
 mod library;
 #[cfg(windows)]
 mod make;
+/// Device method 0x218's pipelines, from the title's own containers.
+pub(crate) mod precompiled;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
