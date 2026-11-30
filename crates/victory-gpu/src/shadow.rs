@@ -5029,6 +5029,22 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.declared_writes(list, address, len, false);
+    }
+
+    /// [`Shadow::gpu_writes`] for a range a shader's view declares (a
+    /// buffer view or a root view bound for unordered access), not a copy's
+    /// destination: with `VICTORY_GPU_READ_ONLY_NO_BACK` the parts of it in
+    /// memory the console has the GPU read only are left out
+    /// (`crate::wc::gpu_read_only_no_back`). Views reach over the 32-bit
+    /// graphics heap's read-only parts though no shader on the console can
+    /// write there.
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.declared_writes(list, address, len, true);
+    }
+
+    /// [`Shadow::gpu_writes`]; `by_shader`: [`Shadow::shader_writes`].
+    fn declared_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, by_shader: bool) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5072,6 +5088,14 @@ impl Shadow {
             // it (`VICTORY_WC_READS`, `VICTORY_WC_BACK_ON_READ`).
             if crate::wc::reads_counted() {
                 list.defer_left(self, address as usize, len as usize);
+            }
+            return;
+        }
+        // What lies outside memory the console has the GPU read only, with
+        // `VICTORY_GPU_READ_ONLY_NO_BACK` (another fork).
+        if by_shader && let Some(parts) = crate::wc::shader_writable(address, len) {
+            for (from, to) in parts {
+                list.defer_gpu_write(self, from as usize, (to - from) as usize);
             }
             return;
         }

@@ -2205,7 +2205,7 @@ impl State {
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -3325,7 +3325,7 @@ impl State {
     /// 829188e9; the depth made readable first, a45bea7d). The image and the
     /// depth are only bound to views of their kind (3bf9ad49).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3390,6 +3390,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
         };
         // Variants of the miss program bind the rays' image and the depth at
@@ -3560,7 +3561,7 @@ impl State {
                     }
                     plain
                 }),
-            Role::Radiance | Role::Air => None,
+            Role::Radiance | Role::Air | Role::Alpha => None,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`,
@@ -3631,7 +3632,7 @@ impl State {
                     return false;
                 }
             },
-            Role::Radiance | Role::Air => None,
+            Role::Radiance | Role::Air | Role::Alpha => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
@@ -3650,7 +3651,7 @@ impl State {
             (_, Some((seen, _))) => (seen.Width, seen.Height) == (of.Width, of.Height),
             (_, None) => true,
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             // The image is the rays', the depth found is not the picture's.
             if without_depth(&of, image) {
@@ -3662,8 +3663,8 @@ impl State {
             }
             return false;
         }
-        // The depth the pass reads (Resolve and Miss; Radiance and Air read
-        // none): a shader resource, and still depth-read for the title's
+        // The depth the pass reads (Resolve and Miss; Radiance, Air and
+        // Alpha read none): a shader resource, and still depth-read for the title's
         // draws that test it (D3D12 debug layer message 538 otherwise). A
         // texture that is no depth target takes the shader states only
         // (upstream a45bea7d).
@@ -5162,10 +5163,13 @@ impl State {
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`; the
         // title dispatches it indirectly; trustno1-coder/VIctory-NVIDIA
-        // 2db59d48).
+        // 2db59d48), and the bound of the transparent surfaces' light
+        // (`Role::Alpha`: KyleS98/VIctory-Neo a6e85c6 follows its indirect
+        // dispatches too; direct ones are followed in `dispatch`).
         if kind == DISPATCH
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::reflections()
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Alpha)) =
+                p.stages.first().and_then(|s| s.shader.ambient)
+            && (role == crate::ambient::Role::Alpha || crate::ambient::reflections())
             && crate::ambient::on()
             && self.ambient(list, p, role)
         {
@@ -5460,7 +5464,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if STORES.get() || !write_skip() {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
