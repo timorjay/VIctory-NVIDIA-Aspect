@@ -246,6 +246,23 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
+/// A command's two scales: frame `i` of the block is multiplied by
+/// `begin + i * (end - begin) / frames` (both 1.0: unchanged), a ramp from
+/// the begin scale to the end scale across the block. From capibawa
+/// 03183b829a (in trustno1-coder/VIctory-NVIDIA): only the begin scale was
+/// applied, as a constant gain, so a fade stepped once a block.
+fn ramp(output: &mut [f32], frames: u32, channels: u32, [begin, end]: [f32; 2]) {
+    if (begin, end) == (1.0, 1.0) || frames == 0 {
+        return;
+    }
+    let step = (end - begin) / frames as f32;
+    let channels = channels.max(1) as usize;
+    for (i, frame) in output.chunks_mut(channels).enumerate() {
+        let scale = begin + i as f32 * step;
+        frame.iter_mut().for_each(|s| *s *= scale);
+    }
+}
+
 /// Completes the command at once: its output block is the convolution where
 /// it is computed, silence otherwise.
 pub extern "system" fn XDspSubmitCommand(
@@ -273,7 +290,8 @@ pub extern "system" fn XDspSubmitCommand(
                 std::slice::from_raw_parts_mut(command.output, samples),
             )
         };
-        convolver.process(input, output, command.gains[0] * gain());
+        convolver.process(input, output, gain());
+        ramp(output, stream.frames, stream.channels, command.gains);
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -424,8 +442,41 @@ mod tests {
                 output[n]
             );
         }
+        // A scale from 1.0 down to 0.0 across the next block.
+        let command = Command {
+            gains: [1.0, 0.0],
+            ..command
+        };
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for n in 0..0x400 {
+            let earlier = if n < 2 {
+                input[0x400 - 2 + n]
+            } else {
+                input[n - 2]
+            };
+            let want = earlier * 0.5 * gain() * (1.0 - n as f32 / 0x400 as f32);
+            assert!(
+                (output[n] - want).abs() < 1e-3,
+                "sample {n}: {} vs {want}",
+                output[n]
+            );
+        }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn a_ramp_scales_each_frame_from_begin_to_end() {
+        // Two channels, four frames: both samples of frame i alike.
+        let mut block = [1f32; 8];
+        ramp(&mut block, 4, 2, [1.0, 0.0]);
+        assert_eq!(block, [1.0, 1.0, 0.75, 0.75, 0.5, 0.5, 0.25, 0.25]);
+        let mut block = [2f32; 4];
+        ramp(&mut block, 4, 1, [0.5, 0.5]);
+        assert_eq!(block, [1.0; 4]);
+        let mut block = [3f32; 4];
+        ramp(&mut block, 4, 1, [1.0, 1.0]);
+        assert_eq!(block, [3.0; 4]);
     }
 
     #[test]
