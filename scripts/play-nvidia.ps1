@@ -67,6 +67,11 @@ $settings = @{
     #   sun's disc and its glint on the water drew black, with a white haze about the player (30 Nov, every run since
     #   the caches were rebuilt); 3 draws them as the title does, and the blobs stay away (A/B with captures).
     VICTORY_NAN_SCRUB = '3'
+    # A console wave64 compute program this card would refuse (64-lane waves kept) is tried once more with two console
+    # lanes to a host lane (emit/mod.rs wave64_paired; kelvaroq patch 0052). 30 Nov, three pairs: refused pipelines
+    # 7 -> 1 (the water's tiled light and particle programs among those now made), fps +1.1 (-1.1 to 3.3), no device
+    # loss; the water near the shore turns its turquoise.
+    VICTORY_WAVE64_PAIRED = '1'
     # Wait for new shaders rather than skip their draws (a hitch the first time a place is seen). Each pipeline is
     # waited for at most once (VICTORY_PIPELINE_WAIT_ONCE, on by default): one that takes longer no longer stops the
     # picture in every frame it is in view (pipeline/make.rs).
