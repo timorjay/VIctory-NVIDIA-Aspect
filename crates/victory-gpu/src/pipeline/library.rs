@@ -750,6 +750,20 @@ fn memory_pressured() -> bool {
 /// those pages pushed the title's own out, and its threads stalled on page
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
+/// The largest library saved while the title plays, in MB
+/// (`VICTORY_LIBRARY_SAVE_PLAY_MB`, 256; 0: every save as before): a bigger
+/// one is saved at exit only. A played session here (30 Nov) saved the whole
+/// 1.35 GB library 50 times, about every 20-30 s whenever the pipeline
+/// workers drained, each holding the store lock; frame lines within 6 s of a
+/// save had a median of 18.2 fps against 20.4 elsewhere. After
+/// another fork (a 1.2 GB save froze one frame 8.9 s
+/// there). What a crash would lose is made again from the driver's cache.
+fn save_in_play_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let mb = *MB.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_PLAY_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256));
+    if mb == 0 { u64::MAX >> 20 } else { mb }
+}
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
@@ -795,6 +809,20 @@ pub(crate) fn save(now: bool) {
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
+            // Not while the title plays, past the limit ([`save_in_play_mb`]):
+            // what was added stays counted for the save at exit.
+            if !now && size as u64 > save_in_play_mb() << 20 {
+                static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        n,
+                        mb = size >> 20,
+                        "host pipeline library not saved while the title plays: past VICTORY_LIBRARY_SAVE_PLAY_MB; saved at exit"
+                    );
+                }
+                return;
+            }
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
