@@ -3698,6 +3698,10 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`relay`]: things of the line landed since the start, and how
+    /// many the landing under way took ([`settle_unlocked`]).
+    landed_items: u64,
+    taking: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3716,6 +3720,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    landed_items: 0,
+    taking: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4301,8 +4307,32 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
+    if relay() && settle_unlocked() {
+        // What is in the line now, landed; not what joins it meanwhile.
+        let mark = {
+            let line = line();
+            line.landed_items + line.taking + line.line.len() as u64
+        };
+        relay_wait(why, |line| line.landed_items >= mark);
+        return;
+    }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
+}
+
+/// `VICTORY_SETTLE_UNLOCKED=1` (off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs), with [`relay`]: a [`settle_now`] waits
+/// until what was in the line when it was called has landed, without the
+/// submission lock, so the submitting thread goes on meanwhile. Under the
+/// lock it waited for the line to empty, and for the submissions of other
+/// threads that held the lock first; the caller cannot count on those being
+/// done anyway, as nothing orders them before the present or fence wait that
+/// settles. The count it waits on ([`Line::landed_items`]) is kept whether or
+/// not the switch is on, so it may change at any moment. From 101Leafy's
+/// 3a943dad3d (28 Nov, in upstream's line; VN #2192 measured it only with
+/// four other switches).
+fn settle_unlocked() -> bool {
+    crate::asked!("VICTORY_SETTLE_UNLOCKED")
 }
 
 /// Whether a submission begins the heap-record sync after its one write-watch
@@ -4655,6 +4685,7 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                line.taking = n as u64;
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -6333,9 +6364,12 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                landed_items,
+                taking,
                 ..
             } = &mut *line;
             kept.extend(landed);
+            *landed_items += std::mem::take(taking);
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
