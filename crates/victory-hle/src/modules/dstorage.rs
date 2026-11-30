@@ -485,6 +485,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Status);
     let done = status_result(this, index) != E_PENDING;
     if done && stream_log::on() {
         // SAFETY: as above.
@@ -494,6 +495,21 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         }
     }
     done
+}
+
+/// Whether entry 0 of the status array at `at` is written; `None` if it is not a status array of
+/// ours. For the title pump's counts (`title_pump`), which must not count as the title's own look
+/// ([`is_complete`]).
+pub(crate) fn status_done(at: usize) -> Option<bool> {
+    // SAFETY: an object the title's batch names as its status array, which it holds; its first
+    // word is its method table, ours or another's.
+    unsafe {
+        if at == 0 || (at as *const usize).read() != STATUS_VTABLE.0.as_ptr() as usize {
+            return None;
+        }
+        let state = &(*(at as *const Instance<StatusArray>)).state;
+        Some(state.entries.first()?.load(Ordering::Acquire) != E_PENDING)
+    }
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -1406,6 +1422,7 @@ impl Status {
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Enqueue);
     crate::pad::here("DStorageEnqueueRequest");
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
@@ -1416,6 +1433,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Enqueue);
     // SAFETY: the title passes an array we created (null tolerated).
     let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
         return;
@@ -1581,6 +1599,7 @@ fn queue_locked<'a>(scheduler: &'a Scheduler, mut lanes: MutexGuard<'a, Lanes>, 
 /// the pages are mapped just before, also those under addresses without a
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Submit);
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     crate::pad::here("DStorageSubmit");
     // SAFETY: as above.
@@ -2264,6 +2283,24 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, plain);
+    }
+
+    /// The title pump's look (`title_pump`) at a batch's status array, which is not the
+    /// title's: done or not, and nothing for an object that is not one of ours.
+    #[test]
+    fn the_pump_tells_a_status_without_looking() {
+        let (queue, array) = (new_queue(1), status_array(1));
+        assert_eq!(status_done(array as usize), Some(true), "nothing asked yet");
+        let plain = pattern(4096);
+        let mut out = vec![0u8; plain.len()];
+        enqueue(queue, &request(MEMORY_SOURCE, out.as_mut_ptr().cast(), out.len(), plain.as_ptr().cast(), 0, plain.len()));
+        enqueue_status(queue, array, 0);
+        assert_eq!(status_done(array as usize), Some(false), "not submitted");
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(status_done(array as usize), Some(true));
+        assert_eq!(status_done(0), None);
+        assert_eq!(status_done(queue as usize), None, "a queue, not a status array");
     }
 
     #[test]

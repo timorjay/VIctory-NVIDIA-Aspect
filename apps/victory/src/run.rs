@@ -171,6 +171,14 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // The title's own code changed for its build (VICTORY_TITLE_*; each off without its
+        // switch, and left alone where its bytes are not the expected ones).
+        let callbacks = victory_loader::title_patch::Callbacks {
+            // SAFETY: as above.
+            pump: unsafe { victory_hle::title_pump_asked(image.base(), size) },
+        };
+        // SAFETY: as above; the callbacks are victory-hle's and do not unwind.
+        unsafe { victory_loader::title_patch::apply_asked(image.base(), size, callbacks) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

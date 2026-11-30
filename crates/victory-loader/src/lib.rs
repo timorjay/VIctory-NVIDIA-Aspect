@@ -34,8 +34,13 @@ pub mod resolve;
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+pub mod stream_limits;
+pub mod stream_pump;
+pub mod submit_merge;
 #[cfg(windows)]
 mod threads;
+// LOCAL (ReTerryDavis/ReVIctory, zeex64): opt-in patches of the title's code (VICTORY_TITLE_*).
+pub mod title_patch;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]

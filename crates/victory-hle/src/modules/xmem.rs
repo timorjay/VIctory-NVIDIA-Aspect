@@ -1848,6 +1848,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    let _doing = crate::title_pump::doing(crate::title_pump::Doing::Scatter);
     let _timed = Timed::begin(n);
     // With [`batched`], also by the caller alone: a group of pages under one
     // taking of the lock, not one each.

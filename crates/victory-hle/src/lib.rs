@@ -23,6 +23,12 @@ pub use victory_gpu::frame_phase;
 pub mod modules;
 mod registry;
 pub mod runtime;
+// LOCAL (ReTerryDavis/ReVIctory, zeex64): calls of ours in the title's texture level pump
+// (VICTORY_TITLE_PUMP_POLL, _WAIT_US, _WHY, VICTORY_TITLE_POLL_MID).
+#[cfg(windows)]
+mod title_pump;
+#[cfg(windows)]
+pub use title_pump::asked as title_pump_asked;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
