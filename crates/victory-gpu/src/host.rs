@@ -7044,6 +7044,24 @@ impl Host {
             batch.flush();
         }
         batch.last_joined();
+        // What by-address memory stored into its arenas and directory at this
+        // submission's steps, after the refresh in front of them, goes into
+        // the CPU side now, before the sends take it from there
+        // (`VICTORY_MEMORY_LAND_SENT=1`; empty without it, and without the
+        // structure builder). Bytes go title memory -> arena -> CPU side ->
+        // send memory -> card: no hop is added, the next submission's refresh
+        // of these pages moves here. Without refreshes in front the last
+        // flush above did it already. (Kemerd/Broadside-RT.)
+        let landed = crate::memory::landed();
+        if refresh_front() {
+            for (shadow, from, to) in landed {
+                let started = std::time::Instant::now();
+                let copied = shadow.update(from, to - from);
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+                crate::memory::landed_read(copied);
+            }
+        }
         crate::watch::ask_once_end();
         // (`VICTORY_ASK_AHEAD_NEXT`: its ranges asked about again on a thread
         // of its own, for the next submission.)
