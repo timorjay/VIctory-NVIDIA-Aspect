@@ -106,6 +106,12 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+/// Pages given a place in one frame for structures the builder's calls named
+/// (`VICTORY_RT_NATIVE`, [`crate::extents`]) that shaders found empty, outside
+/// the faults' budget: the title's own word that the memory is a structure's,
+/// so not a pointer gone astray (64 MiB: several top levels of 12 MB). From
+/// Kemerd/Broadside-RT (`NAMED`, memory.rs, 40afdd1c).
+const NAMED: u64 = 1024;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -306,6 +312,12 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// With the builder's calls interposed (`VICTORY_RT_NATIVE`,
+    /// [`crate::extents`]): views made ready as far as a call said and those
+    /// sized by the guess; pages placed for faults on a structure a call named
+    /// (outside the faults' budget).
+    sized: [u64; 2],
+    named: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -848,7 +860,25 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        // Pages given a place this frame because a structure the builder's
+        // calls named lies on them, and the end of the last such structure
+        // (the pages come sorted: a structure's other pages need no second
+        // look). Nothing is named without `VICTORY_RT_NATIVE`.
+        let (mut named, mut named_until) = (0u64, 0u64);
         for &page in &pages {
+            if page * PAGE < named_until {
+                continue;
+            }
+            if named < NAMED
+                && self.copy_of(page).is_none()
+                && let Some((start, len)) = crate::extents::over_page(page)
+            {
+                let before = self.pages.len();
+                self.ready(start, len);
+                named += self.pages.len().saturating_sub(before) as u64;
+                named_until = start + len;
+                continue;
+            }
             if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
@@ -856,6 +886,7 @@ impl Memory {
             }
         }
         self.stats.faults += pages.len() as u64;
+        self.stats.named += named;
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -891,6 +922,18 @@ impl Memory {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
                 let page = word / PAGE;
                 self.bring(page, page + 1);
+                // Where the builder's calls said how long the structure is
+                // (`VICTORY_RT_NATIVE`): its other pages that have no place
+                // yet (those that have one are kept up to date where they are
+                // named; a top level names thousands). From
+                // Kemerd/Broadside-RT (`named_in_upload`, memory.rs, 40afdd1c).
+                if let Some(len) = crate::extents::structure_extent_from(word) {
+                    for other in page + 1..(word + len).div_ceil(PAGE) {
+                        if self.copy_of(other).is_none() && self.map(other) {
+                            self.bring(other, other + 1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -962,6 +1005,15 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        // (Only once the builder's calls named a length: `VICTORY_RT_NATIVE`.)
+        if crate::extents::active() {
+            tracing::info!(
+                "title memory by address, per frame (VICTORY_RT_NATIVE): {:.1} views made ready as far as the builder's calls said,                  {:.1} by the guess; {:.1} pages placed for faults on structures those calls named",
+                s.sized[0] as f64 / frames,
+                s.sized[1] as f64 / frames,
+                s.named as f64 / frames
+            );
+        }
         if land_sent() {
             use std::sync::atomic::Ordering::Relaxed;
             let [stored, read] = [0, 1].map(|i| LANDED_BYTES[i].swap(0, Relaxed) as f64 / 1e6 / frames);
@@ -1194,7 +1246,11 @@ pub(crate) fn ready(
                     (built.1, built.2) = (frame, built.2 + 1);
                 }
                 let before = held(m);
-                m.ready(at, BUILT);
+                // As long as the builder's call said it is, where it did
+                // (`VICTORY_RT_NATIVE`, [`crate::extents`]); else the guess.
+                let known = crate::extents::structure_extent_from(at);
+                m.stats.sized[usize::from(known.is_none())] += u64::from(crate::extents::active());
+                m.ready(at, known.unwrap_or(BUILT));
                 came[1] += held(m).saturating_sub(before);
             }
         }
@@ -1209,7 +1265,11 @@ pub(crate) fn ready(
                 came[3] += held(m).saturating_sub(before);
             }
             None => {
-                m.ready(at, if builds { VIEW } else { PAGE });
+                // A structure a program walks, or memory a stage reads: all
+                // of it where the builder's call gave its length.
+                let known = crate::extents::structure_extent_from(at);
+                m.stats.sized[usize::from(known.is_none())] += u64::from(crate::extents::active());
+                m.ready(at, known.unwrap_or(if builds { VIEW } else { PAGE }));
                 came[2] += held(m).saturating_sub(before);
             }
         }
