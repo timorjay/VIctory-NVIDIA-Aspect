@@ -1778,6 +1778,38 @@ fn ds_min_max_f32_are_atomic_across_waves() {
     }
 }
 
+/// `ds_sub_u32` and `ds_sub_rtn_u32` take the data off the LDS dword. DXIL has no atomic
+/// subtraction, and the card's compiler refuses both an atomic subtraction and an atomic addition
+/// of the negated data on LDS (E_OUTOFMEMORY at pipeline creation, the pipeline then dropped), so
+/// these are a compare-exchange loop. LDS[0] = a, then the subtraction of b, then a read: a - b,
+/// wrapping; `ds_sub_rtn_u32` also returns a. From trustno1-coder/VIctory-NVIDIA f1e81b43.
+#[test]
+fn an_lds_subtraction_takes_the_data_off_and_runs_on_the_card() {
+    const DS_SUB_U32: u8 = 0x01;
+    const DS_SUB_RTN_U32: u8 = 0x21;
+    let cases = [[10u32, 3, 0, 0], [3, 10, 0, 0], [0, 1, 0, 0], [0x8000_0000, 0xFFFF_FFFF, 0, 0]];
+    for (op, name, returns_old) in [
+        (DS_SUB_U32, "ds_sub_u32", false),
+        (DS_SUB_RTN_U32, "ds_sub_rtn_u32", false),
+        (DS_SUB_RTN_U32, "ds_sub_rtn_u32 (old value)", true),
+    ] {
+        let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
+        body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
+        if returns_old {
+            body.extend(ds(op, 0, 5, 2)); // v0 = old; LDS[0] -= v2 (b)
+        } else {
+            body.extend(ds(op, 3, 5, 2)); // LDS[0] -= v2 (b); old into v3 (rtn)
+            body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
+        }
+        // (one thread with LDS: WaveSize(32), which WARP refuses: hardware only)
+        let shader = build_cs(&body, 1, 512);
+        run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+            let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
+            assert_eq!(got, want, "{backend}: {name} of {:#x} from {:#x} gave {got:#x}", inp[1], inp[0]);
+        });
+    }
+}
+
 #[test]
 fn v_cmp_class_f16_matches_rdna2() {
     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6
