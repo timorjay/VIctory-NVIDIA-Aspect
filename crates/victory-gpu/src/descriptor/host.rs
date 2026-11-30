@@ -122,7 +122,9 @@ pub(crate) struct HostHeap {
     /// one table of every heap by its address, never taken out: a heap let
     /// go kept the host copies its views had read alive for the run, and a
     /// heap made later at the same address took its ranges as its own.
-    pub(crate) buffer_ranges: Mutex<(u64, crate::draw::HeapRanges<std::sync::Arc<crate::shadow::Shadow>>)>,
+    /// (With the spans of the copies kept beside them,
+    /// `VICTORY_INDEX_HEAP_SPANS`: `crate::draw::HeapSweep`.)
+    pub(crate) buffer_ranges: Mutex<(u64, crate::draw::HeapSweep<crate::shadow::Shadow>)>,
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -2180,7 +2182,7 @@ impl HostHeap {
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
-            buffer_ranges: Mutex::new((0, crate::draw::HeapRanges::new())),
+            buffer_ranges: Mutex::new((0, crate::draw::HeapSweep::new())),
             heap,
             cpu,
             step,
