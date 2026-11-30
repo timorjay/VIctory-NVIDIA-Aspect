@@ -1210,6 +1210,78 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+/// A hasher for [`Shape`]s ([`SHAPE_NUMBERS`]): eight bytes at a time
+/// (Leslie-d-a/VIctory-NVIDIA-HWRT 05054212).
+#[derive(Default)]
+struct ShapeHasher(u64);
+
+impl std::hash::Hasher for ShapeHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's numbers of the placed views' shapes it has met
+    /// ([`shape_number`]). Shapes are only ever added to the shared table and
+    /// keep their number for the run, so a number once known stays right.
+    static SHAPE_NUMBERS: std::cell::RefCell<std::collections::HashMap<Shape, u32, std::hash::BuildHasherDefault<ShapeHasher>>> =
+        std::cell::RefCell::new(std::collections::HashMap::default());
+}
+
+/// Shapes a thread keeps the numbers of ([`SHAPE_NUMBERS`]), at most: a
+/// shape is 113 bytes, so some 2 to 3 MB a thread. A shape past them is asked
+/// of the shared table each time, as without the switch.
+const SHAPE_NUMBERS_MOST: usize = 1 << 14;
+
+/// Whether a view of placed memory finds its shape's number in this thread's
+/// own map first ([`SHAPE_NUMBERS`]), and asks the shared table (its read
+/// lock and its ordered map of 29-word keys) only for a shape this thread has
+/// not met (`VICTORY_SHAPE_NUMBERS=1`; off by default; with `VICTORY_AB`
+/// naming it, on and off while the title runs: the map only holds numbers the
+/// table gave, so it may be used or not at any moment).
+///
+/// The record side of `VICTORY_SHAPES_LOCAL` (which makes views from a
+/// thread's copy of the shapes, list review RC-3). In a WPR trace of
+/// Leslie-d-a/VIctory-NVIDIA-HWRT 05054212 (prof-own6) the title's job
+/// threads spent 156 ms a second in `descriptor::record`: 41 in the table's
+/// read lock, 36 in the map's search, while the title's main thread waited
+/// for those jobs; frame time neutral there, with thin lists on.
+#[cfg(windows)]
+fn shape_numbers() -> bool {
+    crate::asked!("VICTORY_SHAPE_NUMBERS")
+}
+
+#[cfg(not(windows))]
+fn shape_numbers() -> bool {
+    false
+}
+
+/// The number of a placed view's `shape`: this thread's ([`SHAPE_NUMBERS`]),
+/// or the shared table's (a new one if it is not there yet; `None` when the
+/// table is full), kept for the next time.
+fn shape_number(shape: Shape) -> Option<u32> {
+    if let Some(number) = SHAPE_NUMBERS.with_borrow(|numbers| numbers.get(&shape).copied()) {
+        return Some(number);
+    }
+    let known = views_read().shape_index.get(&shape).copied();
+    let number = known.or_else(|| views_write().shape(shape))?;
+    SHAPE_NUMBERS.with_borrow_mut(|numbers| {
+        if numbers.len() < SHAPE_NUMBERS_MOST {
+            numbers.insert(shape, number);
+        }
+    });
+    Some(number)
+}
+
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
@@ -1453,9 +1525,14 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    // Nearly every placed view has a shape seen before
+                    // (`VICTORY_SHAPE_NUMBERS`: this thread's numbers first).
+                    let shape = if shape_numbers() {
+                        shape_number(shape)
+                    } else {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        known.or_else(|| views_write().shape(shape))
+                    };
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -3194,5 +3271,54 @@ void main(uint3 id : SV_DispatchThreadID) {
         let shader_total = |k: &[[u64; 3]; 6]| k[KIND_SHADER][0] + k[KIND_SHADER][1];
         assert!(shader_total(&after_kind) < shader_total(&before_kind));
         assert_eq!(before_len, after.list.len(), "list.len() itself is unaffected by recycling");
+    }
+}
+
+#[cfg(test)]
+mod shape_number_tests {
+    use super::{SHAPE_NUMBERS, Shape, ShapeHasher, shape_number, views_read};
+    use std::hash::{BuildHasher, BuildHasherDefault};
+
+    fn hash(shape: &Shape) -> u64 {
+        BuildHasherDefault::<ShapeHasher>::default().hash_one(shape)
+    }
+
+    fn shape(seed: u32) -> Shape {
+        let resource: [u32; 14] = std::array::from_fn(|i| seed.wrapping_mul(2_654_435_761).wrapping_add(i as u32 * 7919));
+        let rest: [u32; 14] = std::array::from_fn(|i| seed.rotate_left(i as u32) ^ 0x5bd1_e995);
+        (seed.is_multiple_of(2), resource, rest)
+    }
+
+    /// Equal shapes hash alike; a shape that differs in any one word, or in
+    /// whether it is unordered access, hashes otherwise (for these).
+    #[test]
+    fn the_shape_hasher_tells_shapes_apart() {
+        let a = shape(0x00c0_ffee);
+        let same = a;
+        assert_eq!(hash(&a), hash(&same));
+        for i in 0..14 {
+            let mut b = a;
+            b.1[i] ^= 1;
+            assert_ne!(hash(&a), hash(&b), "resource word {i}");
+            let mut c = a;
+            c.2[i] ^= 1 << 31;
+            assert_ne!(hash(&a), hash(&c), "view word {i}");
+        }
+        let mut d = a;
+        d.0 = !d.0;
+        assert_ne!(hash(&a), hash(&d));
+    }
+
+    /// A thread's number of a shape (`VICTORY_SHAPE_NUMBERS`) is the shared
+    /// table's, the same each time, and another thread finds the same one.
+    #[test]
+    fn a_threads_shape_number_is_the_tables() {
+        let mine = shape(0x7e57_5a9e);
+        let number = shape_number(mine).expect("room in the table");
+        assert_eq!(views_read().shape_index.get(&mine).copied(), Some(number));
+        assert_eq!(shape_number(mine), Some(number));
+        assert_eq!(SHAPE_NUMBERS.with_borrow(|numbers| numbers.get(&mine).copied()), Some(number));
+        let other = std::thread::spawn(move || shape_number(mine)).join().unwrap();
+        assert_eq!(other, Some(number));
     }
 }
