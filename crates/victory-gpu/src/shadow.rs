@@ -1164,11 +1164,40 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
+/// Whether [`copy_all`] (and [`copy_all_streamed`]) also spreads many short
+/// copies over the helper threads (`VICTORY_COPY_RUNS_WIDE=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs;
+/// read once a call): at least [`WIDE_RUNS`] of them and more than one piece
+/// of work's bytes ([`WIDE_JOB`]), so that there are two pieces at least.
+/// Without it only copies of more than 4 MiB in all were spread, whatever
+/// their number: a submission's runs out of the CPU sides into its send
+/// memory (`crate::host::send::take`) are thousands of a few KiB each, a few
+/// MiB in all, on the submitting thread.
+///
+/// From trustno1-coder/VIctory-NVIDIA abf4fe07 (wrq2007, 29 Nov, GPL-3.0;
+/// "Parallelize many small submission-owned copy runs": at least 64 runs,
+/// and bytes for more than one task; unmeasured there; part 3's #23). There
+/// the pieces of work are 128 KiB and the copies went wide from 256 KiB;
+/// here they are [`WIDE_JOB`] and 4 MiB, kept as they are: the rule is the
+/// same, at this tree's sizes. The same bytes are copied either way.
+fn copy_runs_wide() -> bool {
+    crate::asked!("VICTORY_COPY_RUNS_WIDE")
+}
+
+/// The fewest copies [`copy_runs_wide`] spreads.
+const WIDE_RUNS: usize = 64;
+
+/// Whether `copies` copies of `bytes` in all go wide ([`copy_all`]); `runs`:
+/// [`copy_runs_wide`].
+fn goes_wide(copies: usize, bytes: usize, runs: bool) -> bool {
+    bytes > 4 << 20 || (runs && copies >= WIDE_RUNS && bytes > WIDE_JOB)
+}
+
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
+    if goes_wide(copies.len(), bytes, copy_runs_wide()) {
         wide(copy_jobs(copies));
         return;
     }
@@ -1182,7 +1211,7 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// `crate::host::send`) by streaming stores ([`crate::safecopy::stream`]).
 pub(crate) fn copy_all_streamed(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
+    if goes_wide(copies.len(), bytes, copy_runs_wide()) {
         wide(copy_jobs_with(copies, true));
         return;
     }
@@ -3355,6 +3384,22 @@ mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_with, find_pieces, job_groups, threads_of, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `VICTORY_COPY_RUNS_WIDE`: many short copies go wide only with it, and
+    /// only when they make two pieces of work at least; long ones as before.
+    #[test]
+    fn many_short_copies_go_wide_with_the_switch() {
+        use super::{WIDE_RUNS, goes_wide};
+        assert!(goes_wide(1, (4 << 20) + 1, false));
+        assert!(!goes_wide(10_000, 4 << 20, false), "as before without it");
+        assert!(goes_wide(WIDE_RUNS, WIDE_JOB + 1, true));
+        assert!(!goes_wide(WIDE_RUNS, WIDE_JOB, true), "one piece of work");
+        assert!(!goes_wide(WIDE_RUNS - 1, 3 << 20, true));
+        assert!(goes_wide(1, (4 << 20) + 1, true));
+        // The pieces of work they make: two at least.
+        let copies: Vec<(usize, usize, usize)> = (0..WIDE_RUNS).map(|i| (i << 20, (i << 20) + (1 << 30), WIDE_JOB / WIDE_RUNS + 1)).collect();
+        assert!(job_groups(copies, false).len() >= 2);
+    }
 
     /// `VICTORY_WIDE_THREADS`: a number, `auto38`, or a quarter as before.
     #[test]
