@@ -174,6 +174,22 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// Lets go of every shader [`SHADERS`] holds, with its translation, and of
+/// the masked twins (kept by those shaders' addresses): for `victory warm`'s
+/// own process once it has named its pipelines (`known::names`). It makes
+/// none, and the translations it made are in the shader cache on disk, where
+/// the processes that make the pipelines read them; held, they stayed in its
+/// memory for the whole warm.
+#[cfg(windows)]
+pub(crate) fn forget_shaders() {
+    let twins = TWINS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let table = SHADERS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    for kept in &KEPT {
+        kept.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    drop((twins, table));
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {

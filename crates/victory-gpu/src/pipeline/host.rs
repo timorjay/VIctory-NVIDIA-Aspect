@@ -845,6 +845,8 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // (Only named: `HostPipeline::name_of`.)
+                Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
@@ -925,11 +927,16 @@ impl HostPipeline {
                 }
                 launched => {
                     if let Some((_, Err(e))) = launched {
+                        // (Only named: the name asked for first is the pipeline's.)
+                        if super::library::naming_only() {
+                            return None;
+                        }
                         tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused with the launch stage: made without, its records clamped");
                         host.log_messages();
                     }
                     match make(false) {
                         Ok(pso) => (pso, None),
+                        Err(_) if super::library::naming_only() => return None,
                         Err(e) => {
                             refused(e);
                             return None;
@@ -1032,6 +1039,10 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
+        if made.is_err() && super::library::naming_only() {
+            // (Only named: no retry without the rectangle stage.)
+            return None;
+        }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -1103,6 +1114,19 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+        })
+    }
+
+    /// The library name [`HostPipeline::new`] would give this pipeline (the
+    /// hash of its translated code, root signature and graphics state), found
+    /// with nothing loaded or compiled: only the shaders' translations and
+    /// the root signature are made. `None` where `new` would have no host
+    /// pipeline before asking the library (a translation that fails, a stage
+    /// the host lacks). For `victory warm` (`super::known::names`); from
+    /// trustno1-coder/VIctory-NVIDIA dc31a059b9 (PR #2731, dyshay; GPL-3.0).
+    pub(crate) fn name_of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<String> {
+        super::library::name_only(|| {
+            let _ = HostPipeline::new(shaders, g);
         })
     }
 }
