@@ -131,6 +131,8 @@ const TEXTURE_3D: u32 = 4;
 /// formats. The console adds 116/117 (10-bit float color), 118-120 (16-bit
 /// depth with 8-bit stencil, two planes: 3 bytes per texel), 189 (signed
 /// 10-bit color), 190 (two 4-bit channels) and 191 (24/8 color).
+/// (191's size is in doubt: DXGI's 191 is A4B4G4R4_UNORM, 2 bytes;
+/// `victory_formats::texture::format` gives it no layout yet.)
 pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     Some(match format {
         1..=4 => (16, 1),
