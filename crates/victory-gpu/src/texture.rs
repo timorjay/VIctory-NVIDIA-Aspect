@@ -184,6 +184,9 @@ struct Last {
     hot_until: u64,
     /// The frame (+1) whose turn hash it had ([`turn_once`]); 0: none.
     turn_hashed: u64,
+    /// Its turns' interval doubled this many times by turns that found
+    /// nothing ([`turn_every`]); 0 again when one finds a change.
+    turn_backoff: u8,
     /// [`cool`]: the frame since which its hashes found no change the
     /// guard did not see (the frame it turned hot), and the frame (+1) of
     /// its once-a-frame hash while it is hot and cooled; 0: none.
@@ -441,6 +444,78 @@ impl Last {
     fn forget(&mut self) {
         self.hash = None;
         self.asked = 0;
+    }
+}
+
+/// The longest interval of a guarded texture's turns, in frames
+/// (`VICTORY_TEXTURE_TURN_MAX`, 8 unless said, the shortest [`hash_every`];
+/// with `VICTORY_AB` naming it, 64 or the variable's value, and 8 while the
+/// title runs).
+///
+/// A turn hashes the whole texture to find a write the guard cannot see
+/// (through another view of its pages). Elsewhere those turns read about
+/// 30 MB a frame in the world and found no change in a whole run; backed
+/// off up to 64 frames, 5 textures (4 MB) a frame were left and texture
+/// refreshes took 3-5 ms a frame over all threads instead of 11-15 (RTX
+/// 4070, Ryzen 5 5600X; readmet3xt-lab/foxhound PR 83 by mgrein, part 4's
+/// #3). So each turn that finds nothing doubles its texture's interval, up
+/// to this; a change found puts it back to every [`hash_every`] frames (and
+/// makes it hot, [`Staging::found_blind`]). Unlike a longer
+/// `VICTORY_TEXTURE_HASH_EVERY` for all, a texture that changes that way
+/// keeps being looked at often; one quiet for a while is caught up to this
+/// many frames late, once.
+fn turn_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_TURN_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 1024)
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_TURN_MAX") {
+        return match (on, max) {
+            (false, _) => 8,
+            (true, 8) => 64,
+            (true, max) => max,
+        };
+    }
+    max
+}
+
+/// The interval in frames of a texture's turns after `backoff` doublings
+/// ([`turn_max`]); never under [`hash_every`].
+fn turn_every(backoff: u8) -> u64 {
+    let every = hash_every();
+    every.checked_shl(u32::from(backoff)).unwrap_or(u64::MAX).min(turn_max()).max(every)
+}
+
+/// The doublings after a turn that found nothing: one more while that
+/// lengthens the interval.
+fn turn_backed_off(backoff: u8) -> u8 {
+    if turn_every(backoff) < turn_max() { backoff.saturating_add(1) } else { backoff }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    /// A texture's turns back off while they find nothing ([`super::turn_max`]):
+    /// every 8th frame first, doubled per turn up to the cap, and with the
+    /// cap at 8 (the default) as before. Taken by the address, so textures
+    /// take turns.
+    #[test]
+    fn turns_back_off_while_nothing_changes() {
+        let every = |backoff: u8, max: u64| super::hash_every().checked_shl(u32::from(backoff)).unwrap_or(u64::MAX).min(max).max(super::hash_every());
+        assert_eq!(super::hash_every(), 8);
+        assert_eq!([0, 1, 2, 3, 4].map(|b| every(b, 64)), [8, 16, 32, 64, 64]);
+        assert_eq!([0, 1, 9].map(|b| every(b, 8)), [8, 8, 8]);
+        assert_eq!(every(200, 1024), 1024, "no overflow");
+        // With the default cap nothing changes.
+        assert_eq!(super::turn_max(), 8);
+        assert_eq!(super::turn_every(0), 8);
+        assert_eq!(super::turn_every(5), 8);
+        assert_eq!(super::turn_backed_off(0), 0, "no doubling past the cap");
+        // Every 8th frame by the address, every 64th once backed off.
+        let at = 5usize << 16;
+        let due = |frame: u64, n: u64| frame.wrapping_add((at >> 16) as u64).is_multiple_of(n);
+        assert_eq!((0..64).filter(|&f| due(f, every(0, 64))).count(), 8);
+        assert_eq!((0..64).filter(|&f| due(f, every(3, 64))).count(), 1);
     }
 }
 
@@ -2065,7 +2140,7 @@ impl Staging {
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(hash_every());
+                .is_multiple_of(turn_every(last.turn_backoff));
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
@@ -2084,6 +2159,11 @@ impl Staging {
             }
             // (Its turn this frame was had already.)
             let turn = turn && !(turn_once() && unwritten && last.turn_hashed == frame + 1);
+            // Looked at on its turn alone: the next turn comes later, unless
+            // this one finds a change ([`Staging::found_blind`]).
+            if unwritten && turn && !hot && last.turn_hashed != frame + 1 {
+                last.turn_backoff = turn_backed_off(last.turn_backoff);
+            }
             // Its turn hash behind the submitting thread ([`behind`]); with
             // the switch off and no look under way, as below.
             let found = last.behind == behind::Behind::Found;
@@ -2215,8 +2295,10 @@ impl Staging {
         read
     }
 
-    /// A change the guard did not see: hashed at every check for a while.
+    /// A change the guard did not see: hashed at every check for a while,
+    /// and its turns every [`hash_every`] frames again ([`turn_max`]).
     fn found_blind(&self, last: &mut Last) {
+        last.turn_backoff = 0;
         if hot_textures() {
             let frame = crate::frame::current();
             last.hot_until = frame + blind_hot_frames();
