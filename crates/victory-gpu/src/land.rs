@@ -339,6 +339,23 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        // Awake a little while for the helpers' last calls, if that is asked
+        // for ([`wait_spin`]): no helper can begin another now, so `running`
+        // only falls; the wait below is the one that counts.
+        let most = wait_spin();
+        if most > 0 && state.running > 0 {
+            drop(state);
+            let began = std::time::Instant::now();
+            while (began.elapsed().as_micros() as u64) < most {
+                if self.state.try_lock().is_ok_and(|state| state.running == 0) {
+                    break;
+                }
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
+            }
+            state = self.state();
+        }
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -349,6 +366,34 @@ impl Pool {
         }
         assert!(!panicked, "a job of landing panicked");
     }
+}
+
+/// How long a caller of [`Pool::each`] waits awake for the helpers' last
+/// calls before it sleeps, in microseconds: with `VICTORY_LAND_WAIT_SPIN=1`
+/// (off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs) `VICTORY_LAND_WAIT_SPIN_US`, 500 if not given (upstream's
+/// `VICTORY_WAIT_SPIN=500` of VN #2192), at most 2,000; 0 (it sleeps at once,
+/// as before) without the switch.
+///
+/// Upstream's `VICTORY_WAIT_SPIN` (trustno1-coder/VIctory-NVIDIA,
+/// `shadow::wait_spin` and `land::Pool::each`) is one value for both kinds of
+/// helpers. Ours has had the half for `crate::shadow`'s helpers since
+/// research 02 (`VICTORY_WIDE_WAIT_SPIN`, El1xr 65acbc8a); this is the half
+/// for the landing's, the views' and the title bytes' pools: a sleeping
+/// caller is woken 50 microseconds and more after the last helper is done,
+/// and the relay's thread and the heaps' sync each wait so several times a
+/// frame.
+fn wait_spin() -> u64 {
+    if !crate::asked!("VICTORY_LAND_WAIT_SPIN") {
+        return 0;
+    }
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| spin_us_of(std::env::var("VICTORY_LAND_WAIT_SPIN_US").ok().as_deref()))
+}
+
+/// [`wait_spin`]'s microseconds from `VICTORY_LAND_WAIT_SPIN_US`'s value.
+fn spin_us_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(500).min(2000)
 }
 
 /// The next number of the batch, if there is one.
@@ -734,3 +779,23 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod spin_tests {
+    use super::spin_us_of;
+
+    #[test]
+    fn the_landing_spin_is_500_microseconds_unless_given() {
+        assert_eq!(spin_us_of(None), 500);
+        assert_eq!(spin_us_of(Some("")), 500);
+        assert_eq!(spin_us_of(Some("x")), 500);
+    }
+
+    #[test]
+    fn the_landing_spin_takes_what_is_given_up_to_2000() {
+        assert_eq!(spin_us_of(Some("0")), 0);
+        assert_eq!(spin_us_of(Some(" 120 ")), 120);
+        assert_eq!(spin_us_of(Some("2000")), 2000);
+        assert_eq!(spin_us_of(Some("99999")), 2000);
+    }
+}
