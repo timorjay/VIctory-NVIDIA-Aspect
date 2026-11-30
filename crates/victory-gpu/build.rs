@@ -29,6 +29,13 @@ fn main() {
     let source = crates.join("victory-shader/src");
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
+    // (Not the files only the translator's tests compile: [`test_only`].)
+    let sources: Vec<(PathBuf, String)> = all
+        .iter()
+        .filter(|p| p.starts_with(&source) && p.extension().is_some_and(|x| x == "rs"))
+        .map(|p| (p.clone(), std::fs::read_to_string(p).unwrap_or_default()))
+        .collect();
+    all.retain(|p| !(p.starts_with(&source) && test_only(p, &sources)));
     all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {
@@ -69,4 +76,45 @@ fn test_agility() {
         println!("cargo:rerun-if-changed={}", core.display());
         println!("cargo:rustc-cfg=victory_test_agility");
     }
+}
+
+/// Whether `file` is compiled only into test executables: every declaration
+/// in `sources` (each file's text) that loads it (`mod <stem>;` with or
+/// without `pub`, or `#[path = "<name>"]`) has `#[cfg(test)]` or
+/// `#[cfg(all(test, ..))]` among the attributes and comments just above it,
+/// and there is at least one. Such a file cannot change a translation, so
+/// it is left out of the fingerprint: an edit to tests alone no longer
+/// throws away every cached translation (about 11 minutes of warming a side
+/// in the A/B runs of 30 Nov). Anything not shown to be test-only counts.
+fn test_only(file: &Path, sources: &[(PathBuf, String)]) -> bool {
+    let (Some(name), Some(stem)) = (
+        file.file_name().and_then(|n| n.to_str()),
+        file.file_stem().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    let by_mod = format!("mod {stem};");
+    let by_path = format!("#[path = \"{name}\"]");
+    let mut found = false;
+    for (_, text) in sources {
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for (i, line) in lines.iter().enumerate() {
+            let declares = *line == by_mod
+                || (line.starts_with("pub") && line.ends_with(&format!(" {by_mod}")))
+                || *line == by_path;
+            if !declares {
+                continue;
+            }
+            found = true;
+            let gated = lines[..i]
+                .iter()
+                .rev()
+                .take_while(|a| a.starts_with("#[") || a.starts_with("//"))
+                .any(|a| a.starts_with("#[cfg(test)]") || a.starts_with("#[cfg(all(test,"));
+            if !gated {
+                return false;
+            }
+        }
+    }
+    found
 }
