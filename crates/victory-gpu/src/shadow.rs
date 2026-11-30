@@ -1207,6 +1207,92 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     }
 }
 
+/// Copies of memory given to the kept threads and not waited for yet
+/// ([`copy_all_beside`]). Dropped, it waits.
+pub(crate) struct Beside(Mutex<Option<Spread>>);
+
+impl Beside {
+    /// Returns when the copies are done; this thread runs those of them no
+    /// helper has taken meanwhile. Again: at once.
+    pub(crate) fn join(&self) {
+        let spread = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(spread) = spread {
+            spread.finish();
+        }
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Bytes from which [`copy_all_beside`] gives its copies to the kept
+/// threads: less is copied by the caller, sooner than a thread is woken.
+const BESIDE_LEAST: usize = 512 << 10;
+
+/// [`copy_all`] (`streamed`: [`copy_all_streamed`]), not waited for: the
+/// copies are done when what is returned has been joined (or dropped). Until
+/// then the caller keeps both sides of every copy as they are: nothing reads
+/// the destinations, nothing writes the sources. Below [`BESIDE_LEAST`] bytes
+/// they are copied here, as [`copy_all`] copies them.
+/// (ReZOnGithub/VIctory-lap 003e55a's `copy_all_beside`, on our [`Spread`].)
+pub(crate) fn copy_all_beside(copies: Vec<(usize, usize, usize)>, streamed: bool) -> Beside {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes < BESIDE_LEAST {
+        if streamed {
+            copy_all_streamed(copies);
+        } else {
+            copy_all(copies);
+        }
+        return Beside(Mutex::new(None));
+    }
+    let _wide = crate::timeline::span("work given to threads, not waited for");
+    #[cfg(feature = "diagnostics")]
+    counted(0, 1);
+    Beside(Mutex::new(Some(Spread::start(copy_jobs_with(copies, streamed), 0))))
+}
+
+#[cfg(test)]
+mod beside_tests {
+    use super::copy_all_beside;
+
+    fn filled(n: usize, seed: u8) -> Vec<u8> {
+        (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    /// Below the threshold the copies are done when `copy_all_beside`
+    /// returns; above it, when the `Beside` is joined or dropped; joined
+    /// twice, the second returns at once.
+    #[test]
+    fn copies_beside_are_done_when_joined_or_dropped() {
+        for (n, pieces) in [(100usize, 1usize), (300 << 10, 3), (3 << 20, 4), (5 << 20, 1)] {
+            let src = filled(n, n as u8);
+            let mut dst = vec![0u8; n];
+            let cut = n / pieces;
+            let copies: Vec<(usize, usize, usize)> = (0..pieces)
+                .map(|p| {
+                    let at = p * cut;
+                    let len = if p + 1 == pieces { n - at } else { cut };
+                    (src.as_ptr() as usize + at, dst.as_mut_ptr() as usize + at, len)
+                })
+                .collect();
+            let beside = copy_all_beside(copies, false);
+            if n < super::BESIDE_LEAST {
+                assert!(src == dst, "{n} bytes: copied at once");
+            }
+            if !pieces.is_multiple_of(2) {
+                beside.join();
+                beside.join();
+                assert!(src == dst, "{n} bytes in {pieces}: joined");
+            }
+            drop(beside);
+            assert!(src == dst, "{n} bytes in {pieces}: dropped");
+        }
+    }
+}
+
 /// [`copy_all`] into write-combined memory (the sends' memory,
 /// `crate::host::send`) by streaming stores ([`crate::safecopy::stream`]).
 pub(crate) fn copy_all_streamed(copies: Vec<(usize, usize, usize)>) {

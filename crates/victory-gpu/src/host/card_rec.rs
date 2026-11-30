@@ -203,6 +203,12 @@ impl SyncList {
         unsafe {
             allocator.Reset()?;
             list.Reset(allocator, None)?;
+            // (`VICTORY_SEND_TAKE_BESIDE`: the CPU's copies into the sends'
+            // memory run beside this recording, which names offsets; not where
+            // the looks read the bytes.)
+            if upcheck && let Some(own) = &self.own {
+                own.settle();
+            }
             let looks = if upcheck { upcheck::record(host, list, &self.dirty) } else { None };
             // Every copy first, then one barrier call, then every pass: a
             // wait between each copy and its pass had the card do them one
@@ -269,6 +275,12 @@ impl SyncList {
                 }
             }
             passes.finish(host, list, &self.root, &mut self.table.lock().unwrap_or_else(|e| e.into_inner()));
+            // The bytes the list sends are all there before it can run
+            // (`VICTORY_SEND_TAKE_BESIDE`).
+            if let Some(own) = &self.own {
+                let _settling = crate::timeline::span("copies in the card's memory: taken, waited for");
+                own.settle();
+            }
             list.Close()?;
             Ok((list.cast()?, looks))
         }

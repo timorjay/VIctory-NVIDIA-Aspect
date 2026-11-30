@@ -1798,6 +1798,9 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// What its steps refresh, found when it was closed (`VICTORY_LIST_FRONTS`,
+    /// [`fronts`]); let go of at its reset.
+    fronts: Mutex<Option<Box<fronts::Fronts>>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -3698,6 +3701,10 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`relay`]: things of the line landed since the start, and how
+    /// many the landing under way took ([`settle_unlocked`]).
+    landed_items: u64,
+    taking: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3716,6 +3723,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    landed_items: 0,
+    taking: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4301,8 +4310,32 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
+    if relay() && settle_unlocked() {
+        // What is in the line now, landed; not what joins it meanwhile.
+        let mark = {
+            let line = line();
+            line.landed_items + line.taking + line.line.len() as u64
+        };
+        relay_wait(why, |line| line.landed_items >= mark);
+        return;
+    }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
+}
+
+/// `VICTORY_SETTLE_UNLOCKED=1` (off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs), with [`relay`]: a [`settle_now`] waits
+/// until what was in the line when it was called has landed, without the
+/// submission lock, so the submitting thread goes on meanwhile. Under the
+/// lock it waited for the line to empty, and for the submissions of other
+/// threads that held the lock first; the caller cannot count on those being
+/// done anyway, as nothing orders them before the present or fence wait that
+/// settles. The count it waits on ([`Line::landed_items`]) is kept whether or
+/// not the switch is on, so it may change at any moment. From 101Leafy's
+/// 3a943dad3d (28 Nov, in upstream's line; VN #2192 measured it only with
+/// four other switches).
+fn settle_unlocked() -> bool {
+    crate::asked!("VICTORY_SETTLE_UNLOCKED")
 }
 
 /// Whether a submission begins the heap-record sync after its one write-watch
@@ -4655,6 +4688,7 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                line.taking = n as u64;
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -4911,6 +4945,8 @@ mod card_rec;
 mod card_table;
 // A title write forgets only the copies refreshed ahead it touches (VICTORY_COPY_SCOPED; on).
 mod copy_scoped;
+// What a list's steps refresh, found at its close (VICTORY_LIST_FRONTS; off).
+mod fronts;
 mod direct;
 mod fetch_runs;
 // The dot letters of the overlay and the numbers panel.
@@ -5419,6 +5455,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 batches_used: std::sync::atomic::AtomicUsize::new(0),
                 coming: Mutex::default(),
+                fronts: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 refreshed_gen: refresh_memo::Generation::new(),
                 _alive: Counted::new(),
@@ -5639,6 +5676,15 @@ impl Host {
         }
         // The lists recorded by the send thread (`card_rec`), or here.
         let handed = card_rec::handed(self);
+        // (`VICTORY_SEND_TAKE_BESIDE`: the CPU's copies of the take are waited
+        // for before the list is closed; a list the send thread records is
+        // closed after this submission is gone, when a later one may write the
+        // CPU sides again: waited for here then.)
+        if let Some(own) = &own
+            && handed.is_some()
+        {
+            own.settle();
+        }
         let synced: Vec<Arc<crate::shadow::Shadow>> = dirty.iter().map(|(shadow, _)| shadow.clone()).collect();
         let mut sends = None;
         let mut sends_later = None;
@@ -6339,9 +6385,12 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                landed_items,
+                taking,
                 ..
             } = &mut *line;
             kept.extend(landed);
+            *landed_items += std::mem::take(taking);
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
@@ -7819,6 +7868,11 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        // The steps are all there: what they refresh, found once, here.
+        if fronts::kept() {
+            let found = fronts::fronts_of(&self.deferred().copies);
+            *self.fronts() = Some(Box::new(found));
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7874,6 +7928,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.fronts() = None;
         // (`VICTORY_DEFERRED_ROOM`: emptied in place, keeping some room.
         // Else, with the pool, `VICTORY_DEFERRED_POOL`: the next recording
         // starts from a spare set's room, and this one's goes to the pool
@@ -8471,6 +8526,11 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What its steps refresh, if found at its close ([`fronts`]).
+    fn fronts(&self) -> std::sync::MutexGuard<'_, Option<Box<fronts::Fronts>>> {
+        self.fronts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -10425,6 +10485,10 @@ impl Batch {
     /// One walk over the steps for both, where there were two, each with a
     /// table of its own.
     fn copy_spans(&mut self, runs: &[&HostList]) {
+        // (`VICTORY_LIST_FRONTS`: from what each list found at its close.)
+        if fronts::on() && self.spans_by_fronts(runs) {
+            return;
+        }
         self.spans.clear();
         self.spans_at.clear();
         // (Most come several times on end.)
@@ -10723,32 +10787,15 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        self.touches.clear();
-        // Found by the asking's walk (`VICTORY_ONE_WALK`, [`one_walk`]), or here.
+        // Found by the asking's walk (`VICTORY_ONE_WALK`, [`one_walk`]); else by
+        // the lists' steps, or with `VICTORY_LIST_FRONTS` by what each found at
+        // its close (`fronts`).
         let found = match self.walked.take().filter(|walked| walked.fits(runs, parts)) {
-            Some(walked) => walked.front(self, &mut due),
-            None => {
-                for (n, list) in runs.iter().enumerate() {
-                    if parts.contains(&n) {
-                        self.touches.push(Touch::Part);
-                    }
-                    for step in &list.deferred().copies {
-                        match step {
-                            Step::Refresh(shadow, at, len) => {
-                                self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
-                            }
-                            Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                            Step::Texture(staging) if wide_textures() => {
-                                if self.texture_due(staging, staging.memory()) {
-                                    due.push(staging.clone());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                front_spans(self.touches.drain(..))
+            Some(walked) => {
+                self.touches.clear();
+                walked.front(self, &mut due)
             }
+            None => self.front_found(runs, parts, &mut due),
         };
         // The longest pieces first, the textures largest first: the join
         // waits for whichever piece is started last (research 2026-11-28).
