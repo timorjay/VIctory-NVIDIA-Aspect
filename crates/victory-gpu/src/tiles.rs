@@ -678,10 +678,25 @@ impl Drop for Tiled {
 
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
 /// before `first` of a texture of `levels` levels: it starts at `first` if
-/// it started before it, shows as many levels fewer (clamped to the
-/// remaining levels), and reduces `ResourceMinLODClamp` by the same shift so
-/// the effective minimum LOD stays at the same resource level.
+/// it started before it and shows as many levels fewer (clamped to the
+/// remaining levels).
+///
+/// `ResourceMinLODClamp` is left as it is (`VICTORY_TILED_CLAMP_KEPT`, on
+/// unless `0`; crossducking/RAZDA4A-XEN 25476f32): D3D12 measures it from
+/// the resource's mip 0, not from the view's `MostDetailedMip` (as
+/// SetResourceMinLOD in D3D11.3 and the view minimum of Vulkan's
+/// VK_EXT_image_view_min_lod, made for it), and the view here stays on
+/// the same resource. It used to be lowered by the shift, which let the
+/// view sample levels finer than the title's clamp once the clamp was
+/// past `first` (a clamp of 3.5 from level 3 became 0.5, that is level 3
+/// itself). `=0` lowers it again. (`descriptor/host.rs`'s `from_base`
+/// keeps subtracting: there the host copy itself starts at a later level.)
 pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
+    show_from_with(desc, first, levels, crate::toggled!("VICTORY_TILED_CLAMP_KEPT"));
+}
+
+/// [`show_from`], with `ResourceMinLODClamp` kept or lowered by the shift.
+fn show_from_with(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32, clamp_kept: bool) {
     if first >= levels {
         return;
     }
@@ -694,7 +709,7 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
         if *mips != u32::MAX {
             *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
         }
-        if *min_lod > 0.0 {
+        if !clamp_kept && *min_lod > 0.0 {
             *min_lod = (*min_lod - fewer as f32).max(0.0);
         }
     };
@@ -1511,50 +1526,55 @@ void look() {
         assert_eq!(parse_floor(Some(&u64::MAX.to_string())), u64::MAX);
     }
 
+    /// [`show_from`]: the view starts at the first level and shows as many
+    /// levels fewer; `ResourceMinLODClamp`, counted from the resource's mip
+    /// 0, is kept (lowered by the shift with `VICTORY_TILED_CLAMP_KEPT=0`).
     #[test]
-    fn show_from_clamps_2d_and_2d_array_and_adjusts_min_lod() {
-        let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: 5768,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV {
-                    MostDetailedMip: 0,
-                    MipLevels: 12,
-                    PlaneSlice: 0,
-                    ResourceMinLODClamp: 3.5,
+    fn show_from_clamps_2d_and_2d_array_and_keeps_min_lod() {
+        for (kept, clamp_2d, clamp_arr) in [(true, 3.5, 1.5), (false, 0.5, 0.0)] {
+            let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: 5768,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 12,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 3.5,
+                    },
                 },
-            },
-        };
-        show_from(&mut srv2d, 3, 11);
-        // SAFETY: `ViewDimension` is `TEXTURE2D`.
-        let v2d = unsafe { srv2d.Anonymous.Texture2D };
-        assert_eq!(v2d.MostDetailedMip, 3);
-        // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
-        assert_eq!(v2d.MipLevels, 8);
-        assert_eq!(v2d.ResourceMinLODClamp, 0.5);
+            };
+            show_from_with(&mut srv2d, 3, 11, kept);
+            // SAFETY: `ViewDimension` is `TEXTURE2D`.
+            let v2d = unsafe { srv2d.Anonymous.Texture2D };
+            assert_eq!(v2d.MostDetailedMip, 3);
+            // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
+            assert_eq!(v2d.MipLevels, 8);
+            assert_eq!(v2d.ResourceMinLODClamp, clamp_2d);
 
-        let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-            Shader4ComponentMapping: 5768,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                    MostDetailedMip: 0,
-                    MipLevels: 6,
-                    FirstArraySlice: 0,
-                    ArraySize: 1,
-                    PlaneSlice: 0,
-                    ResourceMinLODClamp: 1.5,
+            let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: 5768,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 6,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 1.5,
+                    },
                 },
-            },
-        };
-        show_from(&mut srv_arr, 2, 11);
-        // SAFETY: `ViewDimension` is `TEXTURE2DARRAY`.
-        let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
-        assert_eq!(varr.MostDetailedMip, 2);
-        assert_eq!(varr.MipLevels, 4);
-        assert_eq!(varr.ResourceMinLODClamp, 0.0);
+            };
+            show_from_with(&mut srv_arr, 2, 11, kept);
+            // SAFETY: `ViewDimension` is `TEXTURE2DARRAY`.
+            let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
+            assert_eq!(varr.MostDetailedMip, 2);
+            assert_eq!(varr.MipLevels, 4);
+            assert_eq!(varr.ResourceMinLODClamp, clamp_arr);
+        }
     }
 
     #[test]
