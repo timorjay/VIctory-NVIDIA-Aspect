@@ -176,6 +176,14 @@ pub fn switch_on(bit: u32) -> bool {
     ab::on(bit)
 }
 
+/// The umbrella of the performance sweep's lower-scored items
+/// (`VICTORY_SWEEP_LOW=1`), for another crate's items: each is on with its
+/// own switch or with this.
+#[cfg(windows)]
+pub fn sweep_low() -> bool {
+    switch::sweep_low()
+}
+
 /// How long every frame presented has run 500 draws or more, without a
 /// break: the title's world is shown (`capture::world_for`). Zero at its
 /// start screen, videos, menus and loading screens.
