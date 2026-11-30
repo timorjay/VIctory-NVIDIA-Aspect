@@ -86,10 +86,12 @@ With `VICTORY_CBV_IN_PLACE=1`:
   `VICTORY_LATE_WAIT` as for every copy.
 - **Shader cache and pipelines.** The switch is read once in `victory_shader::emit::cbv_in_place`, by the translator
   and the host alike. `shader_cache::build` hashes a marker into the translation key **only when it is on**, so with it
-  off every key, the pipeline book's `fingerprint` and every cached translation stay as before. The pipeline library
+  off the key, the pipeline book's `fingerprint` and the translations are what the same translator gives without the
+  switch. (The translator's own sources are in the key, `build.rs`: a build of this change translates everything once
+  more either way.) The pipeline library
   names pipelines by their translated code and root signature: different code, different names. The paired-wave
   override (`VICTORY_PAIRED_SHADER_DIR`, diagnostics) is not used with the switch on (its programs read CBVs).
-- **Diagnostics.** The frame line's table count gains "kept in place for their constant buffers
+- **Diagnostics.** The frame line's table count gains "kept in place with a constant buffer view N
   (VICTORY_CBV_IN_PLACE)": tables with a CBV entry that were bound in place.
 
 ## Risks
@@ -124,14 +126,21 @@ With `VICTORY_CBV_IN_PLACE=1`:
   (without a refresh of their bytes). The fresh path has the same limit (it makes slots up to the last named one), so
   this adds no new hole, but a table of several CBVs under one entry would read stale constants in place where it
   read the bytes of the last named slot's neighbours before. Watch the picture.
+- **Constant buffers picked from the heap** (`ResourceHeap`, not a table): their slots become raw views too (the
+  program reads them raw), but nothing refreshes their bytes at a draw, as nothing did before (the buffer pass over
+  picked views looks only at slots with a stride; a constant buffer view has none). Before, such a slot was a constant
+  buffer view only where it was on 256 bytes, else null; now it shows the host copy as the last draw that read it
+  through a table left it.
 - **Every program changes.** All programs reading constants through the heap are translated again (a cold cache, a
   cold pipeline library for them). Measure with a warm second run.
 
 ## What to check in a run
 
-- The log: no "constant buffer not 256-byte aligned on the host" lines (that refusal is gone with the switch on),
-  no "buffer view not on an element of its host copy" increase.
-- The frame line: "kept in place for their constant buffers" near the 34,000 that were "made afresh for a constant
-  buffer view", which falls to about 0; the dynamic-slot use falls with it.
+- The log: "VICTORY_CBV_IN_PLACE: constant buffer views are raw views of their bytes, ..." once at start; no
+  "constant buffer not 256-byte aligned on the host" (that refusal is gone with the switch on); "constant buffer view
+  with no raw view on its host copy" at most rarely; no rise of "buffer view not on an element of its host copy".
+- The frame line (diagnostics): "tables per frame: ... made afresh for a constant buffer view N" falls from about
+  34,000 to the few picked by index, and "kept in place with a constant buffer view N (VICTORY_CBV_IN_PLACE)" takes
+  them; "constant buffer views in fresh tables per frame" falls with it, and so does the dynamic slots' use.
 - Captures of the opening cutscene and the fixed route against the switch off (A/B over two runs).
 - Recording threads' time (profile, `State::tables`, `make_listed`), the submitting thread's time, and GPU time.
