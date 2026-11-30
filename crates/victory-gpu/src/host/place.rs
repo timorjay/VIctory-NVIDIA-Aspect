@@ -112,9 +112,90 @@ pub(super) fn snapshot() -> bool {
     crate::asked!("VICTORY_PLACED_SNAPSHOT")
 }
 
+/// Whether constants that read only bytes a copy at its place wrote in
+/// another list, of this frame or the one before, are read out of that
+/// copy's destination on the card at the draw's place as well
+/// (`VICTORY_PLACED_SHARED=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs).
+///
+/// Before: [`snapshot`] looks only at copies of the draw's own recording. The
+/// title records the copy that fills its ring of constants in one list and
+/// the draws that read the ring in others, so their constants were fills of
+/// upload memory at submission, out of title memory. The copy's source lies
+/// in memory a view in a table declares written over 174 MB, so flights in
+/// the air always may write it: title memory is not given the copy at
+/// submission, the fill reads its destination on the CPU, the plan of steps
+/// done on the card refuses ("a copy at its place waits for the flights"),
+/// and once a frame the submitting thread waited 5 to 8 ms for every flight
+/// to land, with the card idle behind it (runs of 2026-11-30: 1.0 settles a
+/// frame, "title memory read" by "a fill of upload memory").
+///
+/// Now such constants are copied at the draw's place out of the
+/// destination's host copy, behind a barrier for everything recorded before,
+/// as a root constant buffer aligned in its host copy already reads them. The
+/// card reads constants when it runs the draw, in the queue's order, so a
+/// draw behind the copy sees the copy's bytes and one ahead of it what was
+/// there before. The host copy is brought up to date with what the title's
+/// CPU wrote around them first ([`Shadow::refresh`]). Not taken where this
+/// recording did a buffer copy on the CPU over the bytes, or a step of ours
+/// that may write anything, since it began ([`Snapshots`]); nor from copies
+/// older than the frame before.
+pub(super) fn shared() -> bool {
+    crate::asked!("VICTORY_PLACED_SHARED")
+}
+
+/// Copies at their place recorded lately in any list, for [`shared`]:
+/// `[dst, dst + len)`, the destination's host copy, and the frame it was
+/// recorded in ([`crate::queue::presented`]).
+type Recent = (usize, usize, std::sync::Arc<Shadow>, u64);
+static RECENT: std::sync::RwLock<Vec<Recent>> = std::sync::RwLock::new(Vec::new());
+/// The lowest and highest byte [`RECENT`] covers, so that constants
+/// elsewhere (nearly all) take no lock.
+static RECENT_SPAN: [std::sync::atomic::AtomicUsize; 2] =
+    [std::sync::atomic::AtomicUsize::new(usize::MAX), std::sync::atomic::AtomicUsize::new(0)];
+/// The most copies [`RECENT`] keeps (the oldest go first).
+const RECENT_MOST: usize = 256;
+
+/// Notes a copy at its place for [`shared`]; copies older than the frame
+/// before go.
+fn note_recent(dst: usize, len: usize, shadow: std::sync::Arc<Shadow>) {
+    let frame = crate::queue::presented();
+    let mut recent = RECENT.write().unwrap_or_else(|e| e.into_inner());
+    recent.retain(|r| r.3 + 1 >= frame);
+    if recent.len() >= RECENT_MOST {
+        recent.remove(0);
+    }
+    recent.push((dst, dst + len, shadow, frame));
+    let low = recent.iter().map(|r| r.0).min().unwrap_or(usize::MAX);
+    let high = recent.iter().map(|r| r.1).max().unwrap_or(0);
+    RECENT_SPAN[0].store(low, Ordering::Relaxed);
+    RECENT_SPAN[1].store(high, Ordering::Relaxed);
+}
+
+/// The host copy a recent copy at its place wrote all of `[from, to)` into,
+/// if the last one that meets it did ([`last_cover`]), of this frame or the
+/// one before.
+fn recent_cover(from: usize, to: usize) -> Option<std::sync::Arc<Shadow>> {
+    if from < RECENT_SPAN[0].load(Ordering::Relaxed) || to > RECENT_SPAN[1].load(Ordering::Relaxed) {
+        return None;
+    }
+    let frame = crate::queue::presented();
+    let recent = RECENT.read().unwrap_or_else(|e| e.into_inner());
+    recent_of(&recent, from, to, frame).cloned()
+}
+
+/// Of `recent` (in the order they were recorded, each with the frame it was
+/// recorded in): what wrote `[from, to)` last, if that wrote all of it in
+/// `frame` or the one before.
+fn recent_of<T>(recent: &[(usize, usize, T, u64)], from: usize, to: usize, frame: u64) -> Option<&T> {
+    let (a, b, by, at) = recent.iter().rev().find(|&&(a, b, _, _)| a < to && from < b)?;
+    (*a <= from && to <= *b && *at + 1 >= frame).then_some(by)
+}
+
 /// Since the last frame line: constants read at a copy's place
-/// ([`snapshot`]), and their bytes.
-static SNAPSHOT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// ([`snapshot`]), their bytes, and of them those behind a copy of another
+/// list ([`shared`]).
+static SNAPSHOT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The buffers constants are read into at a copy's place hold at least this
 /// many bytes (one constant buffer of the most a view shows).
@@ -129,15 +210,22 @@ pub(super) struct Snapshots {
     written: Vec<(usize, usize, std::sync::Arc<Shadow>)>,
     /// The buffer constants are copied into: its bytes, the bytes used.
     buffer: Option<(ID3D12Resource, u64, u64)>,
+    /// For [`shared`]: what buffer copies done on the CPU at submission
+    /// write, recorded in this list so far, and whether a step of ours that
+    /// may write anything was.
+    given_back: Vec<(usize, usize)>,
+    ran: bool,
 }
 
 impl Snapshots {
     /// Emptied as a new one is, its list keeping the room `room` says
     /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
     pub(super) fn emptied(&mut self, room: &mut super::room::Emptier) {
-        let Snapshots { written, buffer } = self;
+        let Snapshots { written, buffer, given_back, ran } = self;
         room.empty(written);
+        given_back.clear();
         *buffer = None;
+        *ran = false;
     }
 
     /// A buffer copy done on the CPU at submission writes title memory
@@ -147,11 +235,21 @@ impl Snapshots {
         if !self.written.is_empty() {
             forget_under(&mut self.written, at, at.saturating_add(len));
         }
+        if shared() {
+            self.given_back.push((at, at.saturating_add(len)));
+        }
     }
 
     /// A step of ours that may write any title memory was recorded.
     pub(super) fn title_run(&mut self) {
         self.written.clear();
+        self.ran = true;
+    }
+
+    /// Whether [`shared`] may read `[from, to)` behind a copy of another
+    /// list: nothing of this list given it back.
+    fn shared_free(&self, from: usize, to: usize) -> bool {
+        !self.ran && !self.given_back.iter().any(|&(a, b)| a < to && from < b)
     }
 }
 
@@ -173,12 +271,13 @@ fn last_cover<T>(written: &[(usize, usize, T)], from: usize, to: usize) -> Optio
 /// [`SNAPSHOT_STATS`] on a line of its own, at the frame line.
 #[cfg(feature = "diagnostics")]
 pub(super) fn snapshot_line(frames: f64) {
-    let [n, bytes] = std::array::from_fn(|i| SNAPSHOT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [n, bytes, other] = std::array::from_fn(|i| SNAPSHOT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if n == 0.0 {
         return;
     }
     tracing::info!(
-        "constants read at a copy's place in its list per frame (VICTORY_PLACED_SNAPSHOT): {n:.1}, {:.1} KB",
+        "constants read at a copy's place in its list per frame (VICTORY_PLACED_SNAPSHOT): {n:.1}, {:.1} KB; \
+         {other:.1} of them behind a copy of another list (VICTORY_PLACED_SHARED)",
         bytes / 1e3
     );
 }
@@ -679,6 +778,9 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        if shared() {
+            note_recent(dst, len, to.clone());
+        }
         let mut deferred = self.deferred();
         if snapshot() {
             deferred.placed.written.push((dst, dst + len, to.clone()));
@@ -701,15 +803,21 @@ impl HostList {
     /// (readable as constants), and their address on the card. `None`: they
     /// are filled at submission, as before.
     pub(crate) fn place_constant(&self, src: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
-        if len == 0 || !on() || !snapshot() {
+        let (local, across) = (snapshot(), shared());
+        if len == 0 || !on() || !(local || across) {
             return None;
         }
         let host = host()?;
         let end = src.checked_add(len)?;
         let room = (len as u64).next_multiple_of(256);
-        let (from, ready) = {
+        let (from, ready, other) = {
             let mut deferred = self.deferred();
-            let from = last_cover(&deferred.placed.written, src, end)?.clone();
+            let mine = if local { last_cover(&deferred.placed.written, src, end).cloned() } else { None };
+            let (from, other) = match mine {
+                Some(from) => (from, false),
+                None if across && deferred.placed.shared_free(src, end) => (recent_cover(src, end)?, true),
+                None => return None,
+            };
             let (start, bytes) = from.span();
             if from.in_place() || (src as u64) < start || end as u64 > start + bytes {
                 return None;
@@ -722,8 +830,16 @@ impl HostList {
                 }
                 _ => None,
             };
-            (from, ready)
+            (from, ready, other)
         };
+        if other {
+            // What the title's CPU wrote around them goes first, and the
+            // host copy's buffer lives as long as this list (the copy's own
+            // step holds it only in its list).
+            from.refresh(self, src as u64, len as u64);
+            self.keep(&from.buffer);
+            SNAPSHOT_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
         let (buffer, at) = match ready {
             Some(ready) => ready,
             None => {
@@ -790,6 +906,23 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    /// Copies of other lists count only where the last one that meets the
+    /// constants wrote all of them, in this frame or the one before
+    /// ([`super::shared`]).
+    #[test]
+    fn constants_are_read_behind_another_lists_copy_only_while_it_is_recent() {
+        let recent = [(1000, 1512, 'a', 7), (2000, 2256, 'b', 9), (1256, 1512, 'c', 9)];
+        let cover = |from, to, frame| super::recent_of(&recent, from, to, frame).copied();
+        assert_eq!(cover(1300, 1400, 9), Some('c'));
+        assert_eq!(cover(1300, 1400, 10), Some('c'), "the frame before");
+        assert_eq!(cover(1300, 1400, 11), None, "older");
+        assert_eq!(cover(1000, 1256, 8), Some('a'));
+        assert_eq!(cover(1000, 1256, 9), None, "two frames old");
+        assert_eq!(cover(1000, 1512, 9), None, "the last one leaves some of it out");
+        assert_eq!(cover(1990, 2010, 9), None);
+        assert!(super::recent_of::<()>(&[], 0, 1, 0).is_none());
+    }
+
     /// The last copy that meets a range is the one that counts, and only if
     /// it wrote all of it ([`super::snapshot`]).
     #[test]

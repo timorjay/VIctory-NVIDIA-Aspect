@@ -939,7 +939,7 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
+/// (Also `host::place`'s copies of other lists, which are not diagnostics.)
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
