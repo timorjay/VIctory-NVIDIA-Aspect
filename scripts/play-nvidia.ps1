@@ -62,6 +62,9 @@ $settings = @{
     #   2db59d48). The transparent layer too (VICTORY_AMBIENT_SPECULAR_ALPHA, on). -More @{VICTORY_AMBIENT_SPECULAR='0'}
     #   gives the title's sky back.
     VICTORY_AMBIENT_SPECULAR = '1'
+    # - White specks indoors on glass and particles: the light the transparent layer takes from around it held to
+    #   4 times the light around (ambient.rs Role::Alpha; KyleS98/VIctory-Neo a6e85c6, another fork: nothing else changed in the picture, turned on and off every 3 s).
+    VICTORY_AMBIENT_ALPHA = '4'
     # - Black blobs: a NaN a shader writes is made 0 before blur and the temporal upscaler spread it (emit/lower.rs).
     #   Mode 3: as 1, but an infinity becomes the largest value every float target holds instead of 0. With 1 the
     #   sun's disc and its glint on the water drew black, with a white haze about the player (30 Nov, every run since
