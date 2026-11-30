@@ -83,12 +83,38 @@ pub(crate) struct Shader {
     /// inline was some 270 bytes of each.
     #[cfg(windows)]
     translated: OnceLock<Option<Box<Translated>>>,
+    /// Part 3's P9: a pixel shader translated for draws under the console's
+    /// sample mask, in this form ([`Shader::masked`]); `None` for the title's
+    /// own. Its hash is the title shader's: what goes by the hash (skip lists,
+    /// sampler scopes) takes it for that shader.
+    #[cfg(windows)]
+    pub(crate) mask: Option<victory_shader::emit::PixelMask>,
 }
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.stage, self.hash)
+        write!(f, "{} {}", self.stage, self.hash)?;
+        #[cfg(windows)]
+        if self.mask.is_some() {
+            write!(f, " masked")?;
+        }
+        Ok(())
     }
+}
+
+/// Whether the title's sample mask (`OMSetSampleMaskX`, newer lists' slot 142)
+/// is followed: draws under a mask that leaves pixels out discard those
+/// pixels (part 3's P9, `crate::list::sample_mask_x`). On unless
+/// `VICTORY_SAMPLE_MASK=0`; read once. Off, the call is ignored as before and
+/// every draw and translation is as before.
+pub(crate) fn sample_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sample_mask_switch(std::env::var_os("VICTORY_SAMPLE_MASK").as_deref()))
+}
+
+/// [`sample_mask_on`]'s value for the variable's value. Pure, for testing.
+fn sample_mask_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// Every container seen, by full content hash.
@@ -141,6 +167,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 rt_resolve: stage == "compute" && make::async_resolves() && make::rt_resolve(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                mask: None,
             })
         })
         .clone()
@@ -178,13 +206,18 @@ impl Shader {
                     tracing::warn!(stage = self.stage, hash = %self.hash, "shader container let go before its translation");
                     return None;
                 };
-                let done = translate(bytes);
+                let done = translate(bytes, self.mask);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
+                    // (A masked twin's beside it: `<hash>.pixel.mask<row>`.)
+                    let masked = match self.mask {
+                        Some(m) => format!(".mask{}", m.position_row.map_or_else(String::new, |r| r.to_string())),
+                        None => String::new(),
+                    };
+                    let stem = format!("{}.{}{masked}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), bytes);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
@@ -198,9 +231,15 @@ impl Shader {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        masked = self.mask.is_some(),
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
+                    ),
+                    Err(e) if self.mask.is_some() => tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "a pixel shader does not translate for draws under a sample mask: those draws draw every pixel"
                     ),
                     Err(e) => tracing::warn!(
                         stage = self.stage,
@@ -213,7 +252,11 @@ impl Shader {
                 // again), the container is read no more: let go, unless a
                 // switch that reads it later is on. About a fifth of the
                 // title's containers are ever translated; the others stay.
-                if !keeps_containers() {
+                // (A title's pixel shader keeps it while the sample mask is
+                // followed: its masked twins are translated from it, on a
+                // draw under a mask, [`Shader::masked`]. Part 3's P9.)
+                let twins_later = self.stage == "pixel" && self.mask.is_none() && sample_mask_on();
+                if !keeps_containers() && !twins_later {
                     *container = None;
                     KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[1].fetch_sub(self.size as u64, std::sync::atomic::Ordering::Relaxed);
@@ -224,8 +267,54 @@ impl Shader {
     }
 }
 
+/// The masked twins of pixel shaders ([`Shader::masked`]), by the title
+/// shader's address (shaders live as long as the process, [`SHADERS`]) and the
+/// form.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+static TWINS: Mutex<Option<HashMap<(usize, victory_shader::emit::PixelMask), Arc<Shader>>>> = Mutex::new(None);
+
 #[cfg(windows)]
 impl Shader {
+    /// The translation if it is made, without making it.
+    fn translation_made(&self) -> Option<&Translated> {
+        self.translated.get()?.as_deref()
+    }
+
+    /// Part 3's P9: this pixel shader as translated for draws under the
+    /// console's sample mask, in the form `mask`
+    /// (`victory_shader::emit::with_pixel_mask`): another shader to pipelines
+    /// and to the pipeline library, made once for each form, with a copy of
+    /// the container that goes once it is translated. From
+    /// trustno1-coder/VIctory-NVIDIA 0938dd9 and another fork
+    /// (both GPL-3.0; another fork's twin keeps the title shader's hash, and has a
+    /// form for each row the position is read from).
+    pub(crate) fn masked(&self, mask: victory_shader::emit::PixelMask) -> Arc<Shader> {
+        let mut twins = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        twins
+            .get_or_insert_with(HashMap::new)
+            .entry((std::ptr::from_ref(self) as usize, mask))
+            .or_insert_with(|| {
+                let container = self.container();
+                if let Some(bytes) = &container {
+                    KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: self.hash.clone(),
+                    size: container.as_ref().map_or(0, Vec::len),
+                    container: Mutex::new(container),
+                    builder: OnceLock::new(),
+                    ambient: None,
+                    rt_resolve: false,
+                    translated: OnceLock::new(),
+                    mask: Some(mask),
+                })
+            })
+            .clone()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -268,7 +357,7 @@ fn keeps_containers() -> bool {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -277,7 +366,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = match mask {
+        Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
+        None => crate::shader_cache::host_shader(container)?,
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -489,6 +581,11 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// Part 3's P9: the host pipeline with its pixel shader translated for the
+    /// console's sample mask, made on the first draw under one
+    /// ([`host_pipeline_masked`]); `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -598,6 +695,48 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
         return make::for_formats(p, bound);
     }
     make::ready(p)
+}
+
+/// Part 3's P9: the host pipeline of a title pipeline for a draw under the
+/// console's sample mask into views of the formats `bound` (as
+/// [`host_pipeline_for`]): its pixel shader discards the pixels the mask leaves
+/// out (`victory_shader::emit::with_pixel_mask`). `None` while it is being made
+/// (its first use starts that, and the draw does not wait), when the title's
+/// pipeline has no pixel shader, or when it cannot be made; the draw then
+/// takes the title's pipeline, which draws every pixel. Asked once the title's
+/// pipeline is made: the masked pixel shader reads the position where the
+/// vertex or mesh shader writes it, which that translation says.
+///
+/// From trustno1-coder/VIctory-NVIDIA 0938dd9, with another fork's corrections (the position's row; the twin follows the bound
+/// formats as the title's pipeline does). Both GPL-3.0.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() || no_draws() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = match p.masked.get() {
+        Some(masked) => masked.as_ref()?,
+        None => {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel");
+            let before = p.shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"));
+            // (Not translated yet: left for a later draw.)
+            let position_row = match (ps, before) {
+                (Some(_), Some(before)) => victory_shader::emit::position_row(&before.translation_made()?.host.dxil),
+                _ => None,
+            };
+            p.masked
+                .get_or_init(|| {
+                    let ps = ps?;
+                    let mut shaders = p.shaders.clone();
+                    shaders[ps] = shaders[ps].masked(victory_shader::emit::PixelMask { position_row });
+                    let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+                    Some(Arc::new(make::Pending::new(shaders, graphics)))
+                })
+                .as_ref()?
+        }
+    };
+    make::masked_for(masked, bound)
 }
 
 /// Host pipelines queued and not made yet.
@@ -739,6 +878,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,
@@ -951,6 +1092,16 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_SAMPLE_MASK` (part 3's P9): on unless `0`.
+    #[test]
+    fn the_sample_mask_is_followed_unless_switched_off() {
+        assert!(super::sample_mask_switch(None));
+        for on in ["1", "", "yes"] {
+            assert!(super::sample_mask_switch(Some(std::ffi::OsStr::new(on))), "{on:?}");
+        }
+        assert!(!super::sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

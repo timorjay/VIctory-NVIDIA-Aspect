@@ -30,6 +30,11 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// Pixel programs for draws under the console's sample mask (part 3's P9), a child module
+/// for this file's size.
+#[path = "pixel_mask.rs"]
+pub(super) mod pixel_mask;
+
 /// Lowering tests of console wave64 programs on 32-lane hosts that reach this file's private
 /// analysis, a child module for this file's size.
 #[cfg(test)]
@@ -2893,6 +2898,11 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
+        if self.s.pixel
+            && let Some(mask) = pixel_mask::pixel_mask_form()
+        {
+            self.pixel_mask(mask).map_err(|w| unsupported(0, w))?;
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);

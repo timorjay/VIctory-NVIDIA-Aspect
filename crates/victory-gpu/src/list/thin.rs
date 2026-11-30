@@ -447,6 +447,16 @@ plain! {
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+    SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
+}
+
+/// Newer lists' `OMSetSampleMaskX` (part 3's P9, [`super::sample_mask_x`]):
+/// written down in order with the draws it is for; with
+/// `VICTORY_SAMPLE_MASK=0` not even that, as before.
+extern "system" fn sample_mask_written(this: This, mask: u64) {
+    if crate::pipeline::sample_mask_on() {
+        sample_mask(this, mask);
+    }
 }
 
 const fn after(n: u64) -> u64 {
@@ -796,6 +806,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = sample_mask_written as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }

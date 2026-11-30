@@ -133,6 +133,33 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets at a draw with a pixel program
+/// translated for the console's sample mask ([`super::with_pixel_mask`]): bit `i` is set when
+/// pixel `i` of each 2x2 quad is drawn, `i` = `x & 1 | (y & 1) << 1` in render-target pixels
+/// ([`quad_place`]). The console's `OMSetSampleMaskX` gives each pixel of the quad 16 sample
+/// bits; a host target of one sample keeps the pixel whose sample 0 bit is set
+/// ([`quad_pixels`]). The metadata's `slot` and `dword` are 0. Part 3's P9, from
+/// trustno1-coder/VIctory-NVIDIA 0938dd9 (GPL-3.0), with another fork's
+/// corrections (GPL-3.0).
+pub const USER_PIXEL_MASK: u32 = 0x108;
+
+/// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps,
+/// as [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are
+/// bits `16 * i` to `16 * i + 15` (the upstream fork's reading, not checked against a capture
+/// of the title). `None` when it keeps all four pixels: for the host, a draw without a mask.
+/// Pure.
+pub fn quad_pixels(mask: u64) -> Option<u32> {
+    let pixels = (0..4).fold(0u32, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+    (pixels != 0xf).then_some(pixels)
+}
+
+/// The place in its 2x2 quad of the pixel whose centre is at render-target position `(x, y)`
+/// (`x + 0.5` for pixel column `x`), as the masked pixel program finds it from `SV_Position`:
+/// the bit of [`USER_PIXEL_MASK`] that keeps it. Pure: what the translated program computes,
+/// for testing.
+pub fn quad_place(x: f32, y: f32) -> u32 {
+    (x as u32 & 1) | (y as u32 & 1) << 1
+}
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

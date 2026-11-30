@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, PixelMask, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -146,6 +146,9 @@ fn build() -> [u8; 32] {
             // trustno1-coder/VIctory-NVIDIA 64d4931b (foxhound 9f8838b): LDS atomics in loops
             // get a fence, not a meeting of the host waves.
             "VICTORY_LDS_LOOP_ATOMICS",
+            // (Not VICTORY_SAMPLE_MASK, part 3's P9: it says which draws ask for the masked
+            // form of a pixel program, which has keys of its own (`mask_key`); no translation
+            // changes with it.)
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -186,14 +189,47 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    host_shader_as(container, None)
+}
+
+/// The translation of a pixel shader container for draws under the console's sample mask, in
+/// the form `mask` (`victory_shader::emit::with_pixel_mask`), cached apart from its plain one
+/// ([`mask_key`]). Part 3's P9 (trustno1-coder/VIctory-NVIDIA 0938dd9, another fork; both GPL-3.0).
+pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<HostShader, String> {
+    host_shader_as(container, Some(mask))
+}
+
+fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        let run = || victory_shader::emit::translate(c);
+        let done = match mask {
+            Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
+            None => run(),
+        };
+        done.map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &mask_key(build(), mask), container, translate),
         None => translate(container),
     }?;
     #[cfg(feature = "diagnostics")]
     let shader = paired_override(container, shader);
     Ok(shader)
+}
+
+/// The cache's key for a translation in the masked form `mask` ([`host_shader_masked`]):
+/// `key` itself for the plain form (every entry made before stays good), else one of its own
+/// for each row the position is read from, so that the masked and the plain translation of a
+/// program never share an entry.
+fn mask_key(key: [u8; 32], mask: Option<PixelMask>) -> [u8; 32] {
+    let Some(mask) = mask else {
+        return key;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"pixel program under the console's sample mask");
+    hash.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// Try cache entries made by the paired-wave translator for the 32-lane,
@@ -521,6 +557,24 @@ fn decode_parts(bytes: &[u8]) -> Option<(HostShader, std::ops::Range<usize>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The masked form of a pixel program ([`host_shader_masked`]) has keys of its own, one for
+    /// each row its position is read from, under every build; the plain one keeps its key.
+    #[test]
+    fn the_masked_form_never_shares_a_key_with_the_plain_one() {
+        let rows = [None, Some(0), Some(1), Some(2)];
+        let mut seen = Vec::new();
+        for build in [[7u8; 32], [8u8; 32]] {
+            assert_eq!(mask_key(build, None), build);
+            seen.push(build);
+            for position_row in rows {
+                seen.push(mask_key(build, Some(PixelMask { position_row })));
+            }
+        }
+        for (i, k) in seen.iter().enumerate() {
+            assert!(seen[..i].iter().all(|other| other != k), "key {i} is another's");
+        }
+    }
 
     fn shader() -> HostShader {
         HostShader {

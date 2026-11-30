@@ -365,6 +365,16 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Part 3's P9: the pixels of each 2x2 quad the title's sample mask keeps
+    /// (`OMSetSampleMaskX`, [`State::set_sample_mask`]) when it leaves some out:
+    /// draws then take their pipeline's masked twin
+    /// (`crate::pipeline::host_pipeline_masked`). `None`: every pixel (a list's
+    /// reset, or `VICTORY_SAMPLE_MASK=0`).
+    pixel_mask: Option<u32>,
+    /// Whether the last draw's pipeline was the masked twin
+    /// ([`State::graphics_pipeline`]), so that its launch stage is the one asked
+    /// for after it ([`State::launch_stage`]).
+    masked_bound: bool,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1336,6 +1346,36 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// `OMSetSampleMaskX(mask)`: the mask the later draws are made under, as
+    /// the pixels of each quad it keeps (`victory_shader::emit::quad_pixels`).
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.pixel_mask = victory_shader::emit::quad_pixels(mask);
+    }
+
+    /// The host pipeline for a graphics draw, and whether it is the masked
+    /// twin: the one for the bound formats (`crate::pipeline::host_pipeline_for`),
+    /// or under a sample mask that leaves pixels out its masked twin once that
+    /// is made (the title's pipeline draws every pixel meanwhile). Part 3's P9,
+    /// from trustno1-coder/VIctory-NVIDIA 0938dd9 and another fork (both GPL-3.0).
+    fn graphics_pipeline<'a>(&self) -> Option<(&'a HostPipeline, bool)> {
+        let p = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)?;
+        if self.pixel_mask.is_none() {
+            return Some((p, false));
+        }
+        match crate::pipeline::host_pipeline_masked(self.pipeline as This, &self.target_formats) {
+            Some(masked) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "a draw under a sample mask is drawn with a pixel shader that discards the pixels the mask leaves out (VICTORY_SAMPLE_MASK=0: every pixel)"
+                    );
+                });
+                Some((masked, true))
+            }
+            None => Some((p, false)),
+        }
+    }
+
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         for &h in heaps {
@@ -1622,6 +1662,11 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // The pixels of each quad a masked pixel shader keeps (all four
+        // without a mask; part 3's P9).
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask.unwrap_or(0xf);
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -1751,9 +1796,10 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
+        let Some((p, masked)) = self.graphics_pipeline() else {
             return false;
         };
+        self.masked_bound = masked;
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -4777,7 +4823,17 @@ impl State {
     /// The launch stage of the pipeline the next draw binds
     /// (`crate::launch`), if it has one.
     fn launch_stage(&self) -> Option<&'static crate::pipeline::host::Launch> {
-        crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)?.launch.as_ref()
+        // (That of the masked twin where the draw took it: its root
+        // parameters can be others.)
+        let masked = if self.masked_bound {
+            crate::pipeline::host_pipeline_masked(self.pipeline as This, &self.target_formats)
+        } else {
+            None
+        };
+        match masked {
+            Some(p) => p.launch.as_ref(),
+            None => crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)?.launch.as_ref(),
+        }
     }
 
     /// Before a launched record: our wait for every earlier shader write,
@@ -4810,7 +4866,8 @@ impl State {
     ) -> Option<bool> {
         /// The most records of one call launched one by one.
         const MOST: u32 = 64;
-        let launch = self.launch_stage()?;
+        // (Whether there is a stage; the one the draw takes is asked below.)
+        self.launch_stage()?;
         if max > MOST || !offset.is_multiple_of(4) || !stride.is_multiple_of(4) {
             return None;
         }
@@ -4821,6 +4878,11 @@ impl State {
         if !self.prepare_for(list, false, true) {
             return Some(false);
         }
+        // The stage of the pipeline the draw took (the masked twin's under a
+        // sample mask, part 3's P9).
+        let Some(launch) = self.launch_stage() else {
+            return Some(false);
+        };
         self.launch_order(list);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("indirect kind 10 max {max} at {arguments:#x} launched"), false));
@@ -5798,6 +5860,41 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod sample_mask_tests {
+    use super::*;
+
+    /// `OMSetSampleMaskX` (part 3's P9): the pixels of each quad the title's
+    /// mask keeps reach the masked pixel shader's dword (`USER_PIXEL_MASK`) by
+    /// their sample 0 bits; a mask that keeps every pixel's sample 0, and a
+    /// list's reset, keep all four (draws then take the title's pipeline).
+    #[test]
+    fn the_sample_mask_reaches_the_masked_pixel_shader() {
+        let word = |s: &State| s.host_word(false, victory_shader::emit::USER_PIXEL_MASK, 0, 0, None);
+        let mut s = State::default();
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        // The fade's complementary pairs.
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b0110), 0b0110));
+        s.set_sample_mask(0xffff_0000_0000_ffff);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b1001), 0b1001));
+        s.set_sample_mask(0x0000_0000_0000_ffff);
+        assert_eq!(word(&s), 0b0001);
+        s.set_sample_mask(0);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0), 0));
+        // Every pixel's sample 0: no mask for the host.
+        s.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.set_sample_mask(u64::MAX);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.masked_bound = true;
+        s.reset(std::ptr::null());
+        assert_eq!((s.pixel_mask, word(&s), s.masked_bound), (None, 0xf, false));
     }
 }
 
