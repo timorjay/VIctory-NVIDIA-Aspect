@@ -213,6 +213,17 @@ fn cvt_saturate() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CVT_SATURATE").is_none_or(|v| v != "0"))
 }
 
+/// `v_div_fixup_f32` resolves its zero cases (0/y, x/inf) before a NaN quotient, as the ISA
+/// orders them; a NaN quotient there gave infinity where 0 belongs
+/// (`VICTORY_DIV_FIXUP_ZERO_FIRST=0`: as before). After DoubleGhosty/cool_fox 2b2b00fa and
+/// trustno1-coder/VIctory-NVIDIA feb90ade by way of voidopcode/vilocity 83bcc2a and
+/// another fork (GPL-3.0); part 3's P11. Read once; part of the shader
+/// cache's key.
+fn div_fixup_zero_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIV_FIXUP_ZERO_FIRST").is_none_or(|v| v != "0"))
+}
+
 thread_local! {
     /// A test's [`scalar_minmax_scc`], for its thread only.
     pub(super) static TEST_MINMAX_SCC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -9330,16 +9341,20 @@ impl<'a> Lower<'a> {
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
+                let zero_first = div_fixup_zero_first();
                 let make_inf = {
                     let t = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
-                    self.s.m.bin(c, Bin::Or, t, q_nan)
+                    if zero_first { t } else { self.s.m.bin(c, Bin::Or, t, q_nan) }
                 };
                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
-                let r = self.s.m.select(c, make_zero, sign, signed_q);
+                // With [`div_fixup_zero_first`] a NaN quotient gives infinity
+                // only where no zero case (0/y, x/inf) comes before it.
+                let r = if zero_first { self.s.m.select(c, q_nan, signed_inf, signed_q) } else { signed_q };
+                let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
                 let r = self.s.m.select(c, d_nan, d_qnan, r);

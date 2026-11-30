@@ -76,6 +76,29 @@ fn float_to_integer_conversions_saturate() {
     }
 }
 
+/// v_div_fixup_f32's zero cases (0/y, x/inf) come before a NaN quotient's infinity
+/// (cool_fox 2b2b00fa, VIctory-NVIDIA feb90ade, by way of vilocity 83bcc2a and another fork; GPL-3.0; part 3's P11).
+#[test]
+fn division_fixup_puts_zeros_before_a_nan_quotient() {
+    const NAN: u32 = 0x7FC0_0000;
+    const INF: u32 = 0x7F80_0000;
+    // (quotient, denominator, numerator) -> result
+    let cases = [
+        ([NAN, 0x4000_0000, 0, 0], 0),                             // 0 / 2
+        ([NAN, 0x4000_0000, 0x8000_0000, 0], 0x8000_0000),         // -0 / 2
+        ([NAN, INF, 0x4040_0000, 0], 0),                           // 3 / inf
+        ([NAN, 0, 0x3F80_0000, 0], INF),                           // 1 / 0
+        ([NAN, 0x4000_0000, 0x3F80_0000, 0], INF),                 // a NaN quotient otherwise: overflow
+        ([0x3F00_0000, 0x4000_0000, 0x3F80_0000, 0], 0x3F00_0000), // 1 / 2
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    let [w0, w1] = vop3(0x15f, 0, vgpr(1), vgpr(2), vgpr(3)); // v_div_fixup_f32 v0, v1, v2, v3
+    let shader = build_valu_cs(&[w0, w1]);
+    run_cases(&shader, &inputs, |backend, i, _, got| {
+        assert_eq!(got, cases[i].1, "{backend}, case {i}");
+    });
+}
+
 const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
     0x8000_0000
         | (op as u32 & 0x7F) << 23

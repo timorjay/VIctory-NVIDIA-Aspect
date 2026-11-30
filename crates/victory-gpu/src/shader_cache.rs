@@ -168,6 +168,7 @@ fn build() -> [u8; 32] {
             // division fix-up's zeros.
             "VICTORY_LSHL_ADD_SCC",
             "VICTORY_CVT_SATURATE",
+            "VICTORY_DIV_FIXUP_ZERO_FIRST",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
