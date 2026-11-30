@@ -8,6 +8,41 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## The submitting thread: heap hooks, lists' fronts and five more (2026-11-30)
+
+A played session of 65 minutes on this PC (RTX 5070, Ryzen 7 7700) put the frame's wall on the title's submitting
+thread, 87 % of it inside our `queue::execute`; 4.8 % of that thread waited for the heaps' records round. These are
+the submitting-thread ports of part 3's #14 and #21 and part 4's #5, each behind its own switch, all off. Branch
+`port-fronts-heap`; files `crates/victory-gpu/src/heap_hooks.rs` (new), `host/fronts.rs` (new), `descriptor.rs`,
+`descriptor/host.rs`, `watch.rs`, `inplace.rs`, `titlewrite.rs`, `land.rs`, `shadow.rs`, `host.rs`, `host/send.rs`,
+`host/card_rec.rs`, `crates/victory-loader/src/heap_sites.rs` (new, with `heap_sites/frame_users.rs`,
+`pool_users.rs`), `descriptor_sites.rs` (new), `crates/victory-hle/src/host.rs`, `lib.rs`, `apps/victory/src/run.rs`.
+Not built or run here (a measurement was running on the PC): build, run the tests and measure before taking.
+
+| Commit | Change | In-run A/B | Source |
+|---|---|---|---|
+| `5018b9f` | `VICTORY_HEAP_HOOKS=1`: 340 places of the title's stores into its view heap, its `memcpy`/`memmove`/`memset` and our own record writes go through our view of the heap's pages and note their slots; a round of the heaps' records reads only those slots, not every opened 64 KiB block (upstream: about 25 ms a frame of scan). A write no hook took faults on the guard, is traced to `heap-writers.tsv` and noted (`VICTORY_HEAP_HOOKS_STRICT=1` stops instead). A site whose bytes differ leaves the title alone | no (patched at load): launch A/B | trustno1-coder/VIctory-NVIDIA 2840358105 (derkoch1337) |
+| `f1f81f5` | `VICTORY_SETTLE_UNLOCKED=1`: with the relay, `settle_now` waits until what was in the line when called has landed, without the submission lock | yes | 101Leafy 3a943dad3d |
+| `80a80fc` | `VICTORY_LAND_WAIT_SPIN=1` (`VICTORY_LAND_WAIT_SPIN_US`, 500): `land::Pool::each`'s caller waits awake for the helpers' last calls before it sleeps (the half of upstream's `VICTORY_WAIT_SPIN=500` ours lacked; `VICTORY_WIDE_WAIT_SPIN` is the other half) | yes | upstream `land.rs` |
+| `cf62cae` | `VICTORY_SHAPE_NUMBERS=1`: each thread keeps the numbers of placed views' shapes it met; the shared table's lock and map are asked only for new shapes (at most 16,384 a thread) | yes | Leslie-d-a/VIctory-NVIDIA-HWRT 05054212 |
+| `27890dd` | `VICTORY_LIST_FRONTS=1`: a list's per-copy spans and folded touches found once at its close; a submission joins them instead of going through every step twice (`VICTORY_LIST_FRONTS_CHECK=1` compares both ways) | yes | ReZOnGithub/VIctory-lap 0ced255, via another fork |
+| `517fd4f` | `VICTORY_SEND_TAKE_BESIDE=1`: the CPU's copies of `send::take` (512 KiB and more) run on the kept threads and are waited for before the sync list closes (`VICTORY_SEND_TAKE_BESIDE_CHECK=1` compares) | yes | VIctory-lap 003e55a, via another fork |
+
+Tests: the landing spin's microseconds; the shape hasher and a thread's number against the table's; lists folded
+apart and joined against the whole submission (3,000 random submissions, lists named twice); copies beside done when
+joined or dropped.
+
+Not taken: `FRONTS_LEAN` (VIctory-lap 91ca3fd) is how `LIST_FRONTS` joins here already (copies through the one
+asking's `spans_at`; fronts let go of at the list's reset); `PORT_DESCRIPTORS` (renderer port #2) hooks the same six
+record stores to replace the same page scan, which `HEAP_HOOKS` does with 334 more; `COPY_SCOPED` is in the tree
+(`VICTORY_COPY_SCOPED`, on); `PORT_GUARD` (renderer port #6: the guards' lock shared by faults, claims by block) is
+a rewrite of `watch.rs`'s guard lock and fault path, which differ here (`FAULT_UNLOCKED`, `OPEN_DONE`, the title's
+stores put beside): left for a branch with a build at hand.
+
+To measure: `HEAP_HOOKS` by launch A/B (the "heap hooks ... per frame" line, `heap-writers.tsv`, the picture);
+the others with `VICTORY_AB=23,<switch>,...`, the frame line's preparing and submitting-thread figures, and for
+`LIST_FRONTS` and `SEND_TAKE_BESIDE` one run with their check switches first.
+
 ## On-screen overlay: the run's numbers at the top left (2026-11-30)
 
 The fps, ms a frame and draws were only in the window's caption, and whether host pipelines were still being made only

@@ -410,6 +410,23 @@ CPU-WORK-2's 16 switches for the title's threads (four a run): none helped; `GUA
 | Part 2 as a whole (`7ce7137` against `003098b`) | | | median -1.4 fps (-4.7 to 1.9), lowest 5 % +0.7 (0.4 to 1.0), p95 -3.8 ms |
 | Picture and correctness fixes (see CHANGES.md) | on | | |
 
+## 17. The submitting thread's ports (2026-11-30, branch `port-fronts-heap`)
+
+Part 3's #14 and #21 and part 4's #5, after section 11 of the plan put the wall on the title's submitting thread.
+All off; not measured yet.
+
+| Switch | Default | A/B | Source | What it does |
+|---|---|---|---|---|
+| `VICTORY_HEAP_HOOKS` (`_STRICT`) | off | no (load) | upstream 2840358105 | the title's stores into its view heap hooked: the heaps' round reads the slots written, not the opened blocks |
+| `VICTORY_SETTLE_UNLOCKED` | off | yes | 101Leafy 3a943dad3d | `settle_now` waits for what was in the line, without the submission lock |
+| `VICTORY_LAND_WAIT_SPIN` (`_US`, 500) | off | yes | upstream `land.rs` | the landing pools' caller spins before it sleeps |
+| `VICTORY_SHAPE_NUMBERS` | off | yes | HWRT 05054212 | placed views' shape numbers per thread |
+| `VICTORY_LIST_FRONTS` (`_CHECK`) | off | yes | VIctory-lap 0ced255, another fork | a list's refresh spans found at its close |
+| `VICTORY_SEND_TAKE_BESIDE` (`_CHECK`) | off | yes | VIctory-lap 003e55a, another fork | the take's CPU copies beside the sync list's recording |
+
+Already here under other names: `COPY_SCOPED`; `WAIT_SPIN`'s half for `crate::shadow` (`VICTORY_WIDE_WAIT_SPIN`);
+HWRT's `SHAPES_SEEN` (`VICTORY_SHAPES_LOCAL`) and `mirror_range`; `FRONTS_LEAN` (how `LIST_FRONTS` joins here).
+
 ## Not done, or partial
 
 - **Fourth round:**
@@ -450,5 +467,10 @@ CPU-WORK-2's 16 switches for the title's threads (four a run): none helped; `GUA
     writes and copies at their place also wait for passes reading other views of their pages. Its own hash
     passes are recorded one by one even with `VICTORY_CARD_INDIRECT`.
 - **`VICTORY_HEAP_WARM`:** ported from descriptions of El1xr's code; the pass could not fetch the source itself.
+- **`PORT_GUARD` (renderer port #6, another fork/VIctory-lap): not done.** It turns the guards' one lock into a lock
+  for readers with per-block claims over atomic block sets, and rewrites the fault, refresh-guard and publish paths;
+  ours differ there (`FAULT_UNLOCKED`, `OPEN_DONE`, `put_beside`). Its planning half is covered by `LIST_FRONTS`.
+- **`PORT_DESCRIPTORS` (renderer port #2): not done.** `HEAP_HOOKS` replaces the same page scan with the same six
+  record stores hooked, and 334 more.
 - **A single sparse mirror of title memory on the card (Xenia's model): not attempted.** It is a rewrite of the
   copy model, not a change behind a switch.
