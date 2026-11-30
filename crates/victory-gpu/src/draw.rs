@@ -3394,6 +3394,10 @@ impl State {
         DISPATCHED.add(1);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
+            // A hold of the reflections not after a dispatch of no groups:
+            // the program wrote nothing, and the hold would rewrite what its
+            // image held before (`crate::ambient::hold_follows`).
+            && (!role.holds_image() || crate::ambient::hold_follows(role, Some([x, y, z]), false))
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -3427,6 +3431,10 @@ impl State {
     /// depth are only bound to views of their kind (3bf9ad49).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        // The holds of the reflections: their image alone (`hold_views`).
+        if role.holds_image() {
+            return self.ambient_hold(list, p, role);
+        }
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3493,6 +3501,8 @@ impl State {
             Role::Air => AIR,
             Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
+            // (`ambient_hold`, above.)
+            Role::Reflect | Role::History => return false,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (upstream's
@@ -3662,7 +3672,7 @@ impl State {
                     }
                     plain
                 }),
-            Role::Radiance | Role::Air | Role::Alpha => None,
+            Role::Radiance | Role::Air | Role::Alpha | Role::Reflect | Role::History => None,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`,
@@ -3733,7 +3743,7 @@ impl State {
                     return false;
                 }
             },
-            Role::Radiance | Role::Air | Role::Alpha => None,
+            Role::Radiance | Role::Air | Role::Alpha | Role::Reflect | Role::History => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
@@ -5280,13 +5290,27 @@ impl State {
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`; the
         // title dispatches it indirectly; trustno1-coder/VIctory-NVIDIA
-        // 2db59d48), and the bound of the transparent surfaces' light
+        // 2db59d48), the bound of the transparent surfaces' light
         // (`Role::Alpha`: KyleS98/VIctory-Neo a6e85c6 follows its indirect
-        // dispatches too; direct ones are followed in `dispatch`).
+        // dispatches too; direct ones are followed in `dispatch`), and the
+        // holds of the reflections (`Role::Reflect`: the title dispatches
+        // the resolves indirectly; not after a count buffer, whose count
+        // the card reads and may be 0: `crate::ambient::hold_follows`) and
+        // of their history (`Role::History`: the title dispatches
+        // `CS_UpdateHistory` indirectly, and hooked on direct dispatches
+        // alone another fork's guard never ran, another fork).
         if kind == DISPATCH
-            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Alpha)) =
-                p.stages.first().and_then(|s| s.shader.ambient)
-            && (role == crate::ambient::Role::Alpha || crate::ambient::reflections())
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && match role {
+                crate::ambient::Role::Miss => crate::ambient::reflections(),
+                crate::ambient::Role::Alpha => true,
+                // (An execution of no records ran nothing: as a dispatch of
+                // no groups.)
+                crate::ambient::Role::Reflect | crate::ambient::Role::History => {
+                    crate::ambient::hold_follows(role, (max == 0).then_some([0; 3]), counter.is_some())
+                }
+                crate::ambient::Role::Resolve | crate::ambient::Role::Radiance | crate::ambient::Role::Air => false,
+            }
             && crate::ambient::on()
             && self.ambient(list, p, role)
         {
@@ -6084,3 +6108,6 @@ mod hot_tests {
         assert_eq!(next_look_at(false, u8::MAX, painted), (Some(every), u8::MAX));
     }
 }
+
+// The image a hold of the reflections acts on (`crate::ambient` `hold`).
+mod hold_views;
