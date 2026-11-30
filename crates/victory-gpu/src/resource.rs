@@ -4290,10 +4290,24 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
-        return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    // An R32_FLOAT texture at a 64 KiB boundary in `SW_64KB_R_X` (the
+    // ocean's height map, which the title's CPU reads back: without this,
+    // "a texture copied back could not be tiled" once a run and the CPU
+    // read stale waves) is addressed with the console's pipes and packers.
+    // From DoubleGhosty/cool_fox d9f3ea6f8 by way of foxhound PR 71; part
+    // 4's P4.
+    const R32_FLOAT: u32 = 41;
+    if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
+        use victory_formats::texture::RenderPipeConfig;
+        let pipes = match crate::console::current() {
+            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+        };
+        plane.layout.configure_render_xor(pipes);
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -4773,6 +4787,34 @@ mod tests {
         creation_nodes: 0,
         visible_nodes: 0,
     };
+
+    /// The ocean's height map layout is addressed where the title reads it
+    /// back: `SW_4KB_S` always, `SW_64KB_R_X` only at a 64 KiB boundary,
+    /// `SW_64KB_S_X` not (no other XOR mode has addresses yet). From
+    /// foxhound PR 71 (part 4's P4).
+    #[cfg(windows)]
+    #[test]
+    fn the_ocean_height_map_layout_is_addressed_at_a_64_kib_boundary() {
+        for (swizzle, bias, addressable) in [(0x105, 0, true), (0x11b, 0, true), (0x11b, 256, false), (0x119, 0, false)] {
+            let desc = ResourceDesc {
+                layout: swizzle,
+                flags: 4,
+                ..texture(256, 256, 41, 1)
+            };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536 + bias];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536) + bias;
+            let null = std::ptr::null();
+            let mut r = null;
+            assert_eq!(
+                create_at_address(null, at as u64, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut r),
+                S_OK
+            );
+            let destination = title_texture(r).map(|(layout, base, extent)| (layout.addressable(), base, extent));
+            assert_eq!(destination, Some((addressable, at, bytes)), "layout {swizzle:#x}, {bias} bytes off");
+            resource_release(r);
+        }
+    }
 
     /// The terrain's page table (unordered access alone, 175 KiB with its
     /// levels) is made with its view; a target, a depth texture, a texture
