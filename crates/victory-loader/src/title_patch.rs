@@ -10,7 +10,7 @@
 //! needs code of its own gets it in memory within a `jmp rel32` of the place
 //! ([`stub_near`]), and only whole instructions of the title, compared, are replaced.
 //!
-//! The patches: [`crate::submit_merge`], [`crate::stream_limits`].
+//! The patches: [`crate::submit_merge`], [`crate::stream_limits`], [`crate::stream_pump`].
 
 /// What became of a patch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +134,10 @@ pub(crate) fn log(switch: &str, what: &str, site: usize, done: Patched) {
 /// What the title's patches may call of ours (victory-hle's), each `None` unless its switch
 /// asks for it.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Callbacks {}
+pub struct Callbacks {
+    /// The texture level pump's (`title_pump` in victory-hle).
+    pub pump: crate::stream_pump::Asked,
+}
 
 /// Reads every patch's switch and applies those asked for, saying what was done.
 ///
@@ -143,9 +146,9 @@ pub struct Callbacks {}
 /// callbacks do not unwind.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, callbacks: Callbacks) {
-    let _ = callbacks;
     // SAFETY (each): as the caller says.
     unsafe {
+        crate::stream_pump::apply_asked(base, size, callbacks.pump);
         crate::submit_merge::apply_asked(base, size);
         crate::stream_limits::apply_asked(base, size);
     }
