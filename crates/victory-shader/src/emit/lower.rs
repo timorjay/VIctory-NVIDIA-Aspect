@@ -8999,13 +8999,26 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
+                let mut acc = match self.floats.get(&acc) {
                     Some(&x) => x,
                     None => {
                         let x = self.i32_of(acc)?;
                         self.as_float(x)
                     }
                 };
+                // In the VOP3 encoding the accumulator (the destination
+                // register) is source 2 and takes its modifiers: abs[2]
+                // (|acc|), then neg[2] (-acc), as `fsrc` applies them to the
+                // other two. They were left out, so `-acc` or `|acc|` added
+                // `acc` (TaynanGT, upstream #3158; rows
+                // measured on RDNA2 by the AnyPS5 project).
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let z = self.s.m.f32(0x8000_0000);
+                    acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                }
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
@@ -13892,6 +13905,11 @@ mod tests {
     /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
     /// descriptor table, so the vector instructions in `body` have an effect.
     fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
+        lowered_valu(body).map(|_| ())
+    }
+
+    /// [`lowers_valu`], with what it lowered to.
+    fn lowered_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -13924,7 +13942,34 @@ mod tests {
             vec![constants, root(RootType::Table, 4, 1)],
             vec![buffer],
         )
-        .map(|_| ())
+    }
+
+    /// `v_fmac_f32` in the VOP3 encoding applies abs[2] and neg[2] to its
+    /// accumulator (TaynanGT): with either modifier the
+    /// program lowers to something other than the plain multiply-add, and
+    /// the two differ from each other (before, both were left out).
+    #[test]
+    fn v_fmac_f32_takes_the_accumulator_modifiers() {
+        let fmac = |abs: u32, neg: u32| {
+            let body = [
+                0x7E0A_0303, // v_mov_b32 v5, v3
+                // v_fmac_f32 v5, v1, v2 (VOP3; the modifiers' bit 2 is the accumulator's)
+                0xD52B_0005 | abs << 8,
+                0x101 | 0x102 << 9 | neg << 29,
+                0x7E00_0305, // v_mov_b32 v0, v5
+            ];
+            lowered_valu(&body).unwrap().dxil
+        };
+        let plain = fmac(0, 0);
+        let (abs, neg, both) = (fmac(4, 0), fmac(0, 4), fmac(4, 4));
+        assert_ne!(abs, plain, "abs[2]");
+        assert_ne!(neg, plain, "neg[2]");
+        assert_ne!(abs, neg);
+        assert_ne!(both, abs);
+        assert_ne!(both, neg);
+        // A modifier on a multiplicand is no accumulator's.
+        assert_ne!(fmac(1, 0), abs);
+        assert_ne!(fmac(0, 1), neg);
     }
 
     #[test]
