@@ -51,22 +51,59 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
-    /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    /// What to do when it has run, or failed.
+    then: Mutex<Then>,
+}
+
+/// What a [`Job`] calls: on its way, what to call when its copy has run
+/// and when it failed; it ran; it failed ([`requeue`]).
+enum Then {
+    Pending { ran: Vec<Box<dyn FnOnce() + Send>>, failed: Vec<Box<dyn FnOnce() + Send>> },
+    Ran,
+    Failed,
 }
 
 impl Job {
-    /// Calls `f` when the copy has run: now if it has.
+    /// Calls `f` when the copy has run: now if it has, never if it failed.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
-        match then.as_mut() {
-            Some(then) => then.push(Box::new(f)),
-            None => {
+        match &mut *then {
+            Then::Pending { ran, .. } => ran.push(Box::new(f)),
+            Then::Ran => {
+                drop(then);
+                f();
+            }
+            Then::Failed => {}
+        }
+    }
+
+    /// Calls `f` if the upload failed or found nothing to upload
+    /// ([`requeue`]): now if it did, never if it ran. The slots that wait
+    /// for it are made due again by it, instead of showing the neutral
+    /// texture until something else brings them back.
+    pub(crate) fn on_fail(&self, f: impl FnOnce() + Send + 'static) {
+        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *then {
+            Then::Pending { failed, .. } => failed.push(Box::new(f)),
+            Then::Ran => {}
+            Then::Failed => {
                 drop(then);
                 f();
             }
         }
     }
+}
+
+/// Whether an upload that failed here, or found nothing of the texture
+/// detiled, is left to the lists and its slots made due again
+/// (`VICTORY_AHEAD_REQUEUE`, on unless `0`; from crossducking/RAZDA4A-XEN
+/// 75333d7b, its failure handling of these uploads). Before, a copy that
+/// did not run, a job without staging memory and one whose staging buffer
+/// was never detiled into were all marked as run: the texture's slots were
+/// shown with what the host copy held (nothing of the title's), and no
+/// list uploaded it, as it was taken for there. Only those faults change.
+pub(crate) fn requeue() -> bool {
+    crate::toggled!("VICTORY_AHEAD_REQUEUE")
 }
 
 /// What a texture asked for here gets.
@@ -83,8 +120,9 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
-/// copy had run, the longest; askings turned down; waits of lists.
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// copy had run, the longest; askings turned down; waits of lists; uploads
+/// that failed or found nothing detiled, left to the lists ([`requeue`]).
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
@@ -130,7 +168,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Then::Pending { ran: Vec::new(), failed: Vec::new() }) });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -227,24 +265,41 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            let recorded = match self.copy(&jobs, value) {
+                Ok(recorded) => recorded,
+                Err(e) => {
+                    tracing::warn!(error = %e, "uploads ahead did not run");
+                    vec![false; jobs.len()]
+                }
+            };
+            if !requeue() {
+                finish(jobs);
+                continue;
             }
-            finish(jobs);
+            let (ran, failed): (Vec<_>, Vec<_>) = jobs.into_iter().zip(recorded).partition(|(_, recorded)| *recorded);
+            if !failed.is_empty() {
+                fail(failed.into_iter().map(|(job, _)| job).collect());
+            }
+            if !ran.is_empty() {
+                finish(ran.into_iter().map(|(job, _)| job).collect());
+            }
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+    /// Records and runs the jobs' copies: for each, whether its copy was
+    /// recorded ([`Job::record`]).
+    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<Vec<bool>> {
         for job in jobs {
             job.staging.refresh();
         }
+        let mut recorded = Vec::with_capacity(jobs.len());
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
             for job in jobs {
-                job.record(&self.list);
+                recorded.push(job.record(&self.list));
             }
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
@@ -252,18 +307,26 @@ impl Worker {
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
         }
-        Ok(())
+        Ok(recorded)
     }
 }
 
 impl Job {
+    /// Records the copy of the job's staging buffer into its host copy;
+    /// whether it did. Not without staging memory, nor ([`requeue`]) when
+    /// nothing of the texture was ever detiled into it: its bytes would
+    /// not be the title's.
+    ///
     /// # Safety
     /// `list` is an open copy list, and the job lives until it has run.
-    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) -> bool {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        if requeue() && s.fills.load(Relaxed) == 0 {
+            return false;
+        }
         // (The job holds the staging, so its memory stays till the copies ran.)
         let Some(room) = s.room() else {
-            return;
+            return false;
         };
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -282,6 +345,38 @@ impl Job {
             };
             // SAFETY: the caller's.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        true
+    }
+}
+
+/// The jobs' uploads failed, or had nothing to upload ([`requeue`]): their
+/// textures are left to the lists (taken here no more, and not taken for
+/// there), lists that wait for them go on, and what waits for them to
+/// fail is called: their slots are made due again
+/// (`crate::descriptor::host`'s `AHEAD_REQUEUE`).
+fn fail(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.copy.ahead.store(LISTED, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        LANDED.notify_all();
+    }
+    for job in &jobs {
+        let n = STATS[6].fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::info!(
+                "textures to be uploaded ahead of the lists whose upload failed or found nothing detiled, since the start: {n}; left to the lists, their slots due again (VICTORY_AHEAD_REQUEUE)"
+            );
+        }
+        let then = std::mem::replace(&mut *job.then.lock().unwrap_or_else(|e| e.into_inner()), Then::Failed);
+        if let Then::Pending { failed, .. } = then {
+            for f in failed {
+                f();
+            }
         }
     }
 }
@@ -308,17 +403,20 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
             tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists, {} failed or found nothing detiled (VICTORY_AHEAD_REQUEUE)",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
+                STATS[5].load(Relaxed),
+                STATS[6].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
-            f();
+        let then = std::mem::replace(&mut *job.then.lock().unwrap_or_else(|e| e.into_inner()), Then::Ran);
+        if let Then::Pending { ran, .. } = then {
+            for f in ran {
+                f();
+            }
         }
     }
     crate::descriptor::host::flip_now();
@@ -417,5 +515,44 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    /// An upload that failed ([`fail`]) calls what waits for it to fail,
+    /// now or when asked later, and never what waits for it to run; its
+    /// texture is the lists' from then on, and not taken for there.
+    #[test]
+    fn a_failed_upload_is_left_to_the_lists() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() {
+            return;
+        }
+        // 128x128 BC7, eight levels (a size the test above does not use).
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let (ran, failed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (ran_early, failed_early) = (ran.clone(), failed.clone());
+        job.then(move || ran_early.store(true, Relaxed));
+        job.on_fail(move || failed_early.store(true, Relaxed));
+        fail(vec![job.clone()]);
+        assert!(failed.load(Relaxed) && !ran.load(Relaxed));
+        let (ran_late, failed_late) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (ran_flag, failed_flag) = (ran_late.clone(), failed_late.clone());
+        job.then(move || ran_flag.store(true, Relaxed));
+        job.on_fail(move || failed_flag.store(true, Relaxed));
+        assert!(failed_late.load(Relaxed) && !ran_late.load(Relaxed));
+        assert!(!there(texture));
+        assert_eq!(copy.ahead.load(Relaxed), LISTED);
+        assert!(!job.staging.uploaded.load(Relaxed));
+        assert!(claim(texture, 0, u64::MAX).is_none(), "the lists' now");
     }
 }
