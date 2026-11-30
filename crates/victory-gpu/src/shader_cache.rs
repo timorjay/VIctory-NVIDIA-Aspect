@@ -152,6 +152,8 @@ fn build() -> [u8; 32] {
             // voidopcode/vilocity 767369a (another fork): image stores
             // keep their infinities under the NaN scrub.
             "VICTORY_NAN_SCRUB_STORE_INF",
+            // tshadofr/Leila patches 0011 and 0013: colours held to the console's HDR range.
+            "VICTORY_HDR_CLAMP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

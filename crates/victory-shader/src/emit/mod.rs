@@ -1747,15 +1747,12 @@ mod tests {
         assert!(lower(unmarked).is_err());
     }
 
-    /// With `VICTORY_NAN_SCRUB` on, the floats an image store writes keep an
-    /// infinity and only NaN becomes 0 (`VICTORY_NAN_SCRUB_STORE_INF`, on by
-    /// default; voidopcode/vilocity 767369a): the water's volumetrics store
-    /// one for "no surface along this ray". Off, they are scrubbed as a
-    /// colour is, as before. The colour the program exports is scrubbed as
-    /// before either way, and with the scrub off nothing changes. dxil.dll,
-    /// where there is one, takes each.
-    #[test]
-    fn image_stores_keep_their_infinities_under_the_nan_scrub() {
+    /// A pixel program that stores four floats to an image (the first made
+    /// by an addition, the rest loaded) and exports the first as its colour,
+    /// lowered with the NaN scrub in `mode`, `VICTORY_NAN_SCRUB_STORE_INF` as
+    /// `keep` and `VICTORY_HDR_CLAMP` as `clamp`. dxil.dll, where there is
+    /// one, takes it.
+    fn store_and_export(mode: u8, keep: bool, clamp: bool) -> lower::Lowered {
         let words = [
             0xBE82_0300u32, // s_mov_b32 s2, s0
             0xBE83_0380,    // s_mov_b32 s3, 0
@@ -1818,35 +1815,47 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
+        let before = (
+            lower::TEST_NAN_SCRUB.replace(Some(mode)),
+            lower::TEST_NAN_SCRUB_STORE_INF.replace(Some(keep)),
+            lower::TEST_HDR_CLAMP.replace(Some(clamp)),
+        );
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![target],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        lower::TEST_NAN_SCRUB.set(before.0);
+        lower::TEST_NAN_SCRUB_STORE_INF.set(before.1);
+        lower::TEST_HDR_CLAMP.set(before.2);
+        let what = format!("mode {mode}, keep {keep}, clamp {clamp}");
+        let l = l.unwrap_or_else(|e| panic!("{what}: {e}"));
         #[cfg(windows)]
-        let mut validator = super::validator::Validator::load(
+        if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
-        )
-        .ok();
-        let mut translate = |mode: u8, keep: bool| {
-            let before = (
-                lower::TEST_NAN_SCRUB.replace(Some(mode)),
-                lower::TEST_NAN_SCRUB_STORE_INF.replace(Some(keep)),
-            );
-            let l = lower::lower(&lower::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: vec![],
-                outputs: vec![target.clone()],
-                prims: vec![],
-                mesh_stride: 0,
-            });
-            lower::TEST_NAN_SCRUB.set(before.0);
-            lower::TEST_NAN_SCRUB_STORE_INF.set(before.1);
-            let l = l.unwrap_or_else(|e| panic!("mode {mode}, keep {keep}: {e}"));
-            #[cfg(windows)]
-            if let Some(v) = validator.as_mut() {
-                v.validate(&mut l.dxil.clone())
-                    .unwrap_or_else(|e| panic!("mode {mode}, keep {keep}: {e}"));
-            }
+        ) {
+            v.validate(&mut l.dxil.clone())
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        l
+    }
+
+    /// With `VICTORY_NAN_SCRUB` on, the floats an image store writes keep an
+    /// infinity and only NaN becomes 0 (`VICTORY_NAN_SCRUB_STORE_INF`, on by
+    /// default; voidopcode/vilocity 767369a): the water's volumetrics store
+    /// one for "no surface along this ray". Off, they are scrubbed as a
+    /// colour is, as before. The colour the program exports is scrubbed as
+    /// before either way, and with the scrub off nothing changes.
+    #[test]
+    fn image_stores_keep_their_infinities_under_the_nan_scrub() {
+        let translate = |mode, keep| {
+            let l = store_and_export(mode, keep, false);
             (l.stores_keeping_infinity, l.dxil)
         };
         // Every channel the store writes (mode 2: those a float operation made).
@@ -1861,6 +1870,22 @@ mod tests {
         let (_, off) = translate(0, false);
         assert_eq!(n, 0);
         assert_eq!(on, off, "no scrub: nothing changes");
+    }
+
+    /// The colour a pixel program writes is held to [-65024, 65024]
+    /// (`VICTORY_HDR_CLAMP`, on by default; tshadofr/Leila 0011, 0013), after
+    /// the NaN scrub in every mode and without it, and only the colour: the
+    /// image store is as it was. Off, the program is as before.
+    #[test]
+    fn colours_are_held_to_the_hdr_range() {
+        for mode in 0..=3 {
+            let on = store_and_export(mode, true, true);
+            let off = store_and_export(mode, true, false);
+            // The export writes v2 to each of its four channels.
+            assert_eq!((on.colours_held, off.colours_held), (4, 0), "mode {mode}");
+            assert_eq!(on.stores_keeping_infinity, off.stores_keeping_infinity, "mode {mode}");
+            assert_ne!(on.dxil, off.dxil, "mode {mode}");
+        }
     }
 
     #[test]

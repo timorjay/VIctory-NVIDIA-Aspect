@@ -99,6 +99,9 @@ pub(crate) struct Lowered {
     /// Image store channels scrubbed with their infinity kept ([`Lower::scrub_nan_stored`]).
     #[cfg(test)]
     pub stores_keeping_infinity: u32,
+    /// Colour channels held to the HDR range ([`Lower::clamp_hdr`]).
+    #[cfg(test)]
+    pub colours_held: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -154,7 +157,27 @@ fn nan_scrub_mode() -> u8 {
     })
 }
 
+/// Whether the float colours a pixel program writes are held to what every HDR format of the
+/// console can hold, [-65024, 65024] (`Lower::clamp_hdr`). On by default; `VICTORY_HDR_CLAMP=0`:
+/// written as they are, as before. Read once; part of the translation, so the shader cache keys
+/// on it (`victory-gpu`'s does). A test's own with `TEST_HDR_CLAMP`.
+/// After tshadofr/Leila (patches 0011 and 0013).
+fn hdr_clamp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HDR_CLAMP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// The largest value [`hdr_clamp`] lets a colour be: R11G11B10_FLOAT's largest, the smallest
+/// maximum of the console's HDR formats (R9G9B9E5 ends at 65408, a 16-bit float at 65504).
+const HDR_MAX: f32 = 65024.0;
+
 thread_local! {
+    /// A test's [`hdr_clamp`], for its thread only.
+    pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's [`nan_scrub_mode`], for its thread only.
     pub(super) static TEST_NAN_SCRUB: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     /// A test's [`nan_scrub_stores_keep_infinity`], for its thread only.
@@ -487,6 +510,9 @@ struct Lower<'a> {
     /// Image store channels [`Self::scrub_nan_stored`] scrubbed keeping an infinity.
     #[cfg(test)]
     stores_keeping_infinity: u32,
+    /// Colour channels [`Self::clamp_hdr`] held.
+    #[cfg(test)]
+    colours_held: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -2267,6 +2293,8 @@ impl<'a> Lower<'a> {
             meetings_looped: 0,
             #[cfg(test)]
             stores_keeping_infinity: 0,
+            #[cfg(test)]
+            colours_held: 0,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -3069,6 +3097,8 @@ impl<'a> Lower<'a> {
             aborts: self.abort.is_some(),
             #[cfg(test)]
             stores_keeping_infinity: self.stores_keeping_infinity,
+            #[cfg(test)]
+            colours_held: self.colours_held,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -13106,6 +13136,46 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, bad, zero, f)
     }
 
+    /// A float colour a pixel program writes: [`Self::scrub_nan`] first
+    /// (with `VICTORY_NAN_SCRUB`: NaN 0, an infinity 0 or ±64512 by its
+    /// mode), then [`Self::clamp_hdr`]. In that order the scrub's rules
+    /// stand as they were and the clamp holds what is left: without the
+    /// scrub an infinity becomes ±65024 and a NaN is written as it is.
+    fn colour_out(&mut self, f: V) -> V {
+        let f = self.scrub_nan(f);
+        self.clamp_hdr(f)
+    }
+
+    /// A colour a pixel program writes, held to [-65024, 65024]
+    /// ([`hdr_clamp`]). The title renders light into R9G9B9E5 targets,
+    /// which clamp at 65408 on the console; the host has no such target and
+    /// gives it a 16-bit float one, where a value past 65504 is stored as
+    /// infinity, and the title's tonemap makes black of an infinity: a black
+    /// sun, black glitter on water, black bright sky. A NaN is written as it
+    /// is (Leila's first version held it at the top, and where the title
+    /// averages a pass for its exposure every cutscene went black); with the
+    /// scrub on there is none left here ([`Self::colour_out`]).
+    // shortcut: the target's format is not known to the translation, so every
+    // float colour is held, a 32-bit float target's too (one holding a
+    // distance past 65024 would be cut).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        #[cfg(test)]
+        {
+            self.colours_held += 1;
+        }
+        let c = self.cur;
+        let least = self.s.m.f32((-HDR_MAX).to_bits());
+        let most = self.s.m.f32(HDR_MAX.to_bits());
+        let held = self.binary(35, f, least); // FMax
+        let held = self.binary(36, held, most); // FMin
+        // (FMax and FMin give the other operand for a NaN.)
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, f, held)
+    }
+
     /// [`Self::scrub_nan`] of a float an image store writes: NaN is 0, an
     /// infinity stays one, as on the console ([`nan_scrub_stores_keep_infinity`];
     /// off: as a colour, with every mode's infinity rule).
@@ -13308,7 +13378,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
-        // LOCAL: a colour a pixel shader writes (`VICTORY_NAN_SCRUB`).
+        // LOCAL: a colour a pixel shader writes (`VICTORY_NAN_SCRUB`,
+        // `VICTORY_HDR_CLAMP`: `colour_out`).
         let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
@@ -13330,7 +13401,7 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                    (".f32", if colour { self.colour_out(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13339,8 +13410,9 @@ impl<'a> Lower<'a> {
                     };
                     // LOCAL: `VICTORY_NAN_SCRUB=1`: a colour a pixel shader
                     // writes is 0 where it is NaN, so one bad value does not
-                    // spread through the title's blur and temporal passes.
-                    let f = if colour { self.scrub_nan(f) } else { f };
+                    // spread through the title's blur and temporal passes;
+                    // then held to the console's HDR range (`colour_out`).
+                    let f = if colour { self.colour_out(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),
