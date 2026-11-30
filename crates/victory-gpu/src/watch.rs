@@ -7604,9 +7604,14 @@ mod tests {
         assert_eq!(guard(real, real + SIZE), none);
         assert_eq!(guard(soft, soft + SIZE), none);
         // Something touched it: the runtime tells, then maps it read-write.
-        // Both views count as written, whatever was written.
-        title_memory_making_real(soft, SIZE, &[real, real + BLOCK]);
-        assert!(unsettled(soft / BLOCK, soft / BLOCK + 2) && !published(soft, soft + SIZE));
+        // Both views count as written, whatever was written. (The guards'
+        // lock held: another test's thread that took it in between would
+        // settle the blocks before they are looked at.)
+        {
+            let _g = guards();
+            title_memory_making_real(soft, SIZE, &[real, real + BLOCK]);
+            assert!(unsettled(soft / BLOCK, soft / BLOCK + 2) && !published(soft, soft + SIZE));
+        }
         // SAFETY: the placeholder takes a view of the section.
         let view = unsafe {
             MapViewOfFile3(section, GetCurrentProcess(), soft as *const _, 0, SIZE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0)
