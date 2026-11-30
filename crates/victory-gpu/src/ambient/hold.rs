@@ -293,9 +293,10 @@ fn follows(role: Role, way: Way) -> bool {
     }
 }
 
-/// Whether the hold of `role` follows a dispatch of `groups` (a direct one)
-/// or an indirect one (`None`) with a count buffer or not (`counted`). The
-/// first of each way a role comes is said once, while its hold is on.
+/// Whether the hold of `role` follows a dispatch of `groups` (a direct one;
+/// an indirect one of no records is given as one of no groups) or an
+/// indirect one (`None`) with a count buffer or not (`counted`). The first
+/// of each way a role comes is said once, while its hold is on.
 pub(crate) fn hold_follows(role: Role, groups: Option<[u32; 3]>, counted: bool) -> bool {
     let way = way(groups, counted);
     let follows = follows(role, way);

@@ -5304,8 +5304,10 @@ impl State {
             && match role {
                 crate::ambient::Role::Miss => crate::ambient::reflections(),
                 crate::ambient::Role::Alpha => true,
+                // (An execution of no records ran nothing: as a dispatch of
+                // no groups.)
                 crate::ambient::Role::Reflect | crate::ambient::Role::History => {
-                    crate::ambient::hold_follows(role, None, counter.is_some())
+                    crate::ambient::hold_follows(role, (max == 0).then_some([0; 3]), counter.is_some())
                 }
                 crate::ambient::Role::Resolve | crate::ambient::Role::Radiance | crate::ambient::Role::Air => false,
             }
