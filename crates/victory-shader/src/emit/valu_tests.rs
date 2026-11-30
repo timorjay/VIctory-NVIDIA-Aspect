@@ -48,6 +48,34 @@ fn scalar_shift_adds_set_scc_to_their_carry() {
     }
 }
 
+/// Float-to-integer conversions as RDNA 2 makes them, NaN to 0 and past the range its end:
+/// the operand is clamped before the DXIL conversion, which is undefined out of range
+/// (ReVIctory a892756 by way of vilocity eaa934e and another fork, GPL-3.0; part 3's P11).
+#[test]
+fn float_to_integer_conversions_saturate() {
+    const INF: u32 = 0x7F80_0000;
+    const NEG_INF: u32 = 0xFF80_0000;
+    const NAN: u32 = 0x7FC0_0000;
+    const TWO_31: u32 = 0x4F00_0000; // 2^31
+    const THREE_E9: u32 = 0x4F32_D05E; // 3,000,000,000 exactly
+    const FIVE_E9: u32 = 0x4F95_02F9; // 5,000,000,000 exactly
+    const MINUS_1_5: u32 = 0xBFC0_0000;
+    let inputs = [INF, NEG_INF, NAN, TWO_31, THREE_E9, FIVE_E9, MINUS_1_5].map(|f| [f, 0, 0, 0]);
+    // v_cvt_u32_f32, v_cvt_i32_f32, v_cvt_rpi_i32_f32, v_cvt_flr_i32_f32, by input.
+    let want: [[u32; 7]; 4] = [
+        [u32::MAX, 0, 0, 0x8000_0000, 3_000_000_000, u32::MAX, 0],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-1i32) as u32],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-1i32) as u32],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-2i32) as u32],
+    ];
+    for (row, opcode) in [0x07u16, 0x08, 0x0c, 0x0d].into_iter().enumerate() {
+        let shader = build_valu_cs(&[vop1(opcode, 0, vgpr(1))]);
+        run_cases(&shader, &inputs, |backend, i, input, got| {
+            assert_eq!(got, want[row][i], "{backend}, opcode {opcode:#x}, input {:#x}", input[0]);
+        });
+    }
+}
+
 const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
     0x8000_0000
         | (op as u32 & 0x7F) << 23

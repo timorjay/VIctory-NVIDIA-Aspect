@@ -167,6 +167,7 @@ fn build() -> [u8; 32] {
             // another fork (part 3's P11): shift-adds' SCC, saturating conversions, the
             // division fix-up's zeros.
             "VICTORY_LSHL_ADD_SCC",
+            "VICTORY_CVT_SATURATE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
