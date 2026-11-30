@@ -2422,7 +2422,8 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// memory in use by this process is under nine tenths of the budget the system
 /// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
 /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// which ended runs 20 and 24. With [`room_real`], none either while the
+/// card's memory in use is within 256 MB of the budget ([`room_rule`]).
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2448,11 +2449,95 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            let blocks_free = crate::pool::texture_room();
+            let kept = crate::shadow::card_room_kept() + targets_room_kept();
+            let credited = room_rule(budget, used, blocks_free, kept, room_percent(), false);
+            if credited && real_refuses(budget, used) {
+                let n = ROOM_REAL_SEEN.fetch_add(1, Relaxed) + 1;
+                let real = room_real();
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = blocks_free >> 20,
+                        refused = real,
+                        "room for new textures by what lies free in texture blocks alone, the card's memory in use within \
+                         256 MB of its budget (VICTORY_ROOM_REAL=1 says no room then)"
+                    );
+                }
+                if real {
+                    return false;
+                }
+            }
+            credited
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// [`room`]'s rule past the floor: what the system counts in use of the
+/// card's `budget` (`used`), less what lies free in our texture blocks
+/// (`blocks_free`), with what is kept for others (`kept`), under `percent`
+/// of the budget; with `real` ([`room_real`]) not while `used` is within
+/// [`REAL_MARGIN`] of the budget either ([`real_refuses`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn room_rule(budget: u64, used: u64, blocks_free: u64, kept: u64, percent: u64, real: bool) -> bool {
+    let credited = used.saturating_sub(blocks_free) + kept < budget / 100 * percent;
+    credited && !(real && real_refuses(budget, used))
+}
+
+/// Whether the card's memory in use as the system counts it (`used`) is
+/// within [`REAL_MARGIN`] of its `budget` (or past it).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn real_refuses(budget: u64, used: u64) -> bool {
+    used.saturating_add(REAL_MARGIN) > budget
+}
+
+/// How near its budget the card's memory in use may come before
+/// [`room_real`] says there is no room for new textures.
+const REAL_MARGIN: u64 = 256 << 20;
+
+/// Since the start: askings of [`room`] that found room by the free space
+/// in texture blocks alone, with the card's memory in use within
+/// [`REAL_MARGIN`] of its budget (whether [`room_real`] refused them or not).
+#[cfg(windows)]
+static ROOM_REAL_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_ROOM_REAL=1` (off by default; also by `VICTORY_AB`): no room for
+/// new host copies of textures ([`room`]) while the card's memory in use as
+/// the system counts it is within 256 MB of its budget, whatever lies free
+/// inside our texture blocks.
+///
+/// [`room`] takes the blocks' free part (`crate::pool::texture_room`) off
+/// what is in use: a texture that fits a hole takes no more of the card. But
+/// a hole gives nothing back to the system's count: a block goes back only
+/// once empty (upstream trustno1-coder/VIctory-NVIDIA issue #3680), so with
+/// the blocks spread thin the card can stand at its budget and still say
+/// "room". A played session on an RTX 5070 (12 GB, 2026-11-30): 10.6 GB
+/// in use as the median, 11.3 GB at the peak, a budget of about 11.1 GB,
+/// 1,765 MB free in texture blocks with "room for new textures: yes" at
+/// 10,686 MB of 11,174.
+///
+/// Ported from readmet3xt-lab/foxhound 4349ab56 (readmet3xt-lab, FoxHound
+/// v0.8; `VICTORY_ROOM_REAL`, on there since 2026-11-29 for its issues #27
+/// and #29: device hangs and "out of VRAM" with the card at 99-100 % of its
+/// budget and "room" still said; frame times unchanged on an RTX 4070
+/// SUPER of 12 GB; whether it ends the hangs was not known there).
+///
+/// Off here: it can take texture detail away that the budget does not. A new
+/// texture that fits a hole in a block raises neither the system's count nor
+/// ours, yet within the margin it is refused all the same; while no room is
+/// said, textures picked by index wait or are made from their small levels
+/// (`crate::draw`'s `make_small_for`, which cuts them from the blocks' holes
+/// first), the low-detail models this tree already shows at its line. And the
+/// sweep that would make room weighs the use with the blocks' free part taken
+/// off (`let_go_idle`, unless `VICTORY_ROOM_BY_BLOCKS`): it can stand under
+/// its line while this refuses, and the holes stay empty. To be measured
+/// against a run without it, with `VICTORY_ROOM_BY_BLOCKS=1` beside it.
+#[cfg(windows)]
+fn room_real() -> bool {
+    crate::asked!("VICTORY_ROOM_REAL")
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -4730,6 +4815,33 @@ mod tests {
         let top = (1u64 << 31) - 3;
         assert!(seen_since(stamp(top + 5), top, top + 10));
         assert!(!seen_since(stamp(top - 1), top, top + 10));
+    }
+
+    /// `VICTORY_ROOM_REAL`: the blocks' free part still counts as room, but
+    /// not within 256 MB of the budget; off, the rule is as before. The
+    /// numbers of the RTX 5070 session (2026-11-30).
+    #[test]
+    fn real_room_is_none_within_256_mb_of_the_budget() {
+        const MB: u64 = 1 << 20;
+        let budget = 11_174 * MB;
+        // The line once seen: 10,686 MB in use, 1,765 free in blocks, room
+        // either way (488 MB short of the budget).
+        assert!(room_rule(budget, 10_686 * MB, 1_765 * MB, 300 * MB, 90, false));
+        assert!(room_rule(budget, 10_686 * MB, 1_765 * MB, 300 * MB, 90, true));
+        // At the peak, 11.3 GB: room only by the blocks' free part, and none
+        // with the switch.
+        assert!(room_rule(budget, 11_300 * MB, 1_765 * MB, 300 * MB, 90, false));
+        assert!(!room_rule(budget, 11_300 * MB, 1_765 * MB, 300 * MB, 90, true));
+        // The margin's edge: 256 MB short of the budget is room, a byte past it
+        // is not.
+        assert!(room_rule(budget, budget - 256 * MB, 2_000 * MB, 0, 90, true));
+        assert!(!room_rule(budget, budget - 256 * MB + 1, 2_000 * MB, 0, 90, true));
+        // Never room the old rule does not give.
+        assert!(!room_rule(budget, 10_686 * MB, 0, 300 * MB, 90, false));
+        assert!(!room_rule(budget, 10_686 * MB, 0, 300 * MB, 90, true));
+        assert!(!real_refuses(budget, 8_000 * MB));
+        assert!(real_refuses(budget, budget + 1));
+        assert!(real_refuses(u64::MAX - 1, u64::MAX - 1), "no overflow");
     }
 
     #[test]
