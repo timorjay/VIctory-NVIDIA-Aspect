@@ -86,21 +86,25 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: [Mutex<()>; Self::LOCKS],
+    /// [`Made::LOCKS`] of them, or [`Made::SPREAD_LOCKS`] with
+    /// [`lock_spread`] (the same for every heap of a run).
+    locks: Box<[Mutex<()>]>,
 }
 
 impl Made {
     const LOCKS: usize = 512;
+    const SPREAD_LOCKS: usize = 4096;
 
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        let locks = if lock_spread() { Self::SPREAD_LOCKS } else { Self::LOCKS };
+        Made { keys, locks: (0..locks).map(|_| Mutex::new(())).collect() }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks[lock_at(index, self.locks.len())].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -111,6 +115,60 @@ impl Made {
     fn set(&self, index: u32, key: u64) {
         if let Some(k) = self.keys.get(index as usize) {
             k.store(key, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Whether [`Made`] has 4,096 locks picked by a multiplicative hash of the
+/// slot instead of 512 picked by `index % 512` (`VICTORY_LOCK_SPREAD=1`;
+/// off by default; read once, as it sizes every heap's locks: the two ways
+/// must not meet in one run).
+///
+/// Ported from ImTaneax/VIctory-RTX3050-4gb 6c93913d (on by default there).
+/// By `index % 512` jobs that walk contiguous runs of slots side by side
+/// meet on the same lock whenever they lie a multiple of 512 apart (jobs of
+/// 1,024 slots always do). Measured there (bench/nightlog.md, 30.11. 15:05,
+/// same route): waiting for slots' locks 40.3 ms a frame for 10,134 slots
+/// mirrored outside draws before, 14.0 ms for 10,438 after (-65 %); frame
+/// rate within noise. No slot's lock is taken while another's is held, so
+/// two slots that now share a lock cannot wait on each other.
+fn lock_spread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOCK_SPREAD").is_some_and(|v| v != "0"))
+}
+
+/// Which of `locks` locks slot `index` is made under: `index % 512` with
+/// [`Made::LOCKS`] of them, else the top 12 bits of a Fibonacci hash.
+fn lock_at(index: u32, locks: usize) -> usize {
+    if locks == Made::LOCKS {
+        index as usize % Made::LOCKS
+    } else {
+        (index.wrapping_mul(0x9E37_79B1) >> 20) as usize % locks
+    }
+}
+
+#[cfg(test)]
+mod lock_spread_tests {
+    use super::{Made, lock_at};
+
+    /// Off, the lock is the slot's number modulo 512, as it always was.
+    #[test]
+    fn unspread_locks_are_the_slot_modulo_512() {
+        for index in [0, 1, 511, 512, 513, 70_000, u32::MAX] {
+            assert_eq!(lock_at(index, Made::LOCKS), index as usize % 512);
+        }
+    }
+
+    /// Spread, every lock is one of the 4,096, neighbours differ, and so do
+    /// slots 512 or 1,024 apart (which met on one lock before).
+    #[test]
+    fn spread_locks_part_neighbours_and_slots_512_apart() {
+        for index in 0..200_000u32 {
+            let at = lock_at(index, Made::SPREAD_LOCKS);
+            assert!(at < Made::SPREAD_LOCKS);
+            for apart in [1, 512, 1024] {
+                assert_ne!(at, lock_at(index + apart, Made::SPREAD_LOCKS), "{index} and {apart} on");
+            }
         }
     }
 }
