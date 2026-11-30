@@ -3545,6 +3545,24 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
+/// Of the landable things (`true`: a signal to the title), how many to land
+/// now with `VICTORY_RELAY_EACH=1` (off by default; with `VICTORY_AB`, on
+/// and off while the title runs): up to and with the first signal, so that
+/// the title is told as soon as the work ahead of it has landed, not after
+/// everything the card had finished by then. Ported from
+/// ImTaneax/VIctory-RTX3050-4gb bd79bb18 (on by default there; two A/B
+/// walks, 5 of 6 comparable pairs faster, frame time -8 ms on average).
+fn to_first_signal(signals: impl Iterator<Item = bool>) -> usize {
+    let mut n = 0;
+    for signal in signals {
+        n += 1;
+        if signal {
+            break;
+        }
+    }
+    n
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -3562,7 +3580,16 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{flagged_pieces, landable, to_first_signal};
+
+    /// Up to and with the first signal; all of them when there is none.
+    #[test]
+    fn each_landing_ends_with_the_first_signal() {
+        assert_eq!(to_first_signal([false, false, true, false, true].into_iter()), 3);
+        assert_eq!(to_first_signal([true, true].into_iter()), 1);
+        assert_eq!(to_first_signal([false, false].into_iter()), 2);
+        assert_eq!(to_first_signal(std::iter::empty()), 0);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -4681,10 +4708,16 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let mut n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
+                }
+                // `VICTORY_RELAY_EACH` (off; in-run switchable): up to and with the
+                // first signal (ImTaneax/VIctory-RTX3050-4gb bd79bb18); the rest
+                // lands on the next turn of this loop.
+                if crate::asked!("VICTORY_RELAY_EACH") {
+                    n = to_first_signal(line.line[..n].iter().map(|l| matches!(l, Late::Signal(..))));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
