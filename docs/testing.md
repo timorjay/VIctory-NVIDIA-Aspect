@@ -77,13 +77,13 @@ The parts can be used on their own in a diagnostics build:
 `-Overlay` (on `play-nvidia.ps1`, `autotest.ps1` and `ab.ps1`; `VICTORY_OVERLAY=1`
 in any build) draws a small box at the top left of the picture with the frame
 line's numbers, made again once a second: fps and ms a frame (as the window's
-caption), draws a frame and those dropped without a host pipeline, ms a frame
-preparing submissions on the CPU and waiting for the GPU, the card's memory in use
-of the system's budget (and the PC's memory shared with it), and the host
-pipelines still being made (the "being made" count of the frame line, which
-autotest waits on). It is off by default and then makes and records nothing; on,
-each present copies one box of about 414 x 94 pixels (1080p) onto the swap chain's
-buffer. The saved frames are read before the box is laid on, so captures and the
+caption), draws a frame and those dropped without a host pipeline, the card's
+memory in use of the system's budget (and the PC's memory shared with it), and the
+host pipelines still being made (the "being made" count of the frame line, which
+autotest waits on). White letters outlined in black, on a black box at half
+opacity, so the scene shows through it. It is off by default and then makes and
+records nothing; on, each present draws one blended box of about 414 x 76 pixels
+(1080p) over the swap chain's buffer. The saved frames are read before the box is laid on, so captures and the
 A/B frame comparison never show it. While the numbers panel (`VICTORY_PANEL`, F3)
 is shown, the overlay leaves it the corner.
 
