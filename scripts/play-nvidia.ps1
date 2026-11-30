@@ -71,6 +71,10 @@ $settings = @{
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_CARD_BUFFERS_MB = '2048'
     # Series S presents the interface as a second plane: laid over the game (compose.rs), else black before gameplay.
     VICTORY_COMPOSE = '1'
+    # Loading: the title's read-only opens of its archives go through Windows' file cache and read-ahead instead of
+    # some 80,000 small unbuffered reads (victory-hle files.rs, upstream #941). Same bytes. On an RTX 5070 / Ryzen 7
+    # 7700 the world came up at 43-45 s instead of 51-67 s, fps unchanged (2026-11-30, three pairs, twice).
+    VICTORY_FILE_BUFFERED = '1'
 }
 # Ray tracing mostly off. The structure builder cannot run on NVIDIA (its 64-lane programs are refused; upstream
 # Marvisak/VIctory pull request 2311), so every ray misses, and the passes that turn misses into light made rooms go
