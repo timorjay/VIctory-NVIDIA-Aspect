@@ -29,6 +29,7 @@
 #                `cargo build --release -p victory --features harness` (scripted keys and the world mark without the
 #                rest of diagnostics); it writes no captures, CPU or memory lines, so those parts of the summary are empty.
 # -Quality, -SeriesX, -Resolution, -Adapter, -More: as play-nvidia.ps1. Smooth Motion is always off here.
+# -RayTracing     keep the title's ray-tracing passes, as play-nvidia.ps1 -RayTracing (the rest as -More)
 # Writes summary.txt (for people), summary.json (for scripts\ab.ps1) and warnings.txt (each kind of warning and error
 # the log has, with its count) to -Out.
 # Exit code 0: the world was shown and the measured time passed with no crash, device loss or panic. 1 otherwise.
@@ -46,6 +47,7 @@ param(
     [switch]$NoBook,
     [switch]$WatchIntro,
     [switch]$Quality,
+    [switch]$RayTracing,
     [switch]$SeriesX,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [string]$Adapter,
@@ -110,6 +112,7 @@ $captureAt = @(2, 5, 8, 11, 14, 17)
 $captureNext = 0
 $launch = @{ Exe = $Exe; NoSmoothMotion = $true; More = $settings; Build = $Build }
 if ($Quality) { $launch.Quality = $true }
+if ($RayTracing) { $launch.RayTracing = $true }
 if ($SeriesX) { $launch.SeriesX = $true }
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Adapter) { $launch.Adapter = $Adapter }
