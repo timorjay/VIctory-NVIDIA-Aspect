@@ -34,6 +34,7 @@ pub mod resolve;
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+pub mod submit_merge;
 #[cfg(windows)]
 mod threads;
 // LOCAL (ReTerryDavis/ReVIctory, zeex64): opt-in patches of the title's code (VICTORY_TITLE_*).

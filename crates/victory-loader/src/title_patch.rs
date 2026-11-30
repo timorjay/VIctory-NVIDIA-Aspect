@@ -9,6 +9,8 @@
 //! they differ (another build) the title is left as it is and one warning says so. A patch that
 //! needs code of its own gets it in memory within a `jmp rel32` of the place
 //! ([`stub_near`]), and only whole instructions of the title, compared, are replaced.
+//!
+//! The patches: [`crate::submit_merge`].
 
 /// What became of a patch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +143,11 @@ pub struct Callbacks {}
 /// callbacks do not unwind.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, callbacks: Callbacks) {
-    let _ = (base, size, callbacks);
+    let _ = callbacks;
+    // SAFETY (each): as the caller says.
+    unsafe {
+        crate::submit_merge::apply_asked(base, size);
+    }
 }
 
 #[cfg(test)]
