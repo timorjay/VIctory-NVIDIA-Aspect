@@ -863,6 +863,54 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Textures a pass makes from their small levels for want of room at most
+/// (`crate::resource::make_small`; 256 KiB each at most by default).
+const SMALL_PER_PASS: u32 = 512;
+
+/// Bytes (whole console layouts) of textures made small that a pass with room
+/// lets grow to their levels at most (`crate::resource::grow_small`).
+const GROW_PER_PASS: u64 = 64 << 20;
+/// Free bytes of the texture pool kept when copies made small grow there with
+/// the card short of room (`grow_small`).
+const GROW_KEEP_FREE: u64 = 512 << 20;
+
+/// With the card past its line: whether the texture of slot `index`, which
+/// has no host copy made from its view, is made from its small levels
+/// (`crate::resource::make_small`, `VICTORY_SMALL_WHEN_FULL`), at most
+/// [`SMALL_PER_PASS`] a pass (`made`) and while the card is under 97 % of
+/// its budget with the texture blocks' free part (`resource::small_room`).
+/// A shader view of a texture object, or a view of a texture placed in the
+/// title's memory (what the title streams in, a face's skin among them: the
+/// source's run lt5 found all 1,010 textures that waited for room so). From
+/// cxchhh.
+fn make_small_for(heap: &crate::descriptor::Heap, index: u32, made: &mut u32, memory: Option<[u64; 4]>) -> bool {
+    use crate::resource::SMALL_WHY;
+    if !crate::resource::small_when_full() {
+        return false;
+    }
+    if *made >= SMALL_PER_PASS {
+        SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if !crate::resource::small_room(memory) {
+        SMALL_WHY[8].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let small = match heap.handle(index).and_then(crate::descriptor::view) {
+        Some(View::Shader(object, _)) => crate::resource::make_small(object as This),
+        Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at(address, &resource).is_some_and(crate::resource::make_small)
+        }
+        _ => {
+            SMALL_WHY[9].fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    };
+    *made += u32::from(small);
+    small
+}
+
 /// Frames after its last change for which a slot whose texture was found
 /// changed is looked at every frame ([`hot`]).
 const HOT_FRAMES: u64 = 300;
@@ -2551,10 +2599,24 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Textures made from their small levels this pass for want of room
+        // (`resource::make_small`), at most `SMALL_PER_PASS`.
+        let mut small_made = 0u32;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         if room {
             host.texture_slots_room(frame);
+            // And the textures made small for want of room get their levels,
+            // a part each pass (their copies are made at the next pass).
+            crate::resource::grow_small(GROW_PER_PASS);
+        } else if crate::resource::grow_room(memory)
+            && let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0)
+        {
+            // No room on the card, but blocks of the texture pool that are
+            // the card's already stand partly free (the source's run lt6:
+            // 1.5 GB of 4.5 GB, for minutes): copies grown there take no more
+            // of it. Only under `VICTORY_GROW_PERCENT` of the budget.
+            crate::resource::grow_small(free.min(GROW_PER_PASS));
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -2826,7 +2888,13 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // A new texture the title fills is made from its small
+                // levels instead of waiting (`VICTORY_SMALL_WHEN_FULL`,
+                // `resource::make_small`): its slot shows it, blurred, not
+                // the neutral texture or the texture it showed before; it
+                // grows when there is room.
+                let small = !has_its_texture && make_small_for(heap, index, &mut small_made, memory);
+                if !has_its_texture && !small {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2841,13 +2909,15 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if has_its_texture {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // A slot that shows the texture by an earlier view of it (one
