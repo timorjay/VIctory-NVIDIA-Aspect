@@ -63,7 +63,10 @@ $settings = @{
     #   gives the title's sky back.
     VICTORY_AMBIENT_SPECULAR = '1'
     # - Black blobs: a NaN a shader writes is made 0 before blur and the temporal upscaler spread it (emit/lower.rs).
-    VICTORY_NAN_SCRUB = '1'
+    #   Mode 3: as 1, but an infinity becomes the largest value every float target holds instead of 0. With 1 the
+    #   sun's disc and its glint on the water drew black, with a white haze about the player (30 Nov, every run since
+    #   the caches were rebuilt); 3 draws them as the title does, and the blobs stay away (A/B with captures).
+    VICTORY_NAN_SCRUB = '3'
     # Wait for new shaders rather than skip their draws (a hitch the first time a place is seen). Each pipeline is
     # waited for at most once (VICTORY_PIPELINE_WAIT_ONCE, on by default): one that takes longer no longer stops the
     # picture in every frame it is in view (pipeline/make.rs).
