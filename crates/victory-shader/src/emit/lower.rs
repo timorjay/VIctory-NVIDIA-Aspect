@@ -189,6 +189,16 @@ fn scalar_minmax_scc() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCALAR_MINMAX_SCC").is_none_or(|v| v != "0"))
 }
 
+/// Whether the size fields a program reads from a descriptor count a view that shows nothing
+/// as one texel and one level, as the console's empty descriptor reads
+/// (`VICTORY_NULL_VIEW_SIZE=0`: the host's zeros less one, as before). See
+/// `Lower::descriptor_data`. From tshadofr/Leila (patch 0011); part 3.5's L4. Read once; part
+/// of the shader cache's key.
+fn null_view_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_VIEW_SIZE").is_none_or(|v| v != "0"))
+}
+
 /// `s_lshl{1..4}_add_u32` set SCC to the carry out of the 64-bit sum `(a << n) + b`, as the
 /// RDNA 2 ISA has it; before this the flag was left as the last instruction set it
 /// (`VICTORY_LSHL_ADD_SCC=0`: as before). After ReTerryDavis/ReVIctory 9c99926 by way of
@@ -7565,7 +7575,20 @@ impl<'a> Lower<'a> {
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+                // A slot that shows nothing (a null view: a texture not there yet, a view the
+                // host refused) reports no texels and no levels, and 0 - 1 filled every bit of
+                // these fields: 65,536 texels each way, sixteen levels and a type of all ones.
+                // The console's empty descriptor holds 0 in them, which reads as one texel and
+                // one level, so each count is taken as at least 1 ([`null_view_size`]).
+                let floor = null_view_size();
+                let less = |l: &mut Self, x: V| {
+                    let x = if floor && x != one {
+                        l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[x, one])
+                    } else {
+                        x
+                    };
+                    l.s.m.bin(c, Bin::Sub, x, one)
+                };
                 let (w, height, depth, levels) = (
                     less(self, w),
                     less(self, height),

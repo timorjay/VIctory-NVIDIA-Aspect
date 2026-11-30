@@ -169,6 +169,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LSHL_ADD_SCC",
             "VICTORY_CVT_SATURATE",
             "VICTORY_DIV_FIXUP_ZERO_FIRST",
+            // tshadofr/Leila 0011 (part 3.5's L4): a null view's sizes as one texel and level.
+            "VICTORY_NULL_VIEW_SIZE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
