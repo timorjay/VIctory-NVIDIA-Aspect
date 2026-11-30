@@ -1798,6 +1798,9 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// What its steps refresh, found when it was closed (`VICTORY_LIST_FRONTS`,
+    /// [`fronts`]); let go of at its reset.
+    fronts: Mutex<Option<Box<fronts::Fronts>>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -4942,6 +4945,8 @@ mod card_rec;
 mod card_table;
 // A title write forgets only the copies refreshed ahead it touches (VICTORY_COPY_SCOPED; on).
 mod copy_scoped;
+// What a list's steps refresh, found at its close (VICTORY_LIST_FRONTS; off).
+mod fronts;
 mod direct;
 mod fetch_runs;
 // The dot letters of the overlay and the numbers panel.
@@ -5444,6 +5449,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 batches_used: std::sync::atomic::AtomicUsize::new(0),
                 coming: Mutex::default(),
+                fronts: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 refreshed_gen: refresh_memo::Generation::new(),
                 _alive: Counted::new(),
@@ -7816,6 +7822,11 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        // The steps are all there: what they refresh, found once, here.
+        if fronts::kept() {
+            let found = fronts::fronts_of(&self.deferred().copies);
+            *self.fronts() = Some(Box::new(found));
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7871,6 +7882,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.fronts() = None;
         // (`VICTORY_DEFERRED_ROOM`: emptied in place, keeping some room.
         // Else, with the pool, `VICTORY_DEFERRED_POOL`: the next recording
         // starts from a spare set's room, and this one's goes to the pool
@@ -8481,6 +8493,11 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What its steps refresh, if found at its close ([`fronts`]).
+    fn fronts(&self) -> std::sync::MutexGuard<'_, Option<Box<fronts::Fronts>>> {
+        self.fronts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -10425,6 +10442,10 @@ impl Batch {
     /// One walk over the steps for both, where there were two, each with a
     /// table of its own.
     fn copy_spans(&mut self, runs: &[&HostList]) {
+        // (`VICTORY_LIST_FRONTS`: from what each list found at its close.)
+        if fronts::on() && self.spans_by_fronts(runs) {
+            return;
+        }
         self.spans.clear();
         self.spans_at.clear();
         // (Most come several times on end.)
@@ -10723,30 +10744,12 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        self.touches.clear();
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                self.touches.push(Touch::Part);
-            }
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
-                    }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging, staging.memory()) {
-                            due.push(staging.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        // By the lists' steps, or with `VICTORY_LIST_FRONTS` by what each
+        // found at its close (`fronts`).
+        let found = self.front_found(runs, parts, &mut due);
         // The longest pieces first, the textures largest first: the join
         // waits for whichever piece is started last (research 2026-11-28).
         due.sort_unstable_by_key(|staging: &std::sync::Arc<crate::texture::Staging>| std::cmp::Reverse(staging.memory().1));
-        let found = front_spans(self.touches.drain(..));
         let spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
