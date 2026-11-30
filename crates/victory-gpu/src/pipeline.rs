@@ -1092,10 +1092,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
-/// Saves the pipeline cache now if anything was added (at the end of a run).
+/// Saves the pipeline cache now if anything was added (at the end of a
+/// title's run: a library grown past `VICTORY_LIBRARY_KEEP_MB` is rebuilt
+/// with the pipelines the run used first, `library::finish`).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
-    library::save(true);
+    library::finish();
 }
 
 #[cfg(test)]

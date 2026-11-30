@@ -437,6 +437,26 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// The free bytes of the blocks that an eviction may count as room
+    /// ([`texture_room_reusable`]): all of an empty block (it goes back once
+    /// past those kept, [`Pool::rested`], [`Pool::trim_stale`]), and the free
+    /// ranges of a block at least half held (new pieces fill them before a
+    /// new block is made). The holes of a block less than half held count for
+    /// nothing: the card keeps the whole block while one piece is left in it.
+    /// A piece still resting counts as held: it is not in the free ranges yet.
+    fn reusable_free(&self) -> u64 {
+        let size = self.block;
+        self.blocks
+            .iter()
+            .flatten()
+            .map(|b| b.free.free())
+            .filter(|&free| {
+                let held = size.saturating_sub(free);
+                held == 0 || held >= size / 2
+            })
+            .sum()
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -471,6 +491,21 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// The part of [`texture_room`] that an eviction may take off the card's
+/// use: empty blocks, and the holes of blocks at least half held
+/// ([`Pool::reusable_free`]). Freeing a copy in a sparse block lowers
+/// [`texture_room`]'s count of use by its size, but the card keeps the block
+/// until its last piece goes, so a sweep weighed by it reached its line and
+/// stopped while the system still counted the card over budget (upstream
+/// trustno1-coder/VIctory-NVIDIA issue #3680: on an RTX 3070 the pool grew
+/// about 1.5 GB from minute 30 to 60 while the copies alive in it grew about
+/// 70 MB). From its pull request #3754 (Trillazill), whose pool keeps each
+/// block's held bytes; here they are the block's size less its free ranges.
+/// Asked for by `VICTORY_ROOM_BY_BLOCKS=1` (`crate::resource`'s sweep).
+pub(crate) fn texture_room_reusable() -> u64 {
+    lock(&TEXTURES).reusable_free()
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -985,6 +1020,59 @@ mod tests {
         assert_eq!(third.block, a[0].block, "the fullest block, not the empty one");
         let more = pool.take(quarter, 65536, REST, &mut make).unwrap().0;
         assert_eq!(more.block, c.block, "the full one has no room: the empty one next");
+    }
+
+    /// `VICTORY_ROOM_BY_BLOCKS`: an eviction counts an empty block and the
+    /// holes of a block at least half held as room, never the holes of a
+    /// sparse one, which the card keeps for its last piece (upstream issue
+    /// #3680; the cases of its pull request #3754's test).
+    #[test]
+    fn only_empty_blocks_and_holes_in_half_held_ones_count_as_room() {
+        const MIB: u64 = 1 << 20;
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT, BLOCK);
+        let make = || Some(0u32);
+        let piece = |pool: &mut Pool<u32>, len: u64, block: usize| {
+            let p = pool.take(len, 65536, 0, make).unwrap().0;
+            assert_eq!(p.block, block, "the first block with room");
+            p
+        };
+        // Block 0: 16 + 16 + 16 + 8 + 8 MiB, full. Block 1: 32 + 8 MiB (the
+        // 32 do not fit block 0's last 16; the last 8 no longer do).
+        let sixteens = [piece(&mut pool, 16 * MIB, 0), piece(&mut pool, 16 * MIB, 0), piece(&mut pool, 16 * MIB, 0)];
+        let sparse = piece(&mut pool, 32 * MIB, 1);
+        let eights = [piece(&mut pool, 8 * MIB, 0), piece(&mut pool, 8 * MIB, 0)];
+        let _kept = piece(&mut pool, 8 * MIB, 1);
+        // Block 2, empty.
+        pool.add(0, 0);
+        let all_free = |pool: &Pool<u32>| pool.blocks.iter().flatten().map(|b| b.free.free()).sum::<u64>();
+        // Block 1, 40 of 64 held: its 24 count.
+        assert_eq!(pool.reusable_free(), 24 * MIB + 64 * MIB);
+        // Block 1's 32 MiB piece rests out: 8 MiB held, 56 free in it, none
+        // of which counts; block 0 is full; block 2 is empty.
+        pool.give(sparse, 0);
+        pool.settle(REST);
+        assert_eq!(all_free(&pool), 56 * MIB + 64 * MIB);
+        assert_eq!(pool.reusable_free(), 64 * MIB, "the empty block, not block 1's holes");
+        // Block 0 at three quarters held: its 16 MiB hole counts.
+        pool.give(sixteens[0], REST);
+        pool.settle(2 * REST);
+        assert_eq!(pool.reusable_free(), 16 * MIB + 64 * MIB);
+        // At half held exactly its holes still count.
+        pool.give(sixteens[1], 2 * REST);
+        pool.settle(3 * REST);
+        assert_eq!(pool.reusable_free(), 32 * MIB + 64 * MIB);
+        pool.give(eights[0], 3 * REST);
+        pool.settle(4 * REST - 1);
+        assert_eq!(pool.reusable_free(), 32 * MIB + 64 * MIB, "a resting piece is still held");
+        // Under half held (24 MiB of 64): its holes stop counting too.
+        pool.settle(4 * REST);
+        assert_eq!(pool.reusable_free(), 64 * MIB);
+        // Emptied, a block is room again, all of it.
+        pool.give(sixteens[2], 4 * REST);
+        pool.give(eights[1], 4 * REST);
+        pool.settle(5 * REST);
+        assert_eq!(pool.reusable_free(), 2 * 64 * MIB);
+        assert!(pool.reusable_free() <= all_free(&pool));
     }
 
     #[test]

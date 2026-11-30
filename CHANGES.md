@@ -8,6 +8,31 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## Video memory: room by what the system counts, and a pipeline library that shrinks (2026-11-30)
+
+A played session on an RTX 5070 (12 GB): video memory 10.6 GB median, 11.3 GB at the peak, a budget of about
+11.1 GB; once "10686 MB in use of a budget of 11174 MB ... 1765 MB of texture blocks free; room for new textures:
+yes", once "textures picked by index: the card has no room for more; they wait", and low-detail models. The room
+rule and the idle sweep take every free byte inside our texture blocks off the card's use, though a hole in a block
+gives nothing back to the system's count (upstream trustno1-coder/VIctory-NVIDIA issue #3680). The pipeline library
+grew from 987 MB to 1,357 MB in the session, against the 448-512 MB NVIDIA's driver keeps of pipelines' machine
+code, with no way to prune it. Branch `port-vram`; files `crates/victory-gpu/src/resource.rs`, `pool.rs`,
+`pipeline.rs`, `pipeline/library.rs`, `scripts/ab.ps1`. Not built or run here (a measurement was running on the
+PC): build, test and measure before taking.
+
+| Commit | Change | Default / source |
+|---|---|---|
+| `8c3bc9a` | `VICTORY_ROOM_REAL=1` (`VICTORY_AB` too): no room for new textures while the card's memory in use as the system counts it is within 256 MB of its budget, whatever is free in the blocks. The first such asking and every 20,000th are logged either way | **Off**: within the margin it refuses textures that would fit a hole and take no more of the card, which then wait or are made small, and the sweep (without the next switch) may not free a block for them. readmet3xt-lab/foxhound 4349ab56 (on there; frame times unchanged on a 12 GB RTX 4070 SUPER) |
+| `e0205ea` | `VICTORY_ROOM_BY_BLOCKS=1` (`VICTORY_AB` too): the idle sweep takes off the card's use only empty blocks and the holes of blocks at least half held (`pool::texture_room_reusable`), so it goes on letting idle copies go while the system counts the card at its budget | **Off**: more copies let go means more made again. Pull request #3754 (Trillazill, open, not measured there). #3454 (Cooperos) has nothing to port: our slot eviction weighs the system's count already |
+| `1f34d4a` | `VICTORY_LIBRARY_KEEP_MB` (1024; 0: never): at the end of a title's run a library past it is rebuilt with the pipelines that run loaded or made (1,000 at least), renamed over the old one as a save is. Never with the library only read (`victory warm`) | **On**, as upstream. 34ebdcaffd (0xkn0wh3r3) with 1c9331584d (#2577, steven-seagull27: each name once, the temporary file removed on a failure); #2577's writer lock and #3895's preload marker (Trillazill) have nothing to act on here |
+| `3cdcf5f` | `scripts/ab.ps1`: the warm-up run of each build sets `VICTORY_LIBRARY_KEEP_MB=0` (issue #3883: one short walk cut a 1,158 MB library to 164 MB) | |
+
+To measure: `VICTORY_AB=23,VICTORY_ROOM_REAL,VICTORY_ROOM_BY_BLOCKS` in a busy scene with the card near its budget;
+compare the "room for new textures by what lies free in texture blocks alone" count, the "no room; they wait" line,
+textures made small, copies let go and made again, the card's use against its budget, and the picture. For the
+library: the "host pipeline library rebuilt" line (before, after, kept), and the next run's pipelines made against
+loaded.
+
 ## Glossy surfaces indoors: holds after the reflections' resolves and history (2026-11-30)
 
 With ray tracing off, the estimate put in after `CS_RayMiss` (`VICTORY_AMBIENT_SPECULAR`) runs, yet indoors a phone's

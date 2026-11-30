@@ -46,6 +46,12 @@
 //! with a 64 MB file written past the system's cache, mapped and replaced:
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `VICTORY_LIBRARY_HANDLE=0`: closed, as before.
+//!
+//! The host's library has no way to take a pipeline out: at the end of a
+//! title's run a library past `VICTORY_LIBRARY_KEEP_MB` (1,024) is rebuilt
+//! with the pipelines that run loaded or made ([`compact`]), written as a
+//! save is (a new file renamed over the old). Never with the library only
+//! read ([`use_pipeline_library_read_only`], `victory warm`).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -611,6 +617,7 @@ pub(crate) fn pipeline(
         Ok(pso) => {
             DRIVER_MS.set(Some(began.elapsed().as_millis() as u64));
             LOADED.fetch_add(1, Ordering::Relaxed);
+            note_live(name, &pso);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -634,6 +641,7 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    note_live(name, &pso);
     let _all = one_call();
     // A save has the library alone for the seconds it writes it out. A
     // pipeline made meanwhile is handed out now and stored after the save
@@ -776,7 +784,9 @@ pub(crate) fn save(now: bool) {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
+        // (Once the library was rebuilt at the end of the run, what was
+        // stored in the old one since is not written over it: [`compact`].)
+        let added = if COMPACTED.load(Ordering::Relaxed) { 0 } else { library.added.load(Ordering::Relaxed) };
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
         }
@@ -858,6 +868,221 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+}
+
+/// The pipelines a run loaded from the library or made, each name once
+/// ([`compact`] keeps those), and how many times a name came again. One
+/// reference to each pipeline is held for the run, never more than one per
+/// name. After trustno1-coder/VIctory-NVIDIA pull request #2577
+/// (steven-seagull27, merged there as 1c9331584d): the list of 34ebdcaffd
+/// held and counted a pipeline loaded twice twice.
+struct Live<T> {
+    by_name: std::collections::BTreeMap<String, T>,
+    again: usize,
+}
+
+impl<T> Live<T> {
+    const fn new() -> Live<T> {
+        Live { by_name: std::collections::BTreeMap::new(), again: 0 }
+    }
+
+    /// Keeps `make()` under `name` unless the name is there already (then
+    /// `make` is not called); whether it was new.
+    fn record(&mut self, name: &str, make: impl FnOnce() -> T) -> bool {
+        if self.by_name.contains_key(name) {
+            self.again += 1;
+            return false;
+        }
+        self.by_name.insert(name.to_owned(), make());
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    /// All of them, by name in order (a rebuilt library is the same for the
+    /// same pipelines), and how many came again; empty afterwards.
+    fn take(&mut self) -> (Vec<(String, T)>, usize) {
+        (std::mem::take(&mut self.by_name).into_iter().collect(), std::mem::take(&mut self.again))
+    }
+}
+
+/// [`Live`] of this run's pipelines.
+static LIVE: Mutex<Live<ID3D12PipelineState>> = Mutex::new(Live::new());
+/// The library was rebuilt at the end of the run ([`compact`]): later saves
+/// write the early list alone, never the old library over the new one.
+static COMPACTED: AtomicBool = AtomicBool::new(false);
+
+/// The pipeline `name` was loaded or made this run: kept for [`compact`],
+/// unless nothing would be compacted (read-only, or
+/// `VICTORY_LIBRARY_KEEP_MB=0`).
+fn note_live(name: &str, pso: &ID3D12PipelineState) {
+    if keep_bytes() == 0 || read_only() {
+        return;
+    }
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).record(name, || pso.clone());
+}
+
+/// The library is rebuilt at the end of a title's run once it is larger
+/// than this (`VICTORY_LIBRARY_KEEP_MB`, 1024; 0: never, it grows as
+/// before). The host's library has no way to take a pipeline out, and every
+/// change of a translation stores its pipelines under new names beside the
+/// old ones: upstream's NVIDIA run of 2026-11-28 had 80,703 pipelines in
+/// 4.78 GB, of which it loaded 986; a played session here (RTX 5070,
+/// 2026-11-30) grew it from 987 MB at its start to 1,357 MB, against the
+/// 448-512 MB NVIDIA's driver keeps of pipelines' machine code
+/// ([`code_heap_note`]), and every save wrote all of it again.
+fn keep_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+    })
+}
+
+/// A run that used fewer pipelines than this (one that ended at the menu)
+/// leaves the library as it is: rebuilt from those, it would lose the
+/// world's. Upstream's run used about 2,700.
+const COMPACT_LEAST: usize = 1000;
+
+/// Whether a library of `bytes`, at the end of a run that used `used`
+/// pipelines, is rebuilt from those alone, past `keep` bytes (0: never). A
+/// library only read (`victory warm`'s processes,
+/// [`use_pipeline_library_read_only`]) never is.
+fn compacts(bytes: u64, used: usize, keep: u64, read_only: bool) -> bool {
+    !read_only && keep != 0 && bytes > keep && used >= COMPACT_LEAST
+}
+
+/// What [`rebuild`] put in the new library: pipelines kept, and those the
+/// new library refused.
+struct Rebuilt {
+    kept: usize,
+    refused: usize,
+}
+
+/// A new library holding `live` alone.
+fn rebuild(device: &ID3D12Device1, live: &[(String, ID3D12PipelineState)]) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
+    // SAFETY: an empty library reads no bytes.
+    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
+    let mut rebuilt = Rebuilt { kept: 0, refused: 0 };
+    for (name, pso) in live {
+        let wide = HSTRING::from(name.as_str());
+        // SAFETY: a live pipeline; the names are each there once.
+        if unsafe { fresh.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+            rebuilt.kept += 1;
+        } else {
+            rebuilt.refused += 1;
+        }
+    }
+    Ok((fresh, rebuilt))
+}
+
+/// Writes a rebuilt library to the temporary file in `dir` by `write_tmp`
+/// and renames it over the library's file ([`replace_library`]: or beside
+/// it, as [`NEXT_FILE`]); sets `compacted` only once that is done. On a
+/// failure the temporary file goes and the library is as it was. (Upstream's
+/// `compact_to_dir`, pull request #2577, without its writer lock: this tree
+/// has no shared library folder, `VICTORY_LIBRARY_DIR`, that two runs write.)
+fn compact_to<T>(
+    dir: &std::path::Path,
+    compacted: &AtomicBool,
+    write_tmp: impl FnOnce(&std::path::Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    let value = write_tmp(&tmp).and_then(|value| replace_library(dir, &tmp).map(|()| value));
+    match value {
+        Ok(value) => {
+            compacted.store(true, Ordering::Relaxed);
+            Ok(value)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// At the end of a title's run: a library grown past [`keep_bytes`] is
+/// written anew with the pipelines this run loaded or made alone, in place
+/// of the whole. The early list still names the title's other pipelines, so
+/// the next run starts them at their creation, as before; those no longer in
+/// the library are compiled then, which the driver's own cache makes quick
+/// where it holds them (`victory warm` fills it).
+///
+/// Never with the library only read (`victory warm`'s processes, which end
+/// without a save besides), never with `VICTORY_LIBRARY_KEEP_MB=0`.
+///
+/// From trustno1-coder/VIctory-NVIDIA 34ebdcaffd (0xkn0wh3r3), with
+/// 1c9331584d (pull request #2577, steven-seagull27: each name once; the
+/// temporary file removed and the library marked rebuilt only once the
+/// rename is done). Its pull request #3895 (Trillazill, open), which keeps a
+/// library that `victory preload` filled for the translations of now (issue
+/// #3883: one short walk cut such a library from 1,158 MB to 164 MB), has
+/// nothing to keep here: no command of this tree fills the library ahead of
+/// a run (`victory warm` only reads it and fills the driver's cache).
+fn compact() {
+    let (Some(dir), Some(library), Some(host)) = (DIR.get(), library(), crate::host::host()) else {
+        return;
+    };
+    if read_only() || keep_bytes() == 0 {
+        return;
+    }
+    let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
+    let (live, again) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let _all = one_call();
+    // No store from here to the rename; loads go on.
+    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a plain query.
+    let before = unsafe { library.library.GetSerializedSize() } as u64;
+    if !compacts(before, live.len(), keep_bytes(), read_only()) {
+        if before > keep_bytes() {
+            tracing::info!(
+                bytes = before,
+                used = live.len(),
+                least = COMPACT_LEAST,
+                "host pipeline library not rebuilt: this run used too few pipelines"
+            );
+        }
+        return;
+    }
+    let written = compact_to(dir, &COMPACTED, |tmp| {
+        let _call = call("rebuild", "the whole library");
+        let (fresh, rebuilt) = rebuild(&device, &live).map_err(|e| std::io::Error::other(e.to_string()))?;
+        // SAFETY: a plain query.
+        let size = unsafe { fresh.GetSerializedSize() };
+        serialise(&fresh, tmp, size)?;
+        Ok((rebuilt, size))
+    });
+    match written {
+        Ok((Rebuilt { kept, refused }, size)) => {
+            library.added.store(0, Ordering::Relaxed);
+            SAVED.store(size as u64, Ordering::Relaxed);
+            let in_place = !dir.join(NEXT_FILE).exists();
+            if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
+                REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
+                REPLACED[0].fetch_add(1, Ordering::Relaxed);
+            }
+            tracing::info!(
+                before,
+                after = size,
+                kept,
+                again,
+                refused,
+                in_place,
+                "host pipeline library rebuilt with the pipelines this run used (VICTORY_LIBRARY_KEEP_MB=0: never)"
+            );
+        }
+        Err(e) => tracing::warn!(error = %e, "host pipeline library not rebuilt; saved whole"),
+    }
+}
+
+/// At the end of a title's run: [`compact`], then [`save`] what is left
+/// (the early list; the whole library if it was not rebuilt).
+pub(crate) fn finish() {
+    compact();
+    save(true);
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1019,6 +1244,112 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// `VICTORY_LIBRARY_KEEP_MB`: only a library past the line, at the end of
+    /// a run that reached the world, and never one only read (`victory
+    /// warm`) or with the line at 0.
+    #[test]
+    fn only_large_libraries_of_runs_that_reached_the_world_are_rebuilt() {
+        let gb = 1u64 << 30;
+        let mb = 1u64 << 20;
+        assert!(compacts(5 * gb, 2700, gb, false));
+        // The session of 2026-11-30: 1,357 MB against the 1,024 MB line.
+        assert!(compacts(1357 * mb, 2700, 1024 * mb, false));
+        assert!(!compacts(1024 * mb, 2700, 1024 * mb, false), "at the line, not past it");
+        assert!(!compacts(gb / 2, 2700, gb, false), "small enough");
+        assert!(!compacts(5 * gb, 200, gb, false), "a run that ended at the menu");
+        assert!(compacts(5 * gb, COMPACT_LEAST, gb, false));
+        assert!(!compacts(5 * gb, COMPACT_LEAST - 1, gb, false));
+        assert!(!compacts(5 * gb, 2700, 0, false), "switched off");
+        assert!(!compacts(5 * gb, 2700, gb, true), "a library only read");
+    }
+
+    /// The pipelines kept for a rebuild: each name once, one reference each,
+    /// a name that comes again counted and not kept again; in order of name.
+    #[test]
+    fn the_pipelines_kept_are_each_name_once() {
+        use std::sync::Arc;
+        let mut live: Live<Arc<u32>> = Live::new();
+        let (a1, a2, b, c) = (Arc::new(1), Arc::new(2), Arc::new(3), Arc::new(4));
+        assert!(live.record("c", || Arc::clone(&c)));
+        assert!(live.record("a", || Arc::clone(&a1)));
+        assert!(!live.record("a", || Arc::clone(&a2)));
+        assert!(!live.record("a", || Arc::clone(&a1)));
+        assert!(live.record("b", || Arc::clone(&b)));
+        assert_eq!(live.len(), 3);
+        assert_eq!(Arc::strong_count(&a1), 2, "one reference kept");
+        assert_eq!(Arc::strong_count(&a2), 1, "the one that came again is not kept");
+        let (all, again) = live.take();
+        assert_eq!(again, 2);
+        let names: Vec<&str> = all.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(*all[0].1, 1, "the first one of a name");
+        assert_eq!((live.len(), live.take().1), (0, 0), "empty afterwards");
+        drop(all);
+        assert_eq!((Arc::strong_count(&a1), Arc::strong_count(&b), Arc::strong_count(&c)), (1, 1, 1));
+    }
+
+    /// A rebuilt library takes the library's place and only then is the run
+    /// marked as rebuilt; a failed write leaves the library and no temporary
+    /// file.
+    #[test]
+    fn a_rebuild_replaces_the_library_or_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join(LIBRARY_FILE);
+        let tmp = library.with_extension("tmp");
+        std::fs::write(&library, b"the whole library").unwrap();
+        let compacted = AtomicBool::new(false);
+        let failed: std::io::Result<()> = compact_to(dir.path(), &compacted, |tmp| {
+            std::fs::write(tmp, b"a part")?;
+            Err(std::io::Error::other("the serialisation failed"))
+        });
+        assert!(failed.is_err());
+        assert!(!compacted.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(&library).unwrap(), b"the whole library");
+        assert!(!tmp.exists());
+        let done = compact_to(dir.path(), &compacted, |tmp| std::fs::write(tmp, b"rebuilt").map(|()| 7));
+        assert_eq!(done.unwrap(), 7);
+        assert!(compacted.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(&library).unwrap(), b"rebuilt");
+        assert!(!tmp.exists());
+        assert!(!dir.path().join(NEXT_FILE).exists());
+    }
+
+    /// A rebuilt library holds what it was given and opens again from its
+    /// bytes (upstream 34ebdcaffd's test).
+    #[test]
+    fn a_rebuilt_library_holds_the_pipelines_it_was_given() {
+        const CS: &str = "#define R \"RootFlags(0)\"\n[RootSignature(R)] [numthreads(1, 1, 1)] void main() {}";
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let device = host.device.cast::<ID3D12Device1>().unwrap();
+        let code = crate::host::compile(CS, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: plain creations; the root signature is inside the code,
+        // which lives through the calls.
+        let pso: ID3D12PipelineState = unsafe {
+            let root: Option<ID3D12RootSignature> = Some(device.CreateRootSignature(0, &code).unwrap());
+            device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let live = vec![("rebuilt".to_owned(), pso.clone())];
+        let (fresh, rebuilt) = rebuild(&device, &live).expect("rebuilt");
+        assert_eq!((rebuilt.kept, rebuilt.refused), (1, 0));
+        // SAFETY: a live pipeline; the name is there already, so refused.
+        assert!(unsafe { fresh.StorePipeline(windows::core::w!("rebuilt"), &pso) }.is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("rebuilt.bin");
+        // SAFETY: a plain query.
+        let size = unsafe { fresh.GetSerializedSize() };
+        serialise(&fresh, &tmp, size).unwrap();
+        let reopened = open(&device, Blob::Held(std::fs::read(&tmp).unwrap())).expect("a library");
+        assert!(!matches!(reopened._blob, Blob::None), "the rebuilt library was refused");
     }
 
     #[test]
