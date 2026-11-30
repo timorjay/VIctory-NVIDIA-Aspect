@@ -519,6 +519,21 @@ impl Xma {
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
+        // A voice still decoding whose blocks the title takes before they
+        // were written: the decoder fell behind (an ended voice's ring
+        // running out is its end, not that).
+        if slot.as_ref().is_some_and(|voice| !voice.ended) {
+            let ready = blocks_ready(
+                context.field(0, 27, 5),
+                context.field(9, 0, 5),
+                size,
+                context.field(1, 31, 1) == 1,
+            );
+            let past = blocks.min(size).saturating_sub(ready);
+            if past > 0 {
+                note_read_past(index, past);
+            }
+        }
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -566,13 +581,81 @@ impl Xma {
     }
 }
 
+/// Blocks of a ring of `size` decoded and not yet taken: from the read
+/// block to the write block, or the whole ring when it is full (the two
+/// blocks met and the ring is not `writable`).
+fn blocks_ready(write: u32, read: u32, size: u32, writable: bool) -> u32 {
+    let size = size.max(1);
+    let (write, read) = (write % size, read % size);
+    if write == read && !writable {
+        size
+    } else {
+        (write + size - read) % size
+    }
+}
+
+/// Takes of blocks the decoder had not written yet, since the last report.
+struct ReadPast {
+    takes: u32,
+    blocks: u64,
+    reported: Option<Instant>,
+}
+
+static READ_PAST: Mutex<ReadPast> = Mutex::new(ReadPast {
+    takes: 0,
+    blocks: 0,
+    reported: None,
+});
+
+/// Counts a take of `past` blocks of voice `index` that were not decoded
+/// yet, and reports the counts at most every 5 s ("XMA rings read past what
+/// was decoded"), so that the decoder starving under load shows in the log:
+/// the first at once, then those since the last report when the next comes
+/// 5 s or more after it. From vilocity's ef5db24 (its log line; the
+/// counting here is ours).
+fn note_read_past(index: u32, past: u32) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut s = lock(&READ_PAST);
+    s.takes = s.takes.saturating_add(1);
+    s.blocks += u64::from(past);
+    let now = Instant::now();
+    if s.reported.is_none_or(|at| now.duration_since(at) >= EVERY) {
+        tracing::warn!(
+            takes = s.takes,
+            blocks = s.blocks,
+            last_voice = index,
+            since_ms = ?s.reported.map(|at| now.duration_since(at).as_millis()),
+            "XMA rings read past what was decoded"
+        );
+        *s = ReadPast {
+            takes: 0,
+            blocks: 0,
+            reported: Some(now),
+        };
+    }
+}
+
 fn pump(context: Context, voice: &mut Voice) {
     let size = context.field(0, 22, 5);
     if size == 0 {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
+        if xma_refill() {
+            // A skipped frame or an input boundary can move the decoder on
+            // without samples. Only whole blocks are written, but for the
+            // padded tail of an ended voice; the empty steps are limited, so
+            // a broken looping voice does not hold its lock and stall the
+            // others for the whole pass (codec_d, 3bcc96f9bb).
+            for _ in 0..8 {
+                if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
+                    break;
+                }
+            }
+            if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+                return;
+            }
+        } else if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
             return;
         }
         // The write block is the title's too: taken modulo the ring before
@@ -601,15 +684,42 @@ fn pump(context: Context, voice: &mut Voice) {
     }
 }
 
+/// Whether a voice whose input ran out, and is still enabled, starts
+/// decoding again when the title makes an input valid again
+/// (`VICTORY_XMA_REFILL=0`: never, as before; on by default). Without it a
+/// voice that ran dry once stayed silent until the title disabled and
+/// enabled it again, though the title kept refilling it. From cool_fox's
+/// fabb872a (codec-d), in trustno1-coder/VIctory-NVIDIA as codec_d's
+/// 3bcc96f9bb.
+fn xma_refill() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_none_or(|v| v != "0"))
+}
+
+/// The refill rule: an ended voice resumes when an input is valid again
+/// (`valid`, the context's two valid bits) and refilling is on.
+fn refilled(valid: u32, refill: bool) -> bool {
+    refill && valid & 3 != 0
+}
+
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: Context, voice: &mut Voice) -> bool {
+    let valid = context.field(0, 20, 2);
     if voice.ended {
-        return false;
+        if !refilled(valid, xma_refill()) {
+            return false;
+        }
+        // The title refilled an input while the context stayed enabled. The
+        // tail was flushed once when the input ran out, which reset the
+        // decoder's overlap; the error status that reported it is cleared.
+        voice.ended = false;
+        if context.field(2, 26, 5) == INPUT_INVALID {
+            context.set_field(2, 26, 6, 0);
+        }
     }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
-    let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
@@ -719,15 +829,47 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// The decoding thread's priority when `VICTORY_XMA_PRIORITY` does not set
+/// one: above normal (`THREAD_PRIORITY_ABOVE_NORMAL`).
+const XMA_PRIORITY: i32 = 1;
+
+/// `VICTORY_XMA_PRIORITY`'s value: a Windows thread priority from -2
+/// (lowest) to 2 (highest), clamped; not a number, or not given:
+/// [`XMA_PRIORITY`]. Never time-critical.
+fn parse_xma_priority(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(XMA_PRIORITY, |p| p.clamp(-2, 2))
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
+///
+/// The thread runs at `VICTORY_XMA_PRIORITY=<-2..2>` (not given: above
+/// normal, 1). It was left at normal priority, and under heavy CPU load
+/// (the GPU side's pipeline compiling and submission threads, the title's
+/// own) the decoder did not get its turn often enough: the voices' output
+/// rings ran dry, and audio cut out and lagged behind the picture. From
+/// ablmontazer2's 867a153475 (trustno1-coder/VIctory-NVIDIA PR #1985,
+/// merge a30e4a72, its issue #1970). 0 leaves the thread at normal.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            let priority =
+                parse_xma_priority(std::env::var("VICTORY_XMA_PRIORITY").ok().as_deref());
+            tracing::info!(priority, "XMA decoder: thread priority (VICTORY_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
-                .spawn(|| {
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority,
+                        };
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -989,6 +1131,34 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_decoder_priority_is_clamped_and_defaults_above_normal() {
+        assert_eq!(parse_xma_priority(None), 1);
+        assert_eq!(parse_xma_priority(Some("0")), 0);
+        assert_eq!(parse_xma_priority(Some(" -1 ")), -1);
+        assert_eq!(parse_xma_priority(Some("2")), 2);
+        // Never time-critical (15) nor idle (-15).
+        assert_eq!(parse_xma_priority(Some("15")), 2);
+        assert_eq!(parse_xma_priority(Some("-15")), -2);
+        assert_eq!(parse_xma_priority(Some("high")), 1);
+        assert_eq!(parse_xma_priority(Some("")), 1);
+    }
+
+    #[test]
+    fn blocks_ready_counts_from_read_to_write() {
+        // Empty: the blocks met and the ring can be written.
+        assert_eq!(blocks_ready(3, 3, 8, true), 0);
+        // Full: they met and it cannot.
+        assert_eq!(blocks_ready(3, 3, 8, false), 8);
+        assert_eq!(blocks_ready(5, 2, 8, true), 3);
+        // Wrapped past the ring's end.
+        assert_eq!(blocks_ready(1, 6, 8, true), 3);
+        // Blocks at or past the end are taken modulo the ring.
+        assert_eq!(blocks_ready(9, 8, 8, true), 1);
+        // A ring of no blocks is one block.
+        assert_eq!(blocks_ready(0, 0, 0, false), 1);
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
@@ -1378,6 +1548,72 @@ mod tests {
         assert_eq!(step(second), 2 * subframe, "the loop's first frame");
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
+        ApuFree(input);
+    }
+
+    #[test]
+    fn the_refill_rule() {
+        assert!(!refilled(0, true), "no valid input: stays ended");
+        assert!(refilled(1, true));
+        assert!(refilled(2, true));
+        assert!(refilled(3, true));
+        assert!(!refilled(3, false), "VICTORY_XMA_REFILL=0: never");
+    }
+
+    #[test]
+    fn an_ended_voice_resumes_when_its_input_is_refilled() {
+        if !xma_refill() {
+            // VICTORY_XMA_REFILL=0 in this test's environment.
+            return;
+        }
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Two packets, no loop, input 0 valid, a ring of four; 48 kHz mono.
+        context.set(0, 2 | 1 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(5, input_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        // Its six frames, the tail, then nothing.
+        let mut steps = 0;
+        while decode(context, &mut voice) {
+            steps += 1;
+            assert!(steps < 32, "the input never ran out");
+        }
+        assert!(voice.ended);
+        assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        assert_eq!(context.field(2, 31, 1), 1);
+        assert!(!decode(context, &mut voice), "still nothing valid");
+
+        // The title refills input 0 while the voice is still enabled.
+        voice.pcm.clear();
+        context.set_field(2, 0, 26, 0);
+        context.set_field(0, 20, 2, 1);
+        assert!(decode(context, &mut voice));
+        assert!(!voice.ended);
+        assert_eq!(context.field(2, 26, 6), 0, "the error status cleared");
+        assert!(!voice.pcm.is_empty(), "a frame decoded again");
         ApuFree(input);
     }
 
