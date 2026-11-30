@@ -199,6 +199,16 @@ fn null_view_size() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_VIEW_SIZE").is_none_or(|v| v != "0"))
 }
 
+/// Whether `v_mac_legacy_f32` / `v_mad_legacy_f32` run as the RDNA 2 console runs them
+/// ([`Lower::legacy_mad`]: GFX10.3 decodes both as `v_fma_legacy_f32`): sources flushed, one
+/// rounding, and a product of +0 where either factor is a zero
+/// (`VICTORY_LEGACY_FMA=0`: the legacy product, then an add, as before). From tshadofr/Leila
+/// (patch 0011). Read once; part of the shader cache's key.
+fn legacy_fma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_FMA").is_none_or(|v| v != "0"))
+}
+
 /// `s_lshl{1..4}_add_u32` set SCC to the carry out of the 64-bit sum `(a << n) + b`, as the
 /// RDNA 2 ISA has it; before this the flag was left as the last instruction set it
 /// (`VICTORY_LSHL_ADD_SCC=0`: as before). After ReTerryDavis/ReVIctory 9c99926 by way of
@@ -4781,6 +4791,38 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.bin(c, Bin::LShr, m, k32);
         self.s.flags |= flags::INT64;
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+    }
+
+    /// `x` with a subnormal made a zero of the same sign, as the console's legacy multiply-add
+    /// reads its sources ([`legacy_fma`]). (A subnormal times a tiny value is 0 by the
+    /// zero-factor rule there; on the PC it was a subnormal times infinity = infinity, which
+    /// the colour scrub then turned into a black pixel.)
+    fn flush_subnormal(&mut self, x: V) -> V {
+        let c = self.cur;
+        let magnitude = self.unary(6, x);
+        // The smallest normal f32, 2^-126.
+        let smallest = self.s.m.f32(0x0080_0000);
+        let tiny = self.s.m.cmp(c, pred::OLT, magnitude, smallest);
+        let zero = self.s.m.f32(0);
+        // x * 0 is a zero with x's sign for every finite x.
+        let signed = self.s.m.bin(c, Bin::Mul, x, zero);
+        self.s.m.select(c, tiny, signed, x)
+    }
+
+    /// `v_mac_legacy_f32` / `v_mad_legacy_f32` as RDNA 2 runs them ([`legacy_fma`]): sources
+    /// flushed, one rounding, and a product of +0 where either factor is a zero, whatever the
+    /// other is.
+    fn legacy_mad(&mut self, a: V, b: V, addend: V) -> V {
+        let (a, b, addend) = (self.flush_subnormal(a), self.flush_subnormal(b), self.flush_subnormal(addend));
+        let fused = self.fmad(a, b, addend);
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let either = self.s.m.bin(c, Bin::Or, az, bz);
+        // +0 + addend: a zero addend's sign comes out as an addition makes it.
+        let plain = self.s.m.bin(c, Bin::Add, zero, addend);
+        self.s.m.select(c, either, plain, fused)
     }
 
     /// `0 × anything = 0`, as in D3D9.
@@ -9417,11 +9459,17 @@ impl<'a> Lower<'a> {
                         let m = self.mul_apart(a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
+                    _ if legacy_fma() => self.legacy_mad(a, bb, acc),
                     _ => {
                         let m = self.legacy_mul(a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
+                float(self, r)
+            }
+            "v_mad_legacy_f32" if legacy_fma() => {
+                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let r = self.legacy_mad(a, bb, cc);
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {

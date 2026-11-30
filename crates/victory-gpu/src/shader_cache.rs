@@ -171,6 +171,8 @@ fn build() -> [u8; 32] {
             "VICTORY_DIV_FIXUP_ZERO_FIRST",
             // tshadofr/Leila 0011 (part 3.5's L4): a null view's sizes as one texel and level.
             "VICTORY_NULL_VIEW_SIZE",
+            // tshadofr/Leila 0011: the legacy multiply-add fused, as RDNA 2 runs it.
+            "VICTORY_LEGACY_FMA",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
