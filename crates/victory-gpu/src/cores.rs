@@ -219,6 +219,55 @@ pub fn title_affinity(mask: usize, group: u16) {
     }
 }
 
+/// The title's processor mask `mask` (of group 0) as `VICTORY_TITLE_AFFINITY=spread`
+/// gives it to the system: each processor the title names goes to one of
+/// this PC's, the first ones to the first logical processor of every core in
+/// turn and the rest to the second ones ([`spread_order`]).
+///
+/// The title's masks follow the console's layout of its processors (two
+/// threads on each core, in two clusters of four cores; processors 0-7 and
+/// 8-13). Kept as they are on the Ryzen 7 7700, its five list-recording
+/// threads and five job workers at "highest" share processors 8-12, two and a
+/// half cores, while 0-7 carry about 1.6 processors' load (profile of
+/// 2026-11-30). Spread, processors 8-12 are the second threads of cores 0-4:
+/// five cores, each beside one of the lightly loaded 0-7. The processors no
+/// mask names then (the second threads of cores 6 and 7 here) are the ones
+/// `VICTORY_HELPER_CPUS=auto` gives the helpers, since [`title_affinity`]
+/// is told the mask as spread. A mask of every processor stays as it is.
+pub fn title_mask_spread(mask: usize) -> usize {
+    static ORDER: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let order = ORDER.get_or_init(|| spread_order(records()));
+    let all = all_processors();
+    if order.is_empty() || (all != 0 && mask as u64 & all == all) {
+        return mask;
+    }
+    spread_mask(mask as u64, order) as usize
+}
+
+/// The logical processors of group 0 (of [`cpu_set_records`]' records: id,
+/// class, logical processor, core) in the order [`title_mask_spread`] gives
+/// them out: the first of every core by core, then the second of each, and
+/// so on.
+fn spread_order(records: &[(u32, u8, u8, u8)]) -> Vec<u8> {
+    let mut by: Vec<(usize, u8, u8)> = records
+        .iter()
+        .filter(|r| r.2 < 64)
+        .map(|r| {
+            // Its place among its core's logical processors.
+            let rank = records.iter().filter(|o| o.3 == r.3 && o.2 < r.2).count();
+            (rank, r.3, r.2)
+        })
+        .collect();
+    by.sort_unstable();
+    by.into_iter().map(|(_, _, logical)| logical).collect()
+}
+
+/// `mask` with each processor `i` it names turned into `order[i]` (one past
+/// the end: left out).
+fn spread_mask(mask: u64, order: &[u8]) -> u64 {
+    (0..64).filter(|i| mask >> i & 1 != 0).filter_map(|i| order.get(i)).fold(0, |m, &p| m | 1 << p)
+}
+
 /// What `VICTORY_HELPER_CPUS` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HelperCpus {
@@ -390,6 +439,30 @@ pub(crate) fn core_now() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spread: the title's processors 0-7 go to the first logical processor
+    /// of every core, 8 on to the second ones, whatever the system numbers
+    /// them ([`title_mask_spread`]).
+    #[test]
+    fn the_titles_processors_are_spread_over_the_cores() {
+        // Eight cores of two threads, numbered 2c and 2c + 1 (id, class,
+        // logical processor, core).
+        let records: Vec<(u32, u8, u8, u8)> = (0..16u8).map(|p| (256 + u32::from(p), 0, p, p / 2)).collect();
+        let order = spread_order(&records);
+        assert_eq!(order, [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]);
+        // The workers' 0-7: one thread of each core.
+        assert_eq!(spread_mask(0xff, &order), 0x5555);
+        // The recorders' 8-12: the second threads of cores 0-4.
+        assert_eq!(spread_mask(0x1f00, &order), 0x2aa);
+        // 13 alone, and all fourteen: cores 6 and 7 keep a thread free.
+        assert_eq!(spread_mask(0x2000, &order), 1 << 11);
+        assert_eq!(spread_mask(0x3fff, &order), 0xffff & !(1 << 13) & !(1 << 15));
+        // A processor past the PC's is left out.
+        assert_eq!(spread_mask(1 << 20, &order), 0);
+        // Numbered core by core in halves instead (0-7 first threads).
+        let halves: Vec<(u32, u8, u8, u8)> = (0..16u8).map(|p| (u32::from(p), 0, p, p % 8)).collect();
+        assert_eq!(spread_mask(0x1f00, &spread_order(&halves)), 0x1f00);
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

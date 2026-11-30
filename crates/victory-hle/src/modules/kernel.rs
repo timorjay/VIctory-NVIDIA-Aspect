@@ -597,7 +597,10 @@ fn thread_label(thread: *mut c_void) -> String {
 /// What becomes of the title's hard processor masks (list item O2):
 /// `VICTORY_TITLE_AFFINITY=none` leaves its threads free to run on any
 /// processor (the call succeeds and reports the mask the thread had);
-/// unset, the mask is set as the title asks. The title pins threads with
+/// `spread` sets each mask spread over this PC's cores (the title's
+/// processors 0-7 on one thread of every core, the rest on the second ones:
+/// `victory_gpu::title_mask_spread`); unset, the mask is set as the title
+/// asks. The title pins threads with
 /// `SetThreadGroupAffinity` after `GetLogicalProcessorInformation`; a hard
 /// mask wins over the CPU sets the runtime gives its own threads
 /// (`victory-gpu` `cores.rs`), so pinned title workers and the submitting
@@ -635,9 +638,29 @@ pub extern "system" fn SetThreadGroupAffinity(
         // SAFETY: the title's out-pointer, and its thread handle.
         return unsafe { GetThreadGroupAffinity(thread, previous) };
     }
+    static SPREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let spread = *SPREAD.get_or_init(|| std::env::var_os("VICTORY_TITLE_AFFINITY").is_some_and(|v| v == "spread"));
     if !affinity.is_null() {
         // SAFETY: as above.
         let (mask, group) = unsafe { ((*affinity).Mask, (*affinity).Group) };
+        if spread && group == 0 {
+            // The mask spread over the cores (`victory_gpu::title_mask_spread`).
+            let spread_mask = victory_gpu::title_mask_spread(mask);
+            if n < 64 {
+                tracing::info!(
+                    thread = %thread_label(thread),
+                    asked = format_args!("{mask:#x}"),
+                    given = format_args!("{spread_mask:#x}"),
+                    "the title's mask spread over the cores (VICTORY_TITLE_AFFINITY=spread)"
+                );
+            }
+            victory_gpu::title_affinity(spread_mask, group);
+            // SAFETY: the title's affinity, copied with the new mask.
+            let mut given = unsafe { std::ptr::read(affinity) };
+            given.Mask = spread_mask;
+            // SAFETY: the title's thread and out-pointer; our own copy.
+            return unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, &given, previous) };
+        }
         // Which processors the title leaves (`VICTORY_HELPER_CPUS=auto`).
         victory_gpu::title_affinity(mask, group);
     }

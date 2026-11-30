@@ -156,7 +156,7 @@ pub fn free_spare_memory() -> u64 {
 /// The title pinned one of its threads to processors (`VICTORY_HELPER_CPUS=auto`
 /// keeps helpers off them).
 #[cfg(windows)]
-pub use cores::title_affinity;
+pub use cores::{title_affinity, title_mask_spread};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
