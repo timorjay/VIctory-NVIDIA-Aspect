@@ -193,9 +193,9 @@ fn recent_of<T>(recent: &[(usize, usize, T, u64)], from: usize, to: usize, frame
 }
 
 /// Since the last frame line: constants read at a copy's place
-/// ([`snapshot`]), their bytes, and of them those behind a copy of another
-/// list ([`shared`]).
-static SNAPSHOT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// ([`snapshot`]), their bytes, of them those behind a copy of another list
+/// ([`shared`]), and reads of such a copy made earlier in the same list.
+static SNAPSHOT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The buffers constants are read into at a copy's place hold at least this
 /// many bytes (one constant buffer of the most a view shows).
@@ -215,15 +215,20 @@ pub(super) struct Snapshots {
     /// may write anything was.
     given_back: Vec<(usize, usize)>,
     ran: bool,
+    /// For [`shared`]: constants this list already copied behind another
+    /// list's copy (`[src, end)`, the buffer and its address), read again by
+    /// later draws while nothing of this list may have written them since.
+    shared_made: Vec<(usize, usize, ID3D12Resource, u64)>,
 }
 
 impl Snapshots {
     /// Emptied as a new one is, its list keeping the room `room` says
     /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
     pub(super) fn emptied(&mut self, room: &mut super::room::Emptier) {
-        let Snapshots { written, buffer, given_back, ran } = self;
+        let Snapshots { written, buffer, given_back, ran, shared_made } = self;
         room.empty(written);
         given_back.clear();
+        shared_made.clear();
         *buffer = None;
         *ran = false;
     }
@@ -237,19 +242,36 @@ impl Snapshots {
         }
         if shared() {
             self.given_back.push((at, at.saturating_add(len)));
+            forget_made(&mut self.shared_made, at, at.saturating_add(len));
         }
     }
 
     /// A step of ours that may write any title memory was recorded.
     pub(super) fn title_run(&mut self) {
         self.written.clear();
+        self.shared_made.clear();
         self.ran = true;
+    }
+
+    /// Something of this list may write title memory `[from, to)` on the
+    /// card from here on (a copy at its place, a shader's declared write):
+    /// constants copied before do not hold its bytes any more.
+    pub(super) fn card_writes(&mut self, from: usize, to: usize) {
+        forget_made(&mut self.shared_made, from, to);
     }
 
     /// Whether [`shared`] may read `[from, to)` behind a copy of another
     /// list: nothing of this list given it back.
     fn shared_free(&self, from: usize, to: usize) -> bool {
         !self.ran && !self.given_back.iter().any(|&(a, b)| a < to && from < b)
+    }
+}
+
+/// Of the constants a list copied behind another list's copy, those that
+/// meet `[from, to)` go.
+fn forget_made(made: &mut Vec<(usize, usize, ID3D12Resource, u64)>, from: usize, to: usize) {
+    if !made.is_empty() {
+        made.retain(|&(a, b, _, _)| b <= from || to <= a);
     }
 }
 
@@ -271,13 +293,14 @@ fn last_cover<T>(written: &[(usize, usize, T)], from: usize, to: usize) -> Optio
 /// [`SNAPSHOT_STATS`] on a line of its own, at the frame line.
 #[cfg(feature = "diagnostics")]
 pub(super) fn snapshot_line(frames: f64) {
-    let [n, bytes, other] = std::array::from_fn(|i| SNAPSHOT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if n == 0.0 {
+    let [n, bytes, other, again] = std::array::from_fn(|i| SNAPSHOT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if n == 0.0 && again == 0.0 {
         return;
     }
     tracing::info!(
         "constants read at a copy's place in its list per frame (VICTORY_PLACED_SNAPSHOT): {n:.1}, {:.1} KB; \
-         {other:.1} of them behind a copy of another list (VICTORY_PLACED_SHARED)",
+         {other:.1} of them behind a copy of another list (VICTORY_PLACED_SHARED), and {again:.1} reads of such \
+         a copy the list made before",
         bytes / 1e3
     );
 }
@@ -782,6 +805,9 @@ impl HostList {
             note_recent(dst, len, to.clone());
         }
         let mut deferred = self.deferred();
+        if shared() {
+            deferred.placed.card_writes(dst, dst + len);
+        }
         if snapshot() {
             deferred.placed.written.push((dst, dst + len, to.clone()));
         }
@@ -813,6 +839,15 @@ impl HostList {
         let (from, ready, other) = {
             let mut deferred = self.deferred();
             let mine = if local { last_cover(&deferred.placed.written, src, end).cloned() } else { None };
+            // Read again by a later draw of this list, nothing of it having
+            // written them since: the same copy ([`Snapshots::card_writes`]).
+            if mine.is_none()
+                && across
+                && let Some((_, _, buffer, gpu)) = deferred.placed.shared_made.iter().find(|m| m.0 == src && m.1 == end)
+            {
+                SNAPSHOT_STATS[3].fetch_add(1, Ordering::Relaxed);
+                return Some((buffer.clone(), *gpu));
+            }
             let (from, other) = match mine {
                 Some(from) => (from, false),
                 None if across && deferred.placed.shared_free(src, end) => (recent_cover(src, end)?, true),
@@ -869,6 +904,9 @@ impl HostList {
             self.list.CopyBufferRegion(&buffer, at, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&buffer, dest, read)]);
             let gpu = buffer.GetGPUVirtualAddress() + at;
+            if other {
+                self.deferred().placed.shared_made.push((src, end, buffer.clone(), gpu));
+            }
             Some((buffer, gpu))
         }
     }

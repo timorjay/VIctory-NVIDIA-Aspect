@@ -8544,6 +8544,11 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        // (Constants copied behind another list's copy hold these bytes no
+        // more: `place::shared`.)
+        if place::shared() {
+            deferred.placed.card_writes(address, address.saturating_add(len));
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
