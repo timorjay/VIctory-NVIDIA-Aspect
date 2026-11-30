@@ -6891,6 +6891,14 @@ impl Host {
         // the planning of steps done on the card and the look at flights.
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let mut waited_for_flights = false;
+        // `VICTORY_ASK_FIRST`: the one asking begun now on a thread of its
+        // own, beside what follows; waited for where it is made below.
+        let mut batch = Batch::reused();
+        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
+            batch.copy_spans(runs);
+            crate::watch::ask_first(batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect())
+        });
+        let mut swept = false;
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -6984,6 +6992,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            swept = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -7009,7 +7018,6 @@ impl Host {
         let mut lists = room::Spare::take(&room::LISTS, 2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = room::Spare::take(&room::FIRSTS, runs.len());
-        let mut batch = Batch::reused();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -7026,7 +7034,11 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&batch.ranges);
+            match asked_first {
+                // Made again whole if flights landed or were settled since.
+                Some(first) => crate::watch::asked_first(first, &batch.ranges, waited_for_flights || swept),
+                None => crate::watch::ask_once(&batch.ranges),
+            }
             if late_sync && heaps_synced.is_none() {
                 heaps_synced = Some(begin_heaps());
             }
@@ -9614,6 +9626,7 @@ fn split_line(frames: f64) {
     card_table::line(frames);
     card_rec::line(frames);
     off_line::line(frames);
+    crate::watch::first_line(frames);
     fetch_runs::line(frames);
     crate::launch::line(frames);
     crate::draw::bind_line(frames);

@@ -1664,6 +1664,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 
 mod reservation;
 
+// A late submission's asking begun beside its first steps (VICTORY_ASK_FIRST).
+mod first;
+#[cfg(feature = "diagnostics")]
+pub(crate) use first::line as first_line;
+pub(crate) use first::{ask_first, asked_first, first};
+
 const _: () = assert!(reservation::GAP == AHEAD_GAP && reservation::MOST == AHEAD_MAX);
 
 /// Whether a submission's one asking ([`ask_once`]) is cut into kernel calls
