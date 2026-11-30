@@ -410,6 +410,27 @@ CPU-WORK-2's 16 switches for the title's threads (four a run): none helped; `GUA
 | Part 2 as a whole (`7ce7137` against `003098b`) | | | median -1.4 fps (-4.7 to 1.9), lowest 5 % +0.7 (0.4 to 1.0), p95 -3.8 ms |
 | Picture and correctness fixes (see CHANGES.md) | on | | |
 
+## 17. The submitting-thread set (branch `port-submit-split`, 2026-12-01)
+
+Part 4's #4 and part 3's #20 (docs/PERF-SWEEP-PLAN.md sections 9 and 10), for once the submitting thread is the
+frame's wall (a played session: 87 % of it in `queue::execute`). All off, all `VICTORY_AB` switches; not built or run
+when written. The first two and `PRESENT_OFF_LINE` need `VICTORY_SEND_THREAD=1`.
+
+| Switch | Default | A/B | What | Source |
+|---|---|---|---|---|
+| `VICTORY_SUBMIT_SPLIT` | off | yes | A late submission's wait for its round of the heaps' records and the slots waiting for textures are done by the send thread, before its calls. The rest of upstream's split is `SEND_THREAD` + `CARD_RECORD_SEND` here | Biskwit d5bd9d8; HWRT 0f953c09; foxhound 662ed959 (PR 1066) |
+| `VICTORY_OFF_LINE` | off | yes | The slots that steps done on the card fill are made by the send thread, after the heaps' records; a submission making its own at once drains kept ones first | Biskwit 821867c; foxhound 1af17abf |
+| `VICTORY_ASK_FIRST` | off | yes | A late submission's one asking begun on `victory-ask` as soon as it holds the lock, beside the card steps' planning and the look at flights; made again whole after a wait or a settle, else only what it lacks | foxhound 1af17abf (upstream edbf86e8, 1mosce) |
+| `VICTORY_ASK_HIGHEST` | off | yes | `victory-ask` at the highest priority (above normal otherwise) | foxhound PR 93 |
+| `VICTORY_PRELUDE_OFF_LINE` | off | yes | A late submission's preludes decided in order, recorded on `victory-prelude`; its job waits for them before its calls | foxhound PR 89; Biskwit 75daf09 |
+| `VICTORY_PRESENT_OFF_LINE` | off | yes | `Present` made by the send thread behind the present's copy; the swap chain's other calls wait for it | Biskwit a82c8c6 |
+| `VICTORY_ONE_WALK` | off | yes | The asking's walk over the steps also takes what the refreshes in front need (with `JOIN_PARTS`) | Biskwit 0217262 |
+
+Already here under other names: Biskwit's `CARD_NEAR` (`VICTORY_CARD_TOUCHED_LIST`, on), `STALE_WALKED`
+(`Batch::stale_under_flights` from the asking's walk), the lists' closes of `OFF_LINE` (pristine lists). Not ported:
+`FAULT_FAST` (write faults without the guards' lock: two lost-write races found by stress tests after it went in,
+and no frame gain where it was measured).
+
 ## Not done, or partial
 
 - **Fourth round:**
