@@ -261,6 +261,29 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone ([`cbv_in_place`]).
+    pub(crate) static CBV_IN_PLACE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether programs read every constant buffer they reach through the view heap (a table's, or
+/// one picked from the heap) as raw bytes, and the host shows such constants as raw buffer views
+/// of its copy of the title's memory, in place (`VICTORY_CBV_IN_PLACE=1`; off by default; read
+/// once, by the translator and the host alike: it changes translations, which the shader cache
+/// keys on, and what the host makes of the title's constant buffer views). A raw view needs its
+/// offset on 16 bytes, a constant buffer view on 256, and the console places them on 16: with
+/// it, tables that hold them need not be made afresh for each draw (docs/bindless-cbv.md). Root
+/// constant views and the user data stay constant buffers.
+pub fn cbv_in_place() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CBV_IN_PLACE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_IN_PLACE").is_some_and(|v| v != "0"))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
