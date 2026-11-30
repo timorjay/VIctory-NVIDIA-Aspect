@@ -12,7 +12,7 @@
 # -Out           folder for this comparison's runs and report (default <Root>\runs\<date and time>)
 # -NoWarm        no warm-up run of each build before the pairs (its first run then waits for its pipelines instead)
 # -NoCaptures    no PNG frames (they cost about 0.2 s each, every 150th frame)
-# -Quality, -SeriesX, -Resolution, -Adapter, -RayTracing, -More: passed to autotest.ps1 for every run.
+# -Quality, -SeriesX, -Resolution, -Adapter, -RayTracing, -Overlay, -More: passed to autotest.ps1 for every run.
 # -OldMore, -NewMore  settings for one side only, on top of -More. With the same build on both sides they compare two
 #                settings: scripts\ab.ps1 -Exe <title> -Old . -New . -NewMore @{VICTORY_BVH_MISS='0'}
 # Each build has its own copy of your cache (pipeline library, translated shaders), made from yours the first time:
@@ -31,6 +31,7 @@ param(
     [switch]$NoCaptures,
     [switch]$Quality,
     [switch]$RayTracing,
+    [switch]$Overlay,
     [switch]$SeriesX,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [string]$Adapter,
@@ -162,7 +163,7 @@ function Invoke-Run([pscustomobject]$b, [string]$name, [int]$secs, [int]$readyTi
     $runEnv.VICTORY_CACHE_DIR = $b.Cache
     $a = @{ Exe = $Exe; Out = (Join-Path $Out $name); Seconds = $secs; ReadyTimeout = $readyTimeout; Root = $b.Dir; More = $runEnv }
     if (-not $NoCaptures) { $a.Captures = $true }
-    if ($Quality) { $a.Quality = $true }; if ($RayTracing) { $a.RayTracing = $true }
+    if ($Quality) { $a.Quality = $true }; if ($RayTracing) { $a.RayTracing = $true }; if ($Overlay) { $a.Overlay = $true }
     if ($SeriesX) { $a.SeriesX = $true }
     if ($Resolution) { $a.Resolution = $Resolution }
     if ($Adapter) { $a.Adapter = $Adapter }

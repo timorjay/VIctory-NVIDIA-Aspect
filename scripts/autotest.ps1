@@ -30,6 +30,8 @@
 #                rest of diagnostics); it writes no captures, CPU or memory lines, so those parts of the summary are empty.
 # -Quality, -SeriesX, -Resolution, -Adapter, -More: as play-nvidia.ps1. Smooth Motion is always off here.
 # -RayTracing     keep the title's ray-tracing passes, as play-nvidia.ps1 -RayTracing (the rest as -More)
+# -Overlay        the run's numbers at the top left of the picture, as play-nvidia.ps1 -Overlay (VICTORY_OVERLAY=1,
+#                 set here so that an older build's launcher takes it too); the captured PNGs never show it
 # Writes summary.txt (for people), summary.json (for scripts\ab.ps1) and warnings.txt (each kind of warning and error
 # the log has, with its count) to -Out.
 # Exit code 0: the world was shown and the measured time passed with no crash, device loss or panic. 1 otherwise.
@@ -48,6 +50,7 @@ param(
     [switch]$WatchIntro,
     [switch]$Quality,
     [switch]$RayTracing,
+    [switch]$Overlay,
     [switch]$SeriesX,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [string]$Adapter,
@@ -95,6 +98,7 @@ Copy-Item -LiteralPath $dataDir -Destination $saves -Recurse
 $settings = @{}
 if (-not $NoBook) { $settings.VICTORY_PIPELINE_BOOK = '1' }
 if (-not $WatchIntro) { $settings.VICTORY_SKIP_BINK = '1' }
+if ($Overlay) { $settings.VICTORY_OVERLAY = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $keys = @((0..[int](($Timeout - 8) / 3)) | ForEach-Object { '{0}:Enter' -f (8 + 3 * $_) })
 $settings.VICTORY_KEYS = $keys -join ','

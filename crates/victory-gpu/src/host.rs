@@ -4910,10 +4910,14 @@ mod card_rec;
 mod card_table;
 mod direct;
 mod fetch_runs;
+// The dot letters of the overlay and the numbers panel.
+mod font;
 pub(crate) mod indirects;
 mod lane;
 mod lazy;
 pub(crate) mod merge;
+// The run's numbers at the top left of the picture (VICTORY_OVERLAY=1; off).
+mod overlay;
 #[cfg(feature = "diagnostics")]
 mod panel;
 // The PC's size and its high-performance card (VICTORY_SIZE_FROM_PC, VICTORY_ADAPTER_PREFER_HIGH).
@@ -11634,6 +11638,8 @@ struct Presenter {
     meter: Meter,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// `VICTORY_OVERLAY=1`: the run's numbers at the top left; none while off.
+    overlay: Option<overlay::Overlay>,
 }
 
 /// Makes the frame meter's lines of every 5 s: on a thread of ours
@@ -11686,6 +11692,9 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// The last second's numbers for the overlay (`VICTORY_OVERLAY`), until
+    /// the presenter hands them on; never while it is off.
+    overlay: Option<overlay::Numbers>,
 }
 
 impl Meter {
@@ -11699,6 +11708,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            overlay: None,
         }
     }
 
@@ -11741,6 +11751,10 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        if overlay::on() {
+            let making = crate::pipeline::making();
+            self.overlay = Some(overlay::Numbers { fps, ms, draws, dropped, cpu, gpu, making });
+        }
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -12161,6 +12175,11 @@ impl Host {
             let watched = crate::popwatch::take(&self.device, list, texture);
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            // The overlay's box over the picture (`VICTORY_OVERLAY`), after
+            // the saved frame's copy: saved frames are the title's alone.
+            if let Some(overlay) = &mut p.overlay {
+                overlay.draw(self, copy, &back, (width, height), format);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[
@@ -12205,6 +12224,11 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
+            if let Some(overlay) = &mut p.overlay
+                && let Some(numbers) = p.meter.overlay.take()
+            {
+                overlay.numbers(&numbers, self.video_memory());
+            }
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -12258,6 +12282,7 @@ impl Host {
                 meter: Meter::new(),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                overlay: overlay::Overlay::new(),
             })
         }
     }
