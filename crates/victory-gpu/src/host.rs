@@ -919,10 +919,10 @@ pub(crate) fn log_removal_context() {
     }
 }
 
-/// Time spent in submissions, in microseconds: preparing them on the CPU
-/// (title memory copies, texture detiling), then waiting for the GPU.
-/// Counted only: nothing shows them since the overlay left its line of
-/// them out.
+/// Time spent in submissions since the last frame-rate line, in
+/// microseconds: preparing them on the CPU (title memory copies, texture
+/// detiling), then waiting for the GPU (the frame line's "preparing" and
+/// "on the GPU"; the overlay leaves them out).
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
@@ -11756,6 +11756,9 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        // Of a frame, ms preparing submissions and ms waiting for the GPU
+        // (the frame line's; the overlay leaves them out).
+        let [cpu, gpu] = [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         if overlay::on() {
             let making = crate::pipeline::making();
             self.overlay = Some(overlay::Numbers { fps, ms, draws, dropped, making });
