@@ -547,6 +547,16 @@ static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::n
 pub(crate) fn bind_line(frames: f64) {
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
     let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
+    let [cbv, halves, past, all] = std::array::from_fn(|i| FRESH_WHY[i].take() as f64 / frames);
+    let [a256, a16, odd] = std::array::from_fn(|i| CBV_ALIGN[i].take() as f64 / frames);
+    if a256 + a16 + odd > 0.0 {
+        tracing::info!("constant buffer views in fresh tables per frame: {a256:.0} at 256-byte aligned addresses, {a16:.0} at 16 only, {odd:.0} other");
+    }
+    if all > 0.0 {
+        tracing::info!(
+            "tables per frame: {all:.0} bound; made afresh for a constant buffer view {cbv:.0}, a 16-bit view shown              converted {halves:.0}, reaching past the host heap's end {past:.0}"
+        );
+    }
     if kept + made > 0.0 {
         tracing::info!(
             "direct table entries per frame: {kept:.0} left as the list had them, {made:.0} brought up to date \
@@ -4499,6 +4509,37 @@ impl State {
                 fresh.push(u.slot);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            // (Counted again here by why.)
+            let mut seen: Few<u8, 16> = Few::default();
+            for u in used.iter().filter(tables) {
+                if !seen.contains(&u.slot) {
+                    seen.push(u.slot);
+                }
+            }
+            let cbv_slots: Few<u8, 16> = {
+                let mut f: Few<u8, 16> = Few::default();
+                for u in used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
+                    if !f.contains(&u.slot) {
+                        f.push(u.slot);
+                    }
+                }
+                f
+            };
+            let halves = half.iter().filter(|(slot, _)| fresh.contains(slot) && !cbv_slots.contains(slot)).map(|&(slot, _)| slot).fold(Few::<u8, 16>::default(), |mut f, slot| {
+                if !f.contains(&slot) {
+                    f.push(slot);
+                }
+                f
+            });
+            let cbv = cbv_slots.len() as u64;
+            let past = (fresh.len() as u64).saturating_sub(cbv + halves.len() as u64);
+            FRESH_WHY[0].add(cbv);
+            FRESH_WHY[1].add(halves.len() as u64);
+            FRESH_WHY[2].add(past);
+            FRESH_WHY[3].add(seen.len() as u64);
+        }
         fresh.sort_unstable();
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
@@ -4719,6 +4760,8 @@ impl State {
                 let used = entries().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        #[cfg(feature = "diagnostics")]
+                        CBV_ALIGN[if address % 256 == 0 { 0 } else if address % 16 == 0 { 1 } else { 2 }].add(1);
                         // (Behind a copy at its place that wrote them: as the
                         // card has them here, `VICTORY_PLACED_SNAPSHOT`.)
                         if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
@@ -5662,6 +5705,17 @@ const MOST_DIRECT_READY: usize = 8192;
 /// Direct table entries left as they were ([`State::table_entry_memo`]),
 /// and those brought up to date with the memo on, since the last frame line.
 static DIRECT: [crate::striped::Striped; 2] = [const { crate::striped::Striped::new() }; 2];
+
+/// Tables made afresh since the last frame line, by why ([`State::tables`]):
+/// a constant buffer view in them, a 16-bit view shown converted, reaching
+/// past the host heap's end; and the tables bound in all.
+#[cfg(feature = "diagnostics")]
+static FRESH_WHY: [crate::striped::Striped; 4] = [const { crate::striped::Striped::new() }; 4];
+
+/// Constant buffer views in tables made afresh since the last frame line, by
+/// their title address: 256-byte aligned (the host's rule), 16 only, other.
+#[cfg(feature = "diagnostics")]
+static CBV_ALIGN: [crate::striped::Striped; 3] = [const { crate::striped::Striped::new() }; 3];
 
 /// A direct table entry as a list last brought it up to date
 /// ([`State::table_entry_memo`]): the list's epoch after, the frame, the
