@@ -224,12 +224,12 @@ fn most() -> f32 {
 }
 
 /// The least bounced light the estimate puts anywhere, as the constant
-/// stand-in's level (`VICTORY_AMBIENT_FLOOR=<level>`; 0.35 when unset, 0:
+/// stand-in's level (`VICTORY_AMBIENT_FLOOR=<level>`; 0.1 when unset, 0:
 /// none). The estimate is made of what is on screen: without a floor a room
 /// went black once its lamps left the screen (ViceTux 4e724959, its prison
-/// without rays; off in its code, 0.1 in that commit's Linux launcher; 0.35
-/// is the value the part-2 research took: judge it by eye, a lower one if
-/// dark rooms look washed out).
+/// without rays; off in its code, 0.1 in that commit's Linux launcher, taken
+/// here; the part-2 research named 0.35, which risks washing dark rooms out:
+/// judge by eye before raising it).
 fn floor() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| parse_floor(std::env::var("VICTORY_AMBIENT_FLOOR").ok().as_deref()))
@@ -237,7 +237,7 @@ fn floor() -> f32 {
 
 fn parse_floor(set: Option<&str>) -> f32 {
     match set.map(str::trim) {
-        None | Some("") => 0.35,
+        None | Some("") => 0.1,
         Some(set) => set.parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0),
     }
 }
@@ -1064,8 +1064,8 @@ mod tests {
 
     #[test]
     fn floor_settings() {
-        assert_eq!(parse_floor(None), 0.35);
-        assert_eq!(parse_floor(Some(" ")), 0.35);
+        assert_eq!(parse_floor(None), 0.1);
+        assert_eq!(parse_floor(Some(" ")), 0.1);
         assert_eq!(parse_floor(Some("0")), 0.0);
         assert_eq!(parse_floor(Some("off")), 0.0);
         assert_eq!(parse_floor(Some("-1")), 0.0);
