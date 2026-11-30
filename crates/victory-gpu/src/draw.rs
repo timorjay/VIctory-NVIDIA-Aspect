@@ -923,14 +923,16 @@ const HOT_FRAMES: u64 = 300;
 /// most changes 13 frames late and the host showed the old texels meanwhile:
 /// flashes of wrong colour on far foliage and road signs. Such a texture is
 /// looked at every frame while it keeps changing, as an engine treats a
-/// texture the CPU writes as dynamic. `VICTORY_RECHECK_HOT=1` (off by
-/// default: a look a frame for each such slot; `VICTORY_AB` can flip it).
-/// Ported from cxchhh (its draw.rs part).
+/// texture the CPU writes as dynamic. `VICTORY_RECHECK_HOT` (on by
+/// default, `=0` off: a look a frame for each such slot; `VICTORY_AB` can
+/// flip it). Ported from cxchhh (its draw.rs part).
+/// Measured here (two 900 s in-run A/Bs): -0.45 +- 1.19 and +1.27 +- 1.00
+/// ms of frame, a cost within the noise.
 static HOT: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32), u64>>> = std::sync::Mutex::new(None);
 
-/// Whether [`HOT`] is kept (`VICTORY_RECHECK_HOT=1`).
+/// Whether [`HOT`] is kept (`VICTORY_RECHECK_HOT`, on unless `0`).
 fn hot_on() -> bool {
-    crate::asked!("VICTORY_RECHECK_HOT")
+    crate::toggled!("VICTORY_RECHECK_HOT")
 }
 
 /// Slot `index` of heap `heap`'s texture was found changed in `frame`.

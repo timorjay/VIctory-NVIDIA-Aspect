@@ -1091,15 +1091,16 @@ impl Waiting {
 
 /// Whether a texture uploaded while partly mapped is looked at again by
 /// fingerprint and mapped bytes, as one uploaded whole is
-/// (`VICTORY_RECHECK_PARTLY=1`; off by default, and `VICTORY_AB` can flip
-/// it). Without it such a slot is looked at only for more of its memory
+/// (`VICTORY_RECHECK_PARTLY`; on by default, `=0` off, and `VICTORY_AB`
+/// can flip it; measured here, two 900 s in-run A/Bs: +0.20 +- 1.09 and
+/// +0.72 +- 0.99 ms of frame, a cost within the noise). Without it such a slot is looked at only for more of its memory
 /// mapped: a title that fills or rewrites the part that is there (the
 /// smaller levels of a texture streaming in) with no descriptor write kept
 /// the host copy of the first upload. Ported from
 /// nightmarecatt/VIctory-NVIDIA e3b717c7 (a fork of
 /// trustno1-coder/VIctory-NVIDIA).
 pub(crate) fn recheck_partly() -> bool {
-    crate::asked!("VICTORY_RECHECK_PARTLY")
+    crate::toggled!("VICTORY_RECHECK_PARTLY")
 }
 
 /// Whether due texture slots are served in turns, a slot looked at before
