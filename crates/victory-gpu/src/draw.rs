@@ -477,6 +477,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// The block of them the list's tables are handed out of now
+    /// (`VICTORY_LIST_BLOCKS`, [`take_slots`]): its place in `dynamic`, and
+    /// its next free slot.
+    block: Option<(usize, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -594,12 +598,129 @@ impl State {
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        // (Its block, if it had one, went back with them.)
+        self.block = None;
         self.fresh_tables.clear();
         self.direct_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+    }
+
+    /// The list is closed: no table is taken from its block any more, and
+    /// the block's unused end goes back (`VICTORY_LIST_BLOCKS`).
+    pub(crate) fn closed(&mut self) {
+        give_tail(&mut self.dynamic, &mut self.block);
+    }
+}
+
+/// `n` consecutive dynamic slots of `host` (the host heap of the title heap
+/// at `heap`) for a table of a list, noted in its `dynamic` to go back with
+/// its others; the first's index. With
+/// [`crate::descriptor::host::list_blocks`]: the next ones of the list's
+/// `block` if it has them, else the first of a new block
+/// ([`crate::descriptor::host::HostHeap::dynamic_block`]; the old block's
+/// unused end goes back first). Else, and for a table no block holds, as
+/// before ([`crate::descriptor::host::HostHeap::dynamic`]). (On the state's
+/// two fields, borrowed apart from the rest of it.)
+fn take_slots(
+    dynamic: &mut Vec<(usize, u32, u32)>,
+    block: &mut Option<(usize, u32)>,
+    heap: usize,
+    host: &crate::descriptor::host::HostHeap,
+    n: u32,
+) -> Option<u32> {
+    use crate::descriptor::host::{LIST_BLOCK, LIST_BLOCKS, list_blocks};
+    if !list_blocks() {
+        let first = host.dynamic(n)?;
+        dynamic.push((heap, first, n));
+        return Some(first);
+    }
+    if let Some(first) = from_block(dynamic, block, heap, n) {
+        LIST_BLOCKS[1].add(1);
+        return Some(first);
+    }
+    // (Too few left in it, or of another heap: its unused end goes back.)
+    give_tail(dynamic, block);
+    let (first, len) = host.dynamic_block(n, LIST_BLOCK)?;
+    if len > n {
+        *block = Some((dynamic.len(), first + n));
+        LIST_BLOCKS_EVER.store(true, Ordering::Relaxed);
+        LIST_BLOCKS[1].add(1);
+    }
+    dynamic.push((heap, first, len));
+    Some(first)
+}
+
+/// Whether a list ever took a block ([`take_slots`]): else no list has one
+/// to give back at its close.
+pub(crate) static LIST_BLOCKS_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `n` slots out of the list's `block` (its place in `dynamic`, and its next
+/// free slot), if the block is of title heap `heap` and has them: the
+/// first's index.
+fn from_block(dynamic: &[(usize, u32, u32)], block: &mut Option<(usize, u32)>, heap: usize, n: u32) -> Option<u32> {
+    let (i, next) = (*block)?;
+    let (h, first, len) = *dynamic.get(i)?;
+    (h == heap && next + n <= first + len).then(|| {
+        *block = Some((i, next + n));
+        next
+    })
+}
+
+/// The list's `block` is given up: its unused end (title heap, first slot,
+/// count), if any, which its entry in `dynamic` no longer holds.
+fn block_tail(dynamic: &mut [(usize, u32, u32)], block: &mut Option<(usize, u32)>) -> Option<(usize, u32, u32)> {
+    let (i, next) = block.take()?;
+    let (heap, first, len) = dynamic.get_mut(i)?;
+    let end = *first + *len;
+    (next < end).then(|| {
+        *len = next - *first;
+        (*heap, next, end - next)
+    })
+}
+
+/// [`block_tail`], given back.
+fn give_tail(dynamic: &mut [(usize, u32, u32)], block: &mut Option<(usize, u32)>) {
+    if let Some((heap, first, n)) = block_tail(dynamic, block) {
+        crate::descriptor::release_dynamic(heap, first, n);
+        crate::descriptor::host::LIST_BLOCKS[3].add(u64::from(n));
+    }
+}
+
+#[cfg(test)]
+mod list_block_tests {
+    use super::{block_tail, from_block};
+
+    /// `VICTORY_LIST_BLOCKS`: tables are handed out of the list's block in
+    /// order while it has room and is of their heap; its unused end goes
+    /// back and its entry keeps what was handed out.
+    #[test]
+    fn tables_come_out_of_the_block_and_its_end_goes_back() {
+        let heap = 0x5000;
+        // A table before, then the block: 1,024 slots from 2,000.
+        let mut dynamic = vec![(heap, 100, 8), (heap, 2000, 1024)];
+        let mut block = Some((1, 2000 + 10));
+        assert_eq!(from_block(&dynamic, &mut block, heap, 20), Some(2010));
+        assert_eq!(from_block(&dynamic, &mut block, heap, 1), Some(2030));
+        assert_eq!(block, Some((1, 2031)));
+        // Another heap's table: not out of this block.
+        assert_eq!(from_block(&dynamic, &mut block, 0x6000, 1), None);
+        // Too long for what is left.
+        assert_eq!(from_block(&dynamic, &mut block, heap, 1024 - 31 + 1), None);
+        assert_eq!(from_block(&dynamic, &mut block, heap, 1024 - 31), Some(2031));
+        assert_eq!(from_block(&dynamic, &mut block, heap, 1), None, "full");
+        // A full block gives nothing back.
+        assert_eq!(block_tail(&mut dynamic, &mut block), None);
+        assert_eq!(block, None);
+        assert_eq!(dynamic[1], (heap, 2000, 1024));
+        // One used in part: the rest goes back, its entry keeps the start.
+        let mut block = Some((1, 2000 + 300));
+        assert_eq!(block_tail(&mut dynamic, &mut block), Some((heap, 2300, 724)));
+        assert_eq!(dynamic[1], (heap, 2000, 300));
+        assert_eq!(from_block(&dynamic, &mut block, heap, 1), None, "given up");
+        assert_eq!(block_tail(&mut dynamic, &mut None), None);
     }
 }
 
@@ -2344,10 +2465,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = take_slots(&mut self.dynamic, &mut self.block, key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2418,10 +2538,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = take_slots(&mut self.dynamic, &mut self.block, key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4515,15 +4634,14 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n) else {
+            // (Noted in `dynamic`, to go back with the list's others.)
+            let Some(first) = take_slots(&mut self.dynamic, &mut self.block, std::ptr::from_ref(heap) as usize, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

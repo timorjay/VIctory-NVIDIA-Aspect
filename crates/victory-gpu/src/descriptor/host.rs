@@ -2064,6 +2064,62 @@ const BLOCK_ROOM: u32 = 8;
 /// under one take of the lock, and their tables.
 pub(crate) static BLOCKS: [crate::striped::Striped; 7] = [const { crate::striped::Striped::new() }; 7];
 
+/// Whether a list takes the dynamic slots of its tables a block at a time
+/// and hands them out to its tables itself (`VICTORY_LIST_BLOCKS=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs;
+/// read at each table; `crate::draw::State::take_slots`). Not with thin
+/// lists (`VICTORY_THIN`), whose recordings are closed elsewhere.
+///
+/// Every fresh table and one-view table took the heap's lock of its dynamic
+/// slots ([`HostHeap::dynamic`]), shared by every recording thread, and gave
+/// its slots back one by one as the list's submission ran; lists recorded
+/// side by side interleaved their tables, and lists ran in another order
+/// than they were recorded, so the free slots lay in pieces. With the switch
+/// a list takes [`LIST_BLOCK`] slots under one take of the lock
+/// ([`HostHeap::dynamic_block`]) while more than one slot in [`BLOCK_ROOM`]
+/// is free, hands its tables out of them with no lock (the list's state is
+/// its recording thread's), gives back the block's unused end when it is
+/// closed, and the rest whole with its other slots, under the same rules as
+/// before (its submission has run, it is reset or released). A table longer
+/// than the block, or one when no block is to be had, is placed as before.
+///
+/// Unlike [`dyn_blocks`] (a block to each recording thread, its tables given
+/// back one by one; +1.06 +- 0.50 ms of frame here), the block is the
+/// list's: what a list takes goes back together. From voidopcode/vilocity
+/// d52fdcb (voidopcode, 29 Nov, GPL-3.0; "each list takes its slots in
+/// blocks, given back whole", `VILOCITY_TABLE_BLOCK`, 1024, on there): on an
+/// RTX 5080 its night walk went from 111-999 refused tables and dropped draws
+/// to 11-99 and none; vilocity's profile had lock waits at 21 % of its list
+/// threads' samples (4315c77). Part 3's #16; written for this tree, without
+/// vilocity's longest-run search (a block is taken whole or not at all).
+pub(crate) fn list_blocks() -> bool {
+    crate::asked!("VICTORY_LIST_BLOCKS") && !crate::list::thin::on()
+}
+
+/// Dynamic slots a list takes at once ([`list_blocks`]).
+pub(crate) const LIST_BLOCK: u32 = 1024;
+
+/// Since the last frame line ([`list_blocks`]): blocks taken, tables and
+/// one-view tables handed out of a list's block, tables placed as before
+/// (longer than a block, or no block to be had), slots of blocks given back
+/// unused when their list was closed or took another.
+pub(crate) static LIST_BLOCKS: [crate::striped::Striped; 4] = [const { crate::striped::Striped::new() }; 4];
+
+/// For the frame-rate line (`split_line`), once lists took blocks.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn list_blocks_line(frames: f64) {
+    let [taken, handed, placed, tails] = std::array::from_fn(|i| LIST_BLOCKS[i].take() as f64 / frames);
+    if !list_blocks() && taken + handed + placed + tails == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "dynamic descriptor slots per frame (VICTORY_LIST_BLOCKS {}): {taken:.0} blocks of {LIST_BLOCK} taken by lists, \
+         {handed:.0} tables handed out of a list's block (without the heap's lock), {placed:.0} placed as before (longer, or \
+         no block to be had), {tails:.0} slots of blocks given back unused at their list's close",
+        if list_blocks() { "on" } else { "off" }
+    );
+}
+
 /// `n` slots out of `block` (`[first, end)`), if it has them: the first's
 /// place.
 fn hand_out(block: &mut (u32, u32), n: u32) -> Option<u32> {
@@ -2355,6 +2411,26 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         Some(self.count + first)
+    }
+
+    /// For a list's block ([`list_blocks`]): `want` free slots in a row
+    /// (more than `n`), taken under one take of `next`'s lock, while more
+    /// than one dynamic slot in [`BLOCK_ROOM`] is free; else `n` as
+    /// [`HostHeap::dynamic`] takes them. The first's index, and how many were
+    /// taken.
+    pub(crate) fn dynamic_block(&self, n: u32, want: u32) -> Option<(u32, u32)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.sampler && n > 0 && want > n && want <= self.dynamic && self.free.load(Relaxed) >= self.dynamic / BLOCK_ROOM {
+            // (A search that finds no run of `want` notes it, as any does:
+            // the search for `n` below still looks.)
+            let found = self.search(&mut self.next.lock().unwrap_or_else(|e| e.into_inner()), want);
+            if let Some(first) = found {
+                LIST_BLOCKS[0].add(1);
+                return Some((self.count + first, want));
+            }
+        }
+        LIST_BLOCKS[2].add(1);
+        self.dynamic(n).map(|first| (first, n))
     }
 
     /// Under `next`'s lock (`guard`): `n` free slots in a row, taken; the

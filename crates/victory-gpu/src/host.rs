@@ -9610,6 +9610,7 @@ fn split_line(frames: f64) {
     crate::descriptor::host::listed_line(frames);
     crate::descriptor::host::stamped_line(frames);
     crate::descriptor::host::blocks_line(frames);
+    crate::descriptor::host::list_blocks_line(frames);
     refresh_memo::line(frames);
     crate::descriptor::host::copies::line(frames);
     crate::texture::card::line(frames);
