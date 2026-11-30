@@ -1667,8 +1667,8 @@ mod reservation;
 const _: () = assert!(reservation::GAP == AHEAD_GAP && reservation::MOST == AHEAD_MAX);
 
 /// Whether a submission's one asking ([`ask_once`]) is cut into kernel calls
-/// by the reservation its ranges lie in (`VICTORY_WATCH_RESERVATION=1`; off
-/// by default; with `VICTORY_AB` naming it, on and off while the title runs:
+/// by the reservation its ranges lie in (`VICTORY_WATCH_RESERVATION`, on;
+/// `=0` off; with `VICTORY_AB` naming it, on and off while the title runs:
 /// each submission's asking is made afresh either way).
 ///
 /// Without it, [`ask_ahead`] joins ranges closer than 8 MiB into runs and asks
@@ -1703,8 +1703,13 @@ const _: () = assert!(reservation::GAP == AHEAD_GAP && reservation::MOST == AHEA
 /// longer gap asks for itself, as Kelvaroq's does. To check in the title: the
 /// kernel askings and refusals a frame (the asking line) and the lines of
 /// [`reservation_line`] against it off, with `VICTORY_REFRESH_CHECK=1`.
+///
+/// On by default since 30 Nov (`=0`: off): in turns of 23 s here (RTX 5070,
+/// 900 s with four other switches), -0.78 +- 0.78 ms of frame and -0.78 +-
+/// 0.44 ms of the submitting thread's preparing; a played session had 6.6 %
+/// of that thread, the frame's wall, in `NtGetWriteWatch`.
 fn by_reservation() -> bool {
-    crate::asked!("VICTORY_WATCH_RESERVATION")
+    crate::toggled!("VICTORY_WATCH_RESERVATION")
 }
 
 /// The end (a [`PAGE`] number) of the reservation that holds page `first`,
