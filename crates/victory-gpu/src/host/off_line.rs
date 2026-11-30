@@ -49,6 +49,9 @@
 //!
 //! With the switch off nothing here is used: the submitting thread waits and
 //! makes them where it did.
+//!
+//! `VICTORY_OFF_LINE=1` ([`off_line`]): the slots that steps done on the card
+//! fill are made by the send thread too, after the heaps' records.
 
 use super::*;
 
@@ -89,26 +92,141 @@ impl Heaps {
     }
 }
 
-/// Since the last frame-rate line, of [`Heaps::wait`]: rounds waited for by
+/// Whether the descriptor slots that a late submission's steps done on the
+/// card fill (`card_steps`, `VICTORY_CARD_STEPS`) are made by whoever sends
+/// the submission, after its heaps' records and before its lists go to the
+/// queue, instead of by the submitting thread while it plans those steps
+/// (`VICTORY_OFF_LINE=1`; off by default; with `VICTORY_AB` naming it, on and
+/// off while the title runs; only with `VICTORY_SEND_THREAD` on).
+///
+/// Ported from Biskwit/VIctory-reloaded 821867c ("perf(host): the card
+/// steps' slots and list closes off the line", GPL-3.0-or-later), as
+/// readmet3xt-lab/foxhound 1af17abf carried it (its slots half; the lists'
+/// closes half is this tree's pristine lists already, `crate::list`). There
+/// the line's thread was 37 of a 39 ms frame, 1.9 ms of it these slots (about
+/// 11,000 a frame, two descriptors each, 7 ms over all threads), and the frame
+/// went 39.7 -> 38.0 ms in-run over 3 launches (i9-12900K + RTX 4090).
+///
+/// What holds (their notes, checked against this tree):
+/// - Nothing of the preparing reads host heap slots (as for [`split`]).
+/// - A fill is made after the records the title copied before it submitted,
+///   as the card's fill lands after them on the console; before, the
+///   submitting thread made it ahead of the submission's round. In
+///   Biskwit's scene no such slot had its title record changed at all.
+/// - The title writes such a slot again only once the submission ran.
+/// - A slot two submissions fill is made in their order: kept ones are made
+///   by the send thread in the order of the submissions, and a submission
+///   that makes its own at once first waits until every kept one is made
+///   ([`slots_kept_written`]), as when the switch goes off while some are
+///   kept.
+/// - They are made on the threads the submitting thread puts title bytes
+///   under flights' writes with (`crate::land::each_under`), as before. There
+///   (Biskwit) the same pool beside the submitting thread's made those 1.4 ms
+///   a frame longer; their port moved them to the heaps' records' threads,
+///   which here are also those of the early rounds of the records, run while
+///   other locks may be held: not done here, to measure first.
+pub(super) fn off_line() -> bool {
+    crate::asked!("VICTORY_OFF_LINE")
+}
+
+/// Whether `this` keeps its late submission's fills' slots for later now: the
+/// switch and the send thread on, and `this` the host that thread sends for.
+pub(super) fn off_line_now(this: &Host) -> bool {
+    off_line() && sender::on() && host().is_some_and(|global| std::ptr::eq(global, this))
+}
+
+/// The slots a late submission's steps done on the card fill: each made a
+/// constant view of the bytes the steps' list copies into its buffer (heap,
+/// slot, address, bytes), on `parts` threads ([`off_line`]).
+pub(super) struct Slots {
+    ops: Vec<(usize, u32, u64, u32)>,
+    between: ID3D12Resource,
+    parts: usize,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the slots are made by one thread,
+// once.
+unsafe impl Send for Slots {}
+
+/// Slots kept for later ([`Slots`]) and not made yet.
+static KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Slots {
+    pub(super) fn new(ops: Vec<(usize, u32, u64, u32)>, between: ID3D12Resource, parts: usize) -> Slots {
+        KEPT.fetch_add(1, Ordering::AcqRel);
+        Slots { ops, between, parts }
+    }
+
+    /// Makes them: before the submission's lists go to the queue. (11,000
+    /// slots a frame in a street, two descriptors each: on several threads, a
+    /// slot always on the same one, in the steps' order, as `card_steps`
+    /// made them.)
+    pub(super) fn write(self) {
+        let _making = crate::timeline::span("sending: the slots steps on the card fill (VICTORY_OFF_LINE)");
+        let began = std::time::Instant::now();
+        let Slots { ops, between, parts } = &self;
+        crate::land::each_under(*parts, &|part| {
+            for &(heap, index, gpu, len) in ops {
+                if index as usize / 4 % parts == part {
+                    // (A heap that is gone: nothing can read the slot.)
+                    crate::descriptor::constant_slot(heap, index, between, gpu, len);
+                }
+            }
+        });
+        STATS[3].fetch_add(1, Ordering::Relaxed);
+        STATS[4].fetch_add(ops.len() as u64, Ordering::Relaxed);
+        STATS[5].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        KEPT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Before a submission makes its fills' slots at once: those kept by
+/// submissions before it are made first (they are with the send thread,
+/// handed over under the submission lock this one holds now).
+pub(super) fn slots_kept_written() {
+    if KEPT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    STATS[6].fetch_add(1, Ordering::Relaxed);
+    sender::drain();
+}
+
+/// Since the last frame-rate line: of [`Heaps::wait`], rounds waited for by
 /// whoever sent, nanoseconds of that waiting, nanoseconds making the slots
-/// that waited for textures.
-static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// that waited for textures; of [`Slots::write`], submissions, slots and
+/// nanoseconds; drains of [`slots_kept_written`].
+static STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// For the frame-rate line.
 #[cfg(feature = "diagnostics")]
 pub(super) fn line(frames: f64) {
-    let [rounds, waited, made] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed) as f64);
-    if rounds == 0.0 && !split() {
-        return;
-    }
+    let [rounds, waited, made, kept, slots, slots_ns, drains] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed) as f64);
     let frames = frames.max(1.0);
-    tracing::info!(
-        "late submissions' heaps' records waited for by the thread that sends them, per frame: {:.1} rounds, {:.2} ms waiting, \
-         {:.2} ms making the slots that waited for textures (VICTORY_SUBMIT_SPLIT is {}, VICTORY_SEND_THREAD {})",
-        rounds / frames,
-        waited / 1e6 / frames,
-        made / 1e6 / frames,
-        if split() { "on" } else { "off" },
-        if sender::on() { "on" } else { "off" },
-    );
+    if rounds > 0.0 || split() {
+        tracing::info!(
+            "late submissions' heaps' records waited for by the thread that sends them, per frame: {:.1} rounds, {:.2} ms waiting, \
+             {:.2} ms making the slots that waited for textures (VICTORY_SUBMIT_SPLIT is {}, VICTORY_SEND_THREAD {})",
+            rounds / frames,
+            waited / 1e6 / frames,
+            made / 1e6 / frames,
+            if split() { "on" } else { "off" },
+            if sender::on() { "on" } else { "off" },
+        );
+    }
+    if kept > 0.0 || off_line() {
+        tracing::info!(
+            "slots of steps done on the card made by the thread that sends them, per frame: {:.1} submissions, {:.0} slots, {:.2} ms; \
+             {:.1} waits for them by a submission that made its own (VICTORY_OFF_LINE is {})",
+            kept / frames,
+            slots / frames,
+            slots_ns / 1e6 / frames,
+            drains / frames,
+            if off_line() { "on" } else { "off" },
+        );
+    }
 }

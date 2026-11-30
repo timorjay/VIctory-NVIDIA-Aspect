@@ -56,6 +56,9 @@ pub(super) struct Lists {
     /// textures, done before the calls (`VICTORY_SUBMIT_SPLIT`, [`off_line`]);
     /// `None`: done by the submitting thread before it handed the lists over.
     pub(super) heaps: Option<off_line::Heaps>,
+    /// The slots its steps done on the card fill, made after the heaps'
+    /// records and before the calls (`VICTORY_OFF_LINE`, [`off_line`]).
+    pub(super) slots: Option<off_line::Slots>,
     /// When the sending began, and the stamp slot, for the timeline.
     #[cfg(feature = "diagnostics")]
     pub(super) sending: u64,
@@ -69,6 +72,9 @@ impl Lists {
         // What the lists read in the host heaps, first ([`off_line`]).
         if let Some(heaps) = self.heaps.take() {
             heaps.wait();
+        }
+        if let Some(slots) = self.slots.take() {
+            slots.write();
         }
         if let Some(check) = &self.record
             && let Err(e) = check.record(host)

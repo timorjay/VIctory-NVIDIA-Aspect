@@ -903,11 +903,21 @@ pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    /// The slots its fills make, kept for whoever sends the submission
+    /// (`VICTORY_OFF_LINE`, [`off_line::Slots`]); `None`: made already.
+    /// (Behind a lock: the submission's lists borrow the list above.)
+    slots: Mutex<Option<off_line::Slots>>,
 }
 
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
+    }
+
+    /// The slots kept for later, to make before the submission's lists go to
+    /// the queue ([`off_line::Slots`]).
+    pub(super) fn slots(&self) -> Option<off_line::Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Whether step `i` of `list` is done by this.
@@ -938,8 +948,10 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock. `forwards`: the
-    /// submission's fills that take a copy's bytes (`place::forwards`).
-    pub(super) fn card_steps(&self, runs: &[&HostList], forwards: &place::Forwards) -> Option<Taken> {
+    /// submission's fills that take a copy's bytes (`place::forwards`). With
+    /// `later` the slots its fills make are kept in it ([`Taken::slots`]),
+    /// not made here (`VICTORY_OFF_LINE`).
+    pub(super) fn card_steps(&self, runs: &[&HostList], forwards: &place::Forwards, later: bool) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
             return None;
         }
@@ -954,7 +966,7 @@ impl Host {
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs, forwards)
+            self.take_steps(&written, runs, forwards, later)
         };
         match taken {
             Ok(taken) => taken,
@@ -973,6 +985,7 @@ impl Host {
         written: &[(usize, usize)],
         runs: &[&HostList],
         forwards: &place::Forwards,
+        later: bool,
     ) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let timed = Parts::begin();
@@ -1143,16 +1156,33 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+        // With `later` (`VICTORY_OFF_LINE`): kept for whoever sends the
+        // submission, after its heaps' records ([`off_line::Slots`]).
+        let slots = if later {
+            let kept = ops
+                .iter()
+                .filter_map(|op| match &op.to {
+                    To::Slot(heap, index) => Some((*heap, *index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                })
+                .collect();
+            Some(off_line::Slots::new(kept, own.between.clone(), parts))
+        } else {
+            // Those an earlier submission kept go first: a slot two fill
+            // holds the later one's.
+            off_line::slots_kept_written();
+            crate::land::each_under(parts, &|part| {
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to
+                        && *index as usize / 4 % parts == part
+                    {
+                        // (A heap that is gone: nothing can read the slot.)
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    }
                 }
-            }
-        });
+            });
+            None
+        };
         timed.part(3);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
@@ -1165,6 +1195,7 @@ impl Host {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
+            slots: Mutex::new(slots),
         };
         timed.part(4);
         Ok(Some(taken))
