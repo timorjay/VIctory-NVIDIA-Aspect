@@ -1980,6 +1980,47 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     at
 }
 
+/// Part 3's P9. Newer lists' 0x470 `OMSetSampleMaskX(mask)`, from the title's
+/// state flush: which samples of each pixel of a 2x2 quad the draws after it
+/// may write, 16 bits a pixel. The title fades between an object's levels of
+/// detail with it: the two levels are drawn with complementary masks, a pixel
+/// of each quad more every few frames. Ignored, both levels drew every pixel
+/// (expected to be the plants and trees that flicker between levels; not
+/// confirmed in a run yet).
+///
+/// The host's targets have one sample, so a pixel is kept by its sample 0 bit
+/// (`victory_shader::emit::quad_pixels`). A host pipeline's sample mask is per
+/// sample and the same for every pixel, so a draw under a mask that leaves
+/// pixels out takes its pipeline's masked twin, whose pixel shader discards
+/// them by a dword of its root constants (`victory_shader::emit::USER_PIXEL_MASK`,
+/// `crate::draw::State::set_sample_mask`); the twin is made on the first such
+/// draw, and the title's pipeline draws every pixel until it is there. Draws
+/// without a pixel shader (depth only) are not masked. The first mask that
+/// leaves pixels out is logged. `VICTORY_SAMPLE_MASK=0`: ignored, as before
+/// ([`crate::pipeline::sample_mask_on`]).
+///
+/// From trustno1-coder/VIctory-NVIDIA 0938dd9 ("Sample mask: masked draws
+/// discard the pixels OMSetSampleMaskX leaves out") with another fork's corrections (both GPL-3.0): the masked pixel shader reads the
+/// position from the row the vertex or mesh shader writes it in, and the twin
+/// follows the formats of the bound targets as the title's pipeline does.
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    if !crate::pipeline::sample_mask_on() {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if victory_shader::emit::quad_pixels(mask).is_some() && !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            "a sample mask that leaves pixels out: draws under it discard those pixels (VICTORY_SAMPLE_MASK=0: ignored)"
+        );
+    }
+}
+
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
 /// nothing returned.
@@ -2683,12 +2724,11 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
+/// `OMSetSampleMaskX(u64)`, called from the title's state flush
+/// ([`sample_mask_x`], part 3's P9). 0x4a0: [`allocate_upload`].
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2745,6 +2785,23 @@ mod tests {
         assert!(admit(&mut empty, (0..512).map(|i| (i, 1)).collect(), |e| e.1, IDLE_MOST).is_empty());
         assert_eq!(admit(&mut empty, vec![(512, 0)], |e| e.1, IDLE_MOST), [(512, 0)]);
         assert_eq!((empty.0.len(), empty.1), (512, 512));
+    }
+
+    /// Part 3's P9: newer lists' 0x470 is `OMSetSampleMaskX`
+    /// ([`sample_mask_x`]); older lists have nothing of it. A list whose calls
+    /// are written down records it, in order with the draws it is for.
+    #[test]
+    fn the_sample_mask_is_slot_142_of_newer_lists() {
+        let ours = sample_mask_x as *const ();
+        // (0x470 / 8.)
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[142], ours);
+        assert!(LIST_FUNCTIONS.0.iter().all(|&f| f != ours));
+        #[cfg(windows)]
+        {
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[142], ours);
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[142], ignored_state as *const ());
+            assert!(THIN_FUNCTIONS.0.iter().all(|&f| f != ours));
+        }
     }
 
     #[test]

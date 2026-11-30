@@ -118,6 +118,9 @@ mod water_light_writers;
 // stellarr-studio/kelvaroq patch 0052 (VICTORY_WAVE64_PAIRED).
 #[cfg(test)]
 mod paired_tests;
+// Part 3's P9: pixel programs for draws under the console's sample mask.
+#[cfg(test)]
+mod pixel_mask_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -126,12 +129,22 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_program};
+pub use lower::pixel_mask::{PixelMask, with_pixel_mask};
+
+/// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
+/// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample
+/// mask reads the position when its own signature has none ([`PixelMask::position_row`]).
+/// `None` when it writes none, or the container does not parse. (another fork, GPL-3.0; part 3's P9.)
+pub fn position_row(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    signature(c.part(FourCC::OSG1)?.data).ok()?.into_iter().find(|e| e.kind == 3)?.row
+}
 pub use launch::{LAUNCH_RECORD, launch_stage};
 pub use rect::rect_list_gs;
 pub use shader::{
     LAUNCH_SPACE, MESH_PAYLOAD_BYTES, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constant_marks, mesh_launch, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constant_marks, mesh_launch, quad_pixels, quad_place, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -1173,7 +1186,10 @@ fn emit_program(
         EarlyDepth::Off => Some(1),
         EarlyDepth::Exports => Some(2),
     };
-    if let Some(n) = counted {
+    // (A masked twin, `with_pixel_mask`, is the same program once more: not counted again.)
+    if let Some(n) = counted
+        && lower::pixel_mask::pixel_mask_form().is_none()
+    {
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let wave_size = l.wave_size;

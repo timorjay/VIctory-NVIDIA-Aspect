@@ -145,6 +145,13 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // A masked twin (`Shader::masked`, part 3's P9) has the title
+            // shader's hash: its form tells them apart (the plain key stays as
+            // it was).
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
         }
         let described = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
         key.update(described.as_bytes());
@@ -316,6 +323,32 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
         at = next;
     }
     p
+}
+
+/// Part 3's P9: the pipeline with a pixel shader for the console's sample mask
+/// (`super::host_pipeline_masked`) for a draw into views of the formats
+/// `bound`, picked as [`for_formats`] picks one; if it is not made, queued and
+/// `None` at once ([`made_or_start`]). After another fork
+/// (GPL-3.0).
+pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    match p.graphics.as_deref() {
+        Some(g) if variants_on() && p.formats != *bound && super::host::formats_differ(&p.formats, bound) => {
+            made_or_start(variant(p, g, &super::host::formats_for(&p.formats, bound)))
+        }
+        _ => made_or_start(p),
+    }
+}
+
+/// The host pipeline if it is made; otherwise queued (on first use) and `None`
+/// at once, for a draw that has another pipeline to go out with meanwhile.
+/// Not noted for the next run's early start: no title pipeline has its key.
+/// From trustno1-coder/VIctory-NVIDIA 0938dd9 (GPL-3.0).
+fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
+    // (Made already where there are no workers: `start` made it here.)
+    p.made.get()?.as_deref()
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -933,6 +966,30 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Part 3's P9: a pixel shader's masked twin (`Shader::masked`) keeps the
+    /// title shader's hash, is one shader for each form, and gives its
+    /// pipeline a key of its own for each row the position is read from; the
+    /// plain pipeline's key is as before.
+    #[test]
+    fn a_masked_twin_has_a_pipeline_key_of_its_own() {
+        use victory_shader::emit::PixelMask;
+        let vs = super::super::shader("vertex", b"a vertex container of the masked twin test");
+        let ps = super::super::shader("pixel", b"a pixel container of the masked twin test");
+        let key = |shaders: Vec<Arc<Shader>>| Pending::new(shaders, None).key().to_owned();
+        let plain = key(vec![vs.clone(), ps.clone()]);
+        let mut seen = vec![plain.clone()];
+        for position_row in [None, Some(0), Some(2)] {
+            let twin = ps.masked(PixelMask { position_row });
+            assert!(Arc::ptr_eq(&twin, &ps.masked(PixelMask { position_row })), "one twin a form");
+            assert_eq!(twin.hash, ps.hash);
+            assert_eq!(format!("{twin:?}"), format!("{ps:?} masked"));
+            let k = key(vec![vs.clone(), twin]);
+            assert!(!seen.contains(&k), "{position_row:?}: a key of its own");
+            seen.push(k);
+        }
+        assert_eq!(key(vec![vs, ps]), plain);
+    }
 
     #[test]
     fn a_panicking_pipeline_is_refused_and_the_worker_continues() {

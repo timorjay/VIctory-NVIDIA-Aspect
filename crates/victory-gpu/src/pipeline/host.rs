@@ -251,6 +251,15 @@ impl GraphicsState {
     }
 }
 
+/// The same state, its input elements naming its own copies of the names (for
+/// the pipeline of a draw under the console's sample mask,
+/// `super::host_pipeline_masked`; part 3's P9, after another fork, GPL-3.0).
+impl Clone for GraphicsState {
+    fn clone(&self) -> Self {
+        self.with_formats(&self.formats())
+    }
+}
+
 impl GraphicsState {
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
