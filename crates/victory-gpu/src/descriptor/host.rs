@@ -3741,6 +3741,10 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
+        } else if let Some(from) = null_made(NULL_PLAIN) {
+            // (`VICTORY_NULL_COPY`: into the slot at once, not through this
+            // thread's staging slot.)
+            self.copy_from(index, from);
         } else {
             null_view(self.at(index));
             self.put(index);
@@ -6089,9 +6093,136 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
+/// Whether null views are copied from the ones made once
+/// ([`null_copied`]) rather than made by the driver each time
+/// (`VICTORY_NULL_COPY=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs). Every slot the host cannot make a view
+/// for gets one: no host copy yet, a refused or unknown view, a slot unmade
+/// or swept, a dynamic block's first slot, a raw twin cleared. From
+/// CubeB/paradise-fork f34b36d1 (after POMXARK 7b3fec43; it measured
+/// descriptor making at 7.60 -> 5.57 ms a frame) and kylepelham/El1xr
+/// a5a801f3 (a prebuilt null of each shape), GPL-3.0.
+fn null_copy() -> bool {
+    #[cfg(test)]
+    if NULL_COPY_IN_TEST.get() {
+        return true;
+    }
+    crate::asked!("VICTORY_NULL_COPY")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`null_copy`] for this thread's nulls.
+    static NULL_COPY_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The shapes of null view [`null_copied`] keeps: the plain 2D one
+/// ([`made_null_view`]), the raw buffer one ([`made_null_buffer_view`]),
+/// then one per title texture dimension 2..=10 ([`made_null_like`], whose
+/// view depends on the dimension alone).
+const NULL_SHAPES: u32 = 2 + 9;
+const NULL_PLAIN: u32 = 0;
+const NULL_BUFFER: u32 = 1;
+
+/// Since the last frame line: null views copied from those made once, and
+/// made by the driver ([`null_copy`] off, or no heap for them).
+static NULLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame line (`crate::host::split_line`): [`NULLS`] per frame, when
+/// any.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn null_line(frames: f64) {
+    let [copied, made] = [0, 1].map(|i| NULLS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if copied + made == 0 {
+        return;
+    }
+    let f = frames.max(1e-9);
+    tracing::info!(
+        "null views per frame (VICTORY_NULL_COPY {}): {:.1} copied from those made once, {:.1} made by the driver",
+        if null_copy() { "on" } else { "off" },
+        copied as f64 / f,
+        made as f64 / f,
+    );
+}
+
+/// With [`null_copy`], `at` now holds the null view of `shape` made once;
+/// false if the caller is to make it.
+fn null_copied(at: D3D12_CPU_DESCRIPTOR_HANDLE, shape: u32) -> bool {
+    let from = null_made(shape);
+    if let Some(from) = from {
+        copy_one(at, from);
+    }
+    from.is_some()
+}
+
+/// With [`null_copy`], the null view of `shape` made once, to copy from
+/// (counted as copied); else `None` (counted as made: the caller makes it).
+/// The nulls are made on first use, in a heap the card does not see, by the
+/// same functions that make them in place, so a copy holds the same bytes
+/// (`a_copied_null_is_the_made_one`).
+fn null_made(shape: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    struct Nulls {
+        _heap: ID3D12DescriptorHeap,
+        start: usize,
+        step: usize,
+    }
+    // SAFETY: descriptor heaps are free-threaded; the nulls are written once,
+    // before the lock hands them out, and only read after.
+    unsafe impl Send for Nulls {}
+    // SAFETY: as above.
+    unsafe impl Sync for Nulls {}
+    static NULLS_MADE: std::sync::OnceLock<Option<Nulls>> = std::sync::OnceLock::new();
+    let make = || {
+        let host = host()?;
+        // SAFETY: plain object creation.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: NULL_SHAPES,
+                ..Default::default()
+            })
+        }
+        .ok()?;
+        // SAFETY: a live heap.
+        let (start, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
+        made_null_view(slot(NULL_PLAIN));
+        made_null_buffer_view(slot(NULL_BUFFER));
+        // (A dimension's null at the slot of its number.)
+        for dimension in 2..=10u32 {
+            let mut words = [0u32; 10];
+            words[1] = dimension;
+            made_null_like(&words, slot(dimension));
+        }
+        Some(Nulls { _heap: heap, start, step })
+    };
+    let from = if null_copy() {
+        NULLS_MADE
+            .get_or_init(make)
+            .as_ref()
+            .map(|nulls| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: nulls.start + shape as usize * nulls.step })
+    } else {
+        None
+    };
+    NULLS[usize::from(from.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    from
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if !null_copied(at, NULL_BUFFER) {
+        made_null_buffer_view(at);
+    }
+}
+
+/// [`null_buffer_view`] made by the driver.
+fn made_null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -6119,6 +6250,13 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
     }
+    if !null_copied(at, words[1]) {
+        made_null_like(words, at);
+    }
+}
+
+/// [`null_like`] made by the driver (`words[1]` a texture dimension).
+fn made_null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
@@ -6144,6 +6282,13 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if !null_copied(at, NULL_PLAIN) {
+        made_null_view(at);
+    }
+}
+
+/// [`null_view`] made by the driver.
+fn made_null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -6166,6 +6311,53 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every null shape copied with `VICTORY_NULL_COPY` holds the bytes of
+    /// the one the device makes in place (kylepelham/El1xr a5a801f3's test).
+    #[test]
+    fn a_copied_null_is_the_made_one() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        // SAFETY: plain object creation; a heap the card does not see, whose
+        // CPU handles are its descriptors' addresses.
+        let (heap, start, step) = unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            (heap, start, step)
+        };
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
+        // SAFETY: slots of the live heap above, read after their writes.
+        let bytes = |i: usize| unsafe { std::slice::from_raw_parts((start + i * step) as *const u8, step).to_vec() };
+        NULL_COPY_IN_TEST.set(true);
+        let copied = NULLS[0].load(std::sync::atomic::Ordering::Relaxed);
+        null_view(at(0));
+        made_null_view(at(1));
+        assert_eq!(bytes(0), bytes(1), "plain");
+        null_buffer_view(at(0));
+        made_null_buffer_view(at(1));
+        assert_eq!(bytes(0), bytes(1), "buffer");
+        for dimension in 2..=10u32 {
+            let mut words = [0u32; 10];
+            words[1] = dimension;
+            null_like(&words, at(0));
+            made_null_like(&words, at(1));
+            assert_eq!(bytes(0), bytes(1), "dimension {dimension}");
+        }
+        NULL_COPY_IN_TEST.set(false);
+        // (Other tests' nulls may add to it meanwhile, never take from it.)
+        assert!(NULLS[0].load(std::sync::atomic::Ordering::Relaxed) >= copied + 11, "every shape was copied");
+        drop(heap);
+    }
 
     /// Only an sRGB or linear twin of a shader-resource view keeps its own
     /// format, and only where the host casts; the host is asked only then.

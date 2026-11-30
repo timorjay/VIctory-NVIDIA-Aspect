@@ -9403,6 +9403,7 @@ fn split_line(frames: f64) {
     crate::texture::exact_line(frames);
     crate::texture::remap_line(frames);
     crate::descriptor::host::told_line(frames);
+    crate::descriptor::host::null_line(frames);
     crate::shader_cache::line(frames);
     crate::shader_cache::switches_line(frames);
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
