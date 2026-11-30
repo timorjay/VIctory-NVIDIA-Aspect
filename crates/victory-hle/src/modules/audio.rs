@@ -519,6 +519,21 @@ impl Xma {
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
+        // A voice still decoding whose blocks the title takes before they
+        // were written: the decoder fell behind (an ended voice's ring
+        // running out is its end, not that).
+        if slot.as_ref().is_some_and(|voice| !voice.ended) {
+            let ready = blocks_ready(
+                context.field(0, 27, 5),
+                context.field(9, 0, 5),
+                size,
+                context.field(1, 31, 1) == 1,
+            );
+            let past = blocks.min(size).saturating_sub(ready);
+            if past > 0 {
+                note_read_past(index, past);
+            }
+        }
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -563,6 +578,60 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+    }
+}
+
+/// Blocks of a ring of `size` decoded and not yet taken: from the read
+/// block to the write block, or the whole ring when it is full (the two
+/// blocks met and the ring is not `writable`).
+fn blocks_ready(write: u32, read: u32, size: u32, writable: bool) -> u32 {
+    let size = size.max(1);
+    let (write, read) = (write % size, read % size);
+    if write == read && !writable {
+        size
+    } else {
+        (write + size - read) % size
+    }
+}
+
+/// Takes of blocks the decoder had not written yet, since the last report.
+struct ReadPast {
+    takes: u32,
+    blocks: u64,
+    reported: Option<Instant>,
+}
+
+static READ_PAST: Mutex<ReadPast> = Mutex::new(ReadPast {
+    takes: 0,
+    blocks: 0,
+    reported: None,
+});
+
+/// Counts a take of `past` blocks of voice `index` that were not decoded
+/// yet, and reports the counts at most every 5 s ("XMA rings read past what
+/// was decoded"), so that the decoder starving under load shows in the log:
+/// the first at once, then those since the last report when the next comes
+/// 5 s or more after it. From vilocity's ef5db24 (its log line; the
+/// counting here is ours).
+fn note_read_past(index: u32, past: u32) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut s = lock(&READ_PAST);
+    s.takes = s.takes.saturating_add(1);
+    s.blocks += u64::from(past);
+    let now = Instant::now();
+    if s.reported.is_none_or(|at| now.duration_since(at) >= EVERY) {
+        tracing::warn!(
+            takes = s.takes,
+            blocks = s.blocks,
+            last_voice = index,
+            since_ms = ?s.reported.map(|at| now.duration_since(at).as_millis()),
+            "XMA rings read past what was decoded"
+        );
+        *s = ReadPast {
+            takes: 0,
+            blocks: 0,
+            reported: Some(now),
+        };
     }
 }
 
@@ -1033,6 +1102,21 @@ mod tests {
         assert_eq!(parse_xma_priority(Some("-15")), -2);
         assert_eq!(parse_xma_priority(Some("high")), 1);
         assert_eq!(parse_xma_priority(Some("")), 1);
+    }
+
+    #[test]
+    fn blocks_ready_counts_from_read_to_write() {
+        // Empty: the blocks met and the ring can be written.
+        assert_eq!(blocks_ready(3, 3, 8, true), 0);
+        // Full: they met and it cannot.
+        assert_eq!(blocks_ready(3, 3, 8, false), 8);
+        assert_eq!(blocks_ready(5, 2, 8, true), 3);
+        // Wrapped past the ring's end.
+        assert_eq!(blocks_ready(1, 6, 8, true), 3);
+        // Blocks at or past the end are taken modulo the ring.
+        assert_eq!(blocks_ready(9, 8, 8, true), 1);
+        // A ring of no blocks is one block.
+        assert_eq!(blocks_ready(0, 0, 0, false), 1);
     }
 
     #[test]
