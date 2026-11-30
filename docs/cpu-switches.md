@@ -102,11 +102,11 @@ when the set grows.
 | `VICTORY_REFRESH_STAMPS=1\|check` | off | yes | A refresh whose copy was stamped clean and whose pages were not noted since is dropped, with no lock | fpPS4; Biskwit | run `=check` first: the differing count must be 0 |
 | `VICTORY_NOTHING_NEW_BATCH` | off | yes | Up to 32 "nothing new" checks under one journal read; single-page fast path; lookup caches | upstream PR 1373, 1278 | refreshes ms |
 | `VICTORY_TITLE_RANGE` | off | yes | A title copy flushes only the refreshes it overlaps (other views included) | VIctory-lap, naixue2233 | `VICTORY_REFRESH_CHECK=1` |
-| `VICTORY_COPY_SCOPED` | **on** | yes | A title copy or a copy at its place forgets only the copies refreshed ahead whose range it touches (other views' pages whole), while the submission's one asking stands; `Step::Run` and too many views forget all. Not measured here (another fork: -2.2 ms median, RX 6800) | Another fork | frame line "VICTORY_COPY_SCOPED", `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_COPY_SCOPED` | **on** | yes | A title copy or a copy at its place forgets only the copies refreshed ahead whose range it touches (other views' pages whole), while the submission's one asking stands; `Step::Run` and too many views forget all. In-run here -0.51 ms of frame, preparing -1.31 ms (another fork: -2.2 ms median, RX 6800) | Another fork | frame line "VICTORY_COPY_SCOPED", `VICTORY_REFRESH_CHECK=1` |
 | `VICTORY_DECLARE_ACROSS_LISTS` | off | yes | A repeated declaration of shader writes in one submission is skipped | Kemerd | |
 | `VICTORY_BATCH_DECLARED` | off | yes | Declared ranges gathered as the steps run; `joined()` in place | upstream PR 1345 | |
 | `VICTORY_SEND_COPIED_FIND` | off | yes | Card copies found by start, not a walk of all | Kemerd | |
-| `VICTORY_ONE_JOIN` | off | yes | One wait for helpers per submission: refreshes are handed over and waited for only before title writes, shader use, snapshots and sending | RPCS3 offload; research 16 | captures, `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_ONE_JOIN` | off | yes | One wait for helpers per submission: refreshes are handed over and waited for only before title writes, shader use, snapshots and sending. Measured 2026-11-30: -0.15 +- 0.80, then +1.09 ms of frame; stays off | RPCS3 offload; research 16 | captures, `VICTORY_REFRESH_CHECK=1` |
 | `VICTORY_FLUSH_BESIDE` | off | yes | The last flush runs on its own thread while preludes are recorded | El1xr 4c9f4e9b | |
 | `VICTORY_RESET_ASIDE` | **on** | yes | A list's prelude is reset with the list, off the submitting thread | El1xr 5875dfcc | `VICTORY_D3D12_DEBUG=1` once |
 | `VICTORY_COPIED_SHARED` | off | yes | `Shadow::copied` read under a shared lock | El1xr 604d1212 | |
@@ -174,8 +174,24 @@ The all-zero scans in `texture.rs` now check 64 bytes at a time, with no switch:
 |---|---|---|---|
 | `VICTORY_WATERFALL_SHAPE` | off | Waterfall loops proven read-only by their shape run as one pass | Neo 37b0ace, LowStutter d780a1f |
 | `VICTORY_DISJOINT_BARRIERS` | off | LDS barriers between writes proven disjoint are left out | VIctory-Hydra |
+| `VICTORY_GUARDED_DESCRIPTORS` | **on** (2026-11-30) | The descriptor tracer counts an access's own EXEC guard, so the glass transmission program (2da4beb386509b77) gets its 32-lane form: the black-glass fix | edsuuu; trustno1-coder 545f89019e |
+| `VICTORY_MESH_LOOP_EXITS` | **on** | A mesh loop closed by a jump stops at the limit through its own exit, not a `ret` | trustno1-coder 6bbb6bca |
+| `VICTORY_NAN_SCRUB_STORE_INF` | **on** | Under the NaN scrub, image stores keep their infinities (the sun's black disc) | vilocity 767369a1; another fork |
+| `VICTORY_HDR_CLAMP` | **on** | Colour exports held to +-65,024 after the scrub; NaN written as it is | Leila 0011, 0013 |
+| `VICTORY_SCALAR_MINMAX_SCC` | **on** | `s_min`/`s_max` set SCC when the first source wins | Leila 0011 |
+| `VICTORY_LSHL_ADD_SCC` | **on** | `s_lshl{1..4}_add_u32` set SCC to their carry | ReVIctory 9c99926 |
+| `VICTORY_CVT_SATURATE` | **on** | Float-to-integer conversions clamp their operand first | ReVIctory a892756 |
+| `VICTORY_DIV_FIXUP_ZERO_FIRST` | **on** | `v_div_fixup_f32`'s zero cases before a NaN quotient | cool_fox 2b2b00fa; trustno1-coder feb90ade |
+| `VICTORY_NULL_VIEW_SIZE` | **on** | A null view's size fields read as one texel and one level | Leila 0011 |
+| `VICTORY_LEGACY_FMA` | **on** | The legacy multiply-add fused, sources flushed, a zero factor +0 | Leila 0011 |
+| `VICTORY_WATER_ALL_WRITE` | **on** | Every lane stores the water's tiled light column | foxhound 85b56b99 |
+| `VICTORY_WATER_LOCAL_PLAIN` | off | The water's tiles with lamps take the plain list (drops their glow in the water's volume) | foxhound 85b56b99 |
+| `VICTORY_PAIRED_FOR=<hash>[,..]` | none | Wave64 programs named take the paired form first | Another fork |
+| `VICTORY_LDS_BOUNDS_EXEMPT=<hash>[,..]` | the face network's 25 programs | Programs whose LDS accesses are not bounded to their header's size; `=0`: none | trustno1-coder 9eb44fa6 |
 
-Both are in the shader cache's key, so each setting has its own cache. Measure warm runs only, by card time.
+All of these are in the shader cache's key, so each setting has its own cache. Measure warm runs only, by card time.
+The rows from `VICTORY_GUARDED_DESCRIPTORS` down (2026-11-30) are correctness fixes, judged by tests and captures, not card time
+([CHANGES.md](../CHANGES.md)).
 
 ## 9. Third round (`CPU-WORK` after `8a66ccc`)
 
@@ -207,7 +223,7 @@ smaller gains here.
 | Switch | Default | A/B | What | Source | Check |
 |---|---|---|---|---|---|
 | `VICTORY_DIRECT_CONSTANTS` (+ `_ORDER`) | off | yes | A table's constant view shown on its host copy instead of filled into upload memory at submission. The view is given back to its fill whenever its bytes could differ from the fill's. `_ORDER` lets draws read earlier card writes of their own submission in queue order, which changes the picture | 0038 (all of their submitting thread's waits, 170-590 ms a frame) | captures; `VICTORY_REFRESH_CHECK=1`; debug layer once |
-| `VICTORY_WATCH_RESERVATION` | off | yes | The submission's asking cut at reservation ends. Views and guarded groups are not sent to the kernel | 0045 (heavy median 129 -> 110 ms) | kernel askings and refusals; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_WATCH_RESERVATION` | **on** (`2dc1805`; `=0` off) | yes | The submission's asking cut at reservation ends. Views and guarded groups are not sent to the kernel. Here: -0.78 +- 0.78 ms of frame, preparing -0.78 +- 0.44 ms (section 17) | 0045 (heavy median 129 -> 110 ms) | kernel askings and refusals; `VICTORY_REFRESH_CHECK=1` |
 | `VICTORY_TRIM_SUBMIT_CLOCKS`, `VICTORY_REFRESH_SCRATCH` | off; **on** for `REFRESH_SCRATCH` | yes | One clock read per row of timed steps; no range list while the submission's asking stands; per-thread page buffers | 0053 | preparing ms (small) |
 | `VICTORY_NO_DRAWS` | off | yes | Diagnostics only: nothing drawn (black), to measure the CPU floor | 0061 | not for play |
 | `VICTORY_ASYNC_PRESENT` (+ `VICTORY_FRAMES_AHEAD=2`) | off | yes | With `VICTORY_ASYNC_SUBMIT=1`: the title's present returns while at most n of its frames are not done. Adds up to n frames of latency, not blur | 0046, 0048 (p95 568 -> 262 ms) | latency; scene cuts with `SOFT_VIEWS` |
@@ -222,7 +238,7 @@ smaller gains here.
 | `VICTORY_FETCH_QUEUE2` | off | yes | `card_back`'s fetch on a second copy queue | 0040 | only without the relay or with `LATE_WAIT=1` |
 | `VICTORY_SIZE_FROM_PC` | off | no | Card buffers (256/512/1,024 MB) and helper count from the PC's size, where nothing else set them. Note: 1,024 MB is below the 2,048 MB default for large cards | Kelvaroq launcher | peak VRAM |
 | `VICTORY_ADAPTER_PREFER_HIGH` | off | no | The high-performance adapter (`EnumAdapterByGpuPreference`), for hybrid laptops; `VICTORY_ADAPTER` wins | issue #29 | log names both adapters |
-| `VICTORY_WAVE64_PAIRED` | off | no (shader) | Wave64 programs still refused after every other retry translated with two console lanes per host lane | 0052 (6 -> 1 refused pipelines, but slower and one crash there) | black or red blocks; long runs |
+| `VICTORY_WAVE64_PAIRED` | off; **launcher 1** (`5d32641`) | no (shader) | Wave64 programs still refused after every other retry translated with two console lanes per host lane. Here: refused compute pipelines 7 -> 1, +1.1 fps (-1.1 to 3.3), no device loss in three 150 s pairs | 0052 (6 -> 1 refused pipelines, but slower and one crash there) | black or red blocks; long runs |
 | `VICTORY_UMA_POOL` (+ `_COMMIT_MB=8192`, `_OPEN_MB=256`) | off | no | The title's physical pages in 64 MiB pagefile slabs, committed while under the cap, so the card can open them. Refused on 16 GB PCs unless both caps are set | 0063 | `VICTORY_INPLACE_PROBE=2` first; commit charge |
 | `VICTORY_UMA` | off | no | With the pool: constant-buffer fills whose source is in a slab point their slot at it instead of being copied | 0063 | **captures mandatory**: the card reads constants when it runs |
 
@@ -409,6 +425,41 @@ CPU-WORK-2's 16 switches for the title's threads (four a run): none helped; `GUA
 | `VICTORY_CARD_STEPS=1` | launcher 2 | no | +0.4 fps (-2.0 to 2.8): no difference |
 | Part 2 as a whole (`7ce7137` against `003098b`) | | | median -1.4 fps (-4.7 to 1.9), lowest 5 % +0.7 (0.4 to 1.0), p95 -3.8 ms |
 | Picture and correctness fixes (see CHANGES.md) | on | | |
+
+## 17. After a played session (2026-11-30)
+
+The same PC and method as section 14 (`VICTORY_AB=23`, 900 s runs, fitted against draws a frame; launch A/Bs are
+`scripts/ab.ps1`, three 300 s pairs). A 65-minute played session found the title's submitting thread to be the
+frame's wall: 6.6 % of it in `NtGetWriteWatch`, 4.4 % in `card_dirty`'s walk, 4.0 % in the process heap.
+
+| Switch | Default | A/B | Source | Measured here |
+|---|---|---|---|---|
+| `VICTORY_GPU_READ_ONLY_NO_BACK` | **on** (`60e6bb2`) | yes | Another fork | in-run -1.50 +- 0.54, then -3.41 +- 0.83 ms of frame (waits behind the card -1.38); launch +1.2 fps (0.5 to 1.9), p95 -1.5 ms |
+| `VICTORY_CARD_TOUCHED_LIST` | **on** (`bdfc82b`) | yes | ours | -1.23 ms of frame |
+| `VICTORY_WATCH_RESERVATION` | **on** (`2dc1805`) | yes | kelvaroq 0045 | -0.78 +- 0.78 ms of frame, preparing -0.78 +- 0.44 |
+| `VICTORY_COPY_SCOPED` | **on** | yes | Another fork | -0.51 ms of frame, preparing -1.31 ms |
+| `VICTORY_INDEX_HEAP_SPANS` | **on** | yes | Another fork | |
+| `VICTORY_TEXTURE_TURN_MAX` | **64** (`ee1acc9`; 8: as before) | yes (64 and 8) | foxhound PR 83; another fork | -0.38 +- 0.60 ms of frame, refreshes -0.58 +- 0.31, waits behind -1.05 +- 0.42, CPU -16.6 ms a frame |
+| `VICTORY_ALLOCATOR=mimalloc` | **launcher** (`1a60ceb`) | no | | about +0.5 fps, -2.5 ms on the submitting thread (earlier); memory levels off at about 18.9 GB in play |
+| `VICTORY_TITLE_AFFINITY=spread` | **launcher** (`3584df3`) | no (at start) | ours | +0.5 fps (-0.2 to 1.1), lowest 5 % +0.8, p95 -1.3 ms, preparing -1.3 ms |
+| `VICTORY_WAVE64_PAIRED=1` | **launcher** (`5d32641`) | no (shader) | kelvaroq 0052 | refused compute pipelines 7 -> 1, +1.1 fps (-1.1 to 3.3), lowest 5 % +3.9, p95 -27.8 ms (three 150 s pairs) |
+| `VICTORY_SWEEP_EVERY_MS` | **15000** (1500: as before) | no | Leila 0007 | |
+| `VICTORY_LIBRARY_SAVE_PLAY_MB` | **256** (0: every save) | no | Another fork | frame lines within 6 s of a save: median 18.2 fps against 20.4 |
+| `VICTORY_PAINTED_EVERY` | **16** (0: no more looks) | no | trustno1-coder cbf5d68d, 76db3ec3 | picture fix |
+| `VICTORY_PARTIAL_WRITTEN` | **on** | yes | trustno1-coder dbba4ad7 | picture fix |
+| `VICTORY_UPLOAD_GUARD` | **on** | no | trustno1-coder e530c003 | picture fix |
+| `VICTORY_UNORDERED_NOW_KB` | **1024** (0: as before) | no | foxhound 39e33eb0 | picture fix |
+| `VICTORY_SAMPLE_MASK` | **on** | no | trustno1-coder 0938dd9; another fork | picture fix |
+| `VICTORY_WAITING_AGAIN` (+ `_TARGETS`, `_WRITES`) | off | yes | ReVIctory e3444a65 | picture fix, pending a played check |
+| `VICTORY_THIN_BAKE` | **2** (with `VICTORY_THIN=1` only) | yes | edsuuu; trustno1-coder 1586707f | picture fix |
+| `VICTORY_HEAP_SYNC_FIRST` | off | yes | | +0.20 |
+| `VICTORY_WATCH_HOT` | off | yes | | +0.50 |
+| `VICTORY_ONE_JOIN` | off | yes | | -0.15 +- 0.80, then +1.09 |
+| `VICTORY_PLACED_SHARED` | off | yes | ours | **+6.64 +- 0.67**, then +1.94 +- 0.40 with one copy a list (the settle 0.9 -> 0.0 a frame) |
+| `VICTORY_NULL_COPY` | off | yes | paradise-fork f34b36d1; El1xr a5a801f3 | -0.50 +- 0.55: noise |
+| `VICTORY_THIN=1` with `VICTORY_DYNAMIC_SLOTS=393216` | launchers: `THIN=0` | no | foxhound 16605151 | ran out of dynamic slots, dropped draws, flicker: rejected |
+
+Picture and translator fixes of the same day, and the switches read at translation: section 8 and CHANGES.md.
 
 ## Not done, or partial
 

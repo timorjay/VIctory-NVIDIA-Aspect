@@ -129,7 +129,7 @@ wait for the second is on in every set.
 | Rainbow, pixelated skin | A texture refresh that does not wait for the runtime's remapping fills its upload from pages not there yet | Always: `VICTORY_TEXTURE_NO_WAIT=0` (no frame-rate cost measured) |
 | Some views far too bright | Without rays the light probes keep the sky's light indoors, and the fog takes it too | Always: `VICTORY_AMBIENT_AIR=1.5` (fog at most 1.5 times the light around), `VICTORY_AMBIENT_MOST=2` (new, `ambient.rs`; was a fixed 4) |
 | The picture stops until you look away | A pipeline that takes longer than the wait was waited for again in every frame it was in view | Always: each pipeline is waited for once at most (`VICTORY_PIPELINE_WAIT_ONCE`, on; `pipeline/make.rs`; the problem of fxceless issue 1181) |
-| Black blobs on faces and in the air | A NaN that a shader writes is spread by blur and the temporal upscaler | Always: `VICTORY_NAN_SCRUB=1` (new, `emit/lower.rs`): colours and image stores with NaN become 0; NaN in the fog volume is cleared too. `VICTORY_NAN_SCRUB=2` (opt-in, to compare) leaves image-store data that no float operation made, so integer images are not zeroed |
+| Black blobs on faces and in the air | A NaN that a shader writes is spread by blur and the temporal upscaler | Always: `VICTORY_NAN_SCRUB=3` (`emit/lower.rs`; the launcher's value since 2026-11-30, 1 before): colours and image stores with NaN become 0, and a colour's infinity becomes the largest finite value (+-64512) with its sign; NaN in the fog volume is cleared too. Mode 1 made infinities 0 as well, which drew the sun's disc black. Image stores keep their infinities (`VICTORY_NAN_SCRUB_STORE_INF`, on), and colours are held to +-65,024 (`VICTORY_HDR_CLAMP`, on). `VICTORY_NAN_SCRUB=2` (opt-in, to compare) leaves image-store data that no float operation made, so integer images are not zeroed |
 
 Known faults left: the common room by its sunlit windows still goes beige and
 hazy (sky light in the fog); smearing when the camera moves fast at half scale
@@ -274,6 +274,67 @@ Also in, on by default:
     allocators; over the card's line, dead
     render-target copies go before live textures (`VICTORY_DEAD_TARGETS=0`:
     not).
+  - set by `scripts\play-nvidia.ps1` since 2026-11-30 (and so by `autotest.ps1`
+    and `ab.ps1`; [CHANGES.md](../CHANGES.md)): `VICTORY_NAN_SCRUB=3` (see the
+    table); `VICTORY_WAVE64_PAIRED=1`, a wave64 program the card refuses tried
+    once more with two console lanes per host lane (refused compute pipelines
+    7 -> 1 here, +1.1 fps); `VICTORY_AMBIENT_ALPHA=4`, the light transparent
+    surfaces and particles take from around them held to 4 times the light
+    around (unset or 0: as the title has it); `VICTORY_TITLE_AFFINITY=spread`,
+    the title's processor masks spread over the cores (+0.5 fps);
+    `VICTORY_ALLOCATOR=mimalloc` (`=system`: the process heap).
+  - the submitting thread (2026-11-30; each `=0` turns it off):
+    `VICTORY_GPU_READ_ONLY_NO_BACK`, shader writes over title memory the title
+    made GPU read-only are not copied back (+1.2 fps here);
+    `VICTORY_CARD_TOUCHED_LIST`, only the copies in card memory touched since
+    their mark was taken are asked at a submission; `VICTORY_WATCH_RESERVATION`,
+    the write-watch asking cut at reservation ends; `VICTORY_COPY_SCOPED`, a
+    title write forgets only the copies refreshed ahead it touches;
+    `VICTORY_INDEX_HEAP_SPANS`, the heap buffer pass's spans kept indexed as
+    slots change. `VICTORY_TEXTURE_TURN_MAX=64`: a quiet texture's hash turns
+    back off up to every 64th frame (8: as before). `VICTORY_SWEEP_EVERY_MS`
+    (15000): the sweep that waits for every flight to land comes every 15 s,
+    and every 1.5 s while memory is pressed (1500: always, as before).
+    `VICTORY_LIBRARY_SAVE_PLAY_MB` (256): a pipeline library larger than this is
+    saved only at exit (0: every save, as before).
+  - picture fixes (2026-11-30; each `=0` turns it off):
+    `VICTORY_GUARDED_DESCRIPTORS` (black glasses, smoke and raindrops on glass),
+    `VICTORY_EARLY_DEPTH` with `VICTORY_EARLY_DEPTH_COVERAGE_LATE` and
+    `VICTORY_EARLY_DEPTH_KILL_LATE` (objects through hair),
+    `VICTORY_SAMPLE_MASK` (the title's sample mask, used to fade between
+    levels of detail), `VICTORY_UPLOAD_GUARD` (a face in noise or black about
+    one launch in three), `VICTORY_PARTIAL_WRITTEN` (a partly mapped texture
+    read again the frame after a write), `VICTORY_WATER_ALL_WRITE` (dark blocks
+    on water). `VICTORY_PAINTED_EVERY=16`: memory a texture's looks found
+    painted is looked at every 16 frames for good (at most 120; 0: no more
+    looks). `VICTORY_UNORDERED_NOW_KB=1024`: small unordered-access textures
+    get their host copies with their views (the terrain's page table; 0: as
+    before). The rain particles' `ds_sub` and the four particle emitters from
+    models (`VICTORY_WAVE_WIDE=0` turns these off too) are no longer refused,
+    mesh records `(n, 0, 0)` draw, and the ocean's height map is read back in
+    its console layout: no switch.
+  - translator corrections (2026-11-30; in the shader cache's key, each `=0`
+    turns it off): `VICTORY_MESH_LOOP_EXITS`, `VICTORY_NAN_SCRUB_STORE_INF`,
+    `VICTORY_HDR_CLAMP`, `VICTORY_SCALAR_MINMAX_SCC`, `VICTORY_LSHL_ADD_SCC`,
+    `VICTORY_CVT_SATURATE`, `VICTORY_DIV_FIXUP_ZERO_FIRST`,
+    `VICTORY_NULL_VIEW_SIZE`, `VICTORY_LEGACY_FMA`. The face network's 25
+    programs keep shared memory past their header's size
+    (`VICTORY_LDS_BOUNDS_EXEMPT=<hash>[,..]` replaces the list, `=0` exempts
+    none).
+  - audio (2026-11-30): `VICTORY_DSP_CONVOLVE` (`=0` off), the audio DSP's
+    mono convolutions on the CPU (phone calls, TVs, radios, reverb), scaled by
+    `VICTORY_DSP_GAIN` (2); `VICTORY_XMA_PRIORITY` (1, above normal; -2 to 2)
+    for the XMA decoder thread; `VICTORY_XMA_REFILL` (`=0` off), an ended voice
+    resumes when the title refills it.
+  - `VICTORY_LIBRARY_KEEP_MB` (1024; 0: never): at the end of a run a pipeline
+    library past it is rebuilt with the pipelines the run used.
+  - `victory warm` marks pipelines done by their library name too, so after a
+    translator change only pipelines whose translation changed are made again,
+    and loads the runs' pipeline library read-only (`VICTORY_WARM_LIBRARY=0`:
+    not).
+  - the window's title reads `<title's caption> | VINA`, set once;
+    `VICTORY_TITLE_STATS=1` adds fps, ms a frame and draws every second, as
+    before.
 
 Also in, off by default:
 
@@ -345,7 +406,10 @@ Also in, off by default:
   measurable gain here, and a texture it missed would show stale.
 - `VICTORY_ALLOCATOR=mimalloc`: the runtime's own heap is mimalloc instead of
   Windows' process heap. About 0.5 fps more and 2.5 ms less on the submitting
-  thread here, but about 1.1 GB more private memory, so it is off by default.
+  thread here, but about 1.1 GB more private memory. Off in the runtime, but
+  `scripts\play-nvidia.ps1` sets it since 2026-11-30 (in play the memory levels
+  off at about 18.9 GB on this 31 GB PC); `VICTORY_ALLOCATOR=system` gives the
+  process heap.
 - `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_SPANS_QUICK=1`, `VICTORY_SYNC_FINE=1`
   (readmet3xt-lab): the heaps' records read where they are, the spans' lock
   spared, finer jobs. Measured only on an AMD fork: compare them with `-More`.
@@ -374,7 +438,10 @@ Also in, off by default:
   the title yet. Check device removal over many starts before trusting it.
 - `VICTORY_TEXTURE_HASH_EVERY=<frames>` (8): how often a guarded texture the
   guard saw no write to is hashed, by turns (`VICTORY_AB`: 64 and 8). A change
-  made through another view shows up to that many frames late.
+  made through another view shows up to that many frames late. Since
+  2026-11-30 a turn that finds nothing doubles that texture's interval up to
+  `VICTORY_TEXTURE_TURN_MAX` frames (64; 8: as before), and a change found sends
+  it back to every 8th.
 - `VICTORY_ASK_SERIAL=1`: one resetting write-watch asking at a time (a
   reported kernel race between disjoint askings of one reservation; not seen
   here). `VICTORY_ASK_EARLY` can now be switched by `VICTORY_AB`, and
@@ -411,10 +478,14 @@ Also in, off by default:
 - `VICTORY_MEMORY_COPY_STEP=1`: `CopyMemoryToMemoryX` is deferred as a buffer
   copy. Within the noise here.
 - `VICTORY_NAN_SCRUB=3`: as 1, but an infinity becomes the largest finite
-  value (+-64512) instead of 0. Untested with every pipeline made.
+  value (+-64512) instead of 0. The launcher's value since 2026-11-30 (see the
+  table above).
 - `VICTORY_TITLE_AFFINITY=none`: the title's own processor masks for its threads
   (`SetThreadGroupAffinity`) are not set. The log names every mask it asks for.
-  No difference here (4 pairs).
+  No difference here (4 pairs). `VICTORY_TITLE_AFFINITY=spread` (the launcher's
+  value since 2026-11-30): each processor a mask names becomes one of this PC's
+  by its cores, the title's 0-7 the first logical processor of every core and
+  the rest the second ones; +0.5 fps here (3 pairs).
 - `VICTORY_HEAP_TRIM_S=<seconds>`: the process heap's free pages are given back
   that often; the log says how long each took and what it gave back.
 - Diagnostics builds also log the host's capabilities once ("host
@@ -426,6 +497,39 @@ Also in, off by default:
 - `VICTORY_CAPTURE_TRIGGER=<file>` (diagnostics builds): the next frame is
   captured when that file appears, as with F9; `VICTORY_CAPTURE_POWERS_UNTIL=<n>`
   leaves out the powers of two above frame n. `scripts\autotest.ps1` uses both.
+- `VICTORY_OVERLAY=1` (`play-nvidia.ps1 -Overlay`): a box at the top left of the
+  picture, black at 50 % opacity with outlined white letters, of fps and ms a
+  frame, draws and those dropped, video memory in use of the budget, and host
+  pipelines being made, painted again once a second. Captures never show it.
+  `scripts\autotest.ps1` and `ab.ps1` turn it on in every run since
+  2026-11-30 (`-NoOverlay`: off).
+- Picture switches to judge by eye (2026-11-30; [CHANGES.md](../CHANGES.md)):
+  - `VICTORY_WAITING_AGAIN=1`: a texture whose view is written again, in a
+    later frame, into a slot that waits for it gets its host copy then (the
+    car blinker lamps). `VICTORY_WAITING_AGAIN_TARGETS=1` includes targets,
+    `VICTORY_WAITING_AGAIN_WRITES=1` targets whose unordered-access view was
+    written again. Off pending a played check; video memory is near full.
+  - `VICTORY_AMBIENT_REFLECT=<n>` (with `VICTORY_AMBIENT_REFLECT_IN=<names>`):
+    reflections held after their temporal resolves to n times the light
+    around; `VICTORY_REFLECT_MOST=<f>`: the reflections' history held to f
+    times the room's mean; `VICTORY_AMBIENT_TYPICAL_BOUND=1`: the title's own
+    light bounded by the estimate or its own typical light, whichever is more.
+    For glossy surfaces blown out white indoors.
+  - `VICTORY_WATER_LOCAL_PLAIN=1`: the water's tiles with lamps take the plain
+    light list, for a host where that program loops to its limit; it drops the
+    lamps' glow in the water's volume.
+  - `VICTORY_PAIRED_FOR=<hash>[,..]` (16 hex digits of a program's BLAKE3, as
+    the log names programs): those wave64 programs take the paired form first.
+    None named.
+- Video memory (2026-11-30): `VICTORY_ROOM_REAL=1`, no room for new textures
+  while the card's memory in use as the system counts it is within 256 MB of
+  its budget; `VICTORY_ROOM_BY_BLOCKS=1`, the idle sweep counts only empty
+  blocks and holes in blocks at least half held as room.
+- Measured and left off (2026-11-30; [cpu-switches.md](cpu-switches.md)
+  section 17): `VICTORY_PLACED_SHARED=1` (+6.64, then +1.94 ms of frame),
+  `VICTORY_NULL_COPY=1` (noise), `VICTORY_ONE_JOIN=1` (+1.09 ms). Thin lists
+  (`VICTORY_THIN=1`) with `VICTORY_DYNAMIC_SLOTS=393216` ran out of dynamic
+  slots, dropped draws and flickered: rejected.
 
 ## Resolutions
 
