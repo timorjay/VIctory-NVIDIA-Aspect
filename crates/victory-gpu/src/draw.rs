@@ -428,6 +428,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Direct table entries brought up to date in this list, and as of what
+    /// (`VICTORY_DIRECT_MEMO`, [`State::table_entry_memo`]).
+    direct_ready: std::collections::HashMap<(u64, ResourceType), DirectReady, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -496,6 +499,13 @@ static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::n
 #[cfg(feature = "diagnostics")]
 pub(crate) fn bind_line(frames: f64) {
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
+    let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
+    if kept + made > 0.0 {
+        tracing::info!(
+            "direct table entries per frame: {kept:.0} left as the list had them, {made:.0} brought up to date \
+             (VICTORY_DIRECT_MEMO)"
+        );
+    }
     if !bind_dirty() && !bind_scratch() && set + skipped + scratch == 0.0 {
         return;
     }
@@ -542,6 +552,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.direct_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1286,13 +1297,16 @@ impl State {
         // it did); everything else starts as made. A list is reset and fills
         // its maps again many times a second (list review RC-4).
         let mut fresh_tables = std::mem::take(&mut self.fresh_tables);
+        let mut direct_ready = std::mem::take(&mut self.direct_ready);
         let mut root_srv_slots = std::mem::take(&mut self.root_srv_slots);
         let mut root_uav_slots = std::mem::take(&mut self.root_uav_slots);
         fresh_tables.clear();
+        direct_ready.clear();
         root_srv_slots.clear();
         root_uav_slots.clear();
         *self = State::default();
         self.fresh_tables = fresh_tables;
+        self.direct_ready = direct_ready;
         self.root_srv_slots = root_srv_slots;
         self.root_uav_slots = root_uav_slots;
         self.pipeline = pipeline as usize;
@@ -4050,7 +4064,7 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -4061,6 +4075,10 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // (Unordered access is never left out: each records the shader's writes.)
+        if u.kind != ResourceType::Uav && direct_memo() {
+            return self.table_entry_memo(list, u.kind, handle, host, index);
+        }
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
@@ -4069,6 +4087,68 @@ impl State {
             } else {
                 host.slot_tabled(index);
             }
+        }
+    }
+
+    /// [`State::table_entry`] with a memo per list (`VICTORY_DIRECT_MEMO`; off
+    /// by default): a direct entry whose record, the list's epoch
+    /// ([`HostList::epoch`]), the frame, the tested depth target and whether
+    /// the stage stores are all as when this list last brought it up to date
+    /// is left as it is, as a table the list made is ([`FreshTable::ready`]):
+    /// nothing in the list changed that bringing it up to date depends on.
+    /// From crossducking/RAZDA4A-XEN pull request 10, patch 6/6 (6d62e1f5,
+    /// RAZDA4A XEN): 95 % hits, list binding 171 -> 145 ms a frame across
+    /// list threads on an RX 9070 XT / 9950X3D, no frame-rate change there
+    /// (its submitting thread bound the frame). Here the recording threads
+    /// set the frame more often.
+    fn table_entry_memo(
+        &mut self,
+        list: &HostList,
+        kind: ResourceType,
+        handle: u64,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+    ) {
+        // SAFETY: a descriptor slot in title memory (its heap holds `handle`).
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let tested = TESTED_DEPTH.get();
+        let now = DirectReady {
+            epoch: list.epoch(),
+            frame: crate::frame::current(),
+            tested: tested.0,
+            stores: STORES.get(),
+            words,
+            depth: false,
+        };
+        let key = (handle, kind);
+        if let Some(known) = self.direct_ready.get(&key)
+            && known.same(&now)
+        {
+            DIRECT[0].add(1);
+            if known.depth {
+                TESTED_DEPTH.set((tested.0, true));
+            }
+            return;
+        }
+        DIRECT[1].add(1);
+        let Some(view) = host.mirror(index, handle, true) else {
+            self.direct_ready.remove(&key);
+            return;
+        };
+        TESTED_DEPTH.set((tested.0, false));
+        readable(list, kind, &view);
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+        // Up to date by this draw: not the texture pass's to make.
+        if crate::descriptor::host::is_texture_view(&view) {
+            host.texture_slot_tabled(index, true);
+        } else {
+            host.slot_tabled(index);
+        }
+        if self.direct_ready.len() < MOST_DIRECT_READY || self.direct_ready.contains_key(&key) {
+            // (The epoch as it is now: what this changed itself it need not
+            // do again.)
+            self.direct_ready.insert(key, DirectReady { epoch: list.epoch(), depth, ..now });
         }
     }
 
@@ -5268,6 +5348,44 @@ struct FreshTable {
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 
+/// Whether direct table entries are left as they are when nothing they
+/// depend on changed in the list (`VICTORY_DIRECT_MEMO=1`, or the sweep's
+/// umbrella `VICTORY_SWEEP_LOW`; off by default; in-run A/B by either name;
+/// [`State::table_entry_memo`]).
+fn direct_memo() -> bool {
+    crate::asked!("VICTORY_DIRECT_MEMO") || crate::switch::sweep_low()
+}
+
+/// The most direct entries a list remembers ([`State::direct_ready`]).
+const MOST_DIRECT_READY: usize = 8192;
+
+/// Direct table entries left as they were ([`State::table_entry_memo`]),
+/// and those brought up to date with the memo on, since the last frame line.
+static DIRECT: [crate::striped::Striped; 2] = [const { crate::striped::Striped::new() }; 2];
+
+/// A direct table entry as a list last brought it up to date
+/// ([`State::table_entry_memo`]): the list's epoch after, the frame, the
+/// tested depth target, whether the stage stores, the record; and whether
+/// the entry was of the tested depth target.
+#[derive(Clone, Copy)]
+struct DirectReady {
+    epoch: u64,
+    frame: u64,
+    tested: usize,
+    stores: bool,
+    words: [u32; 3],
+    depth: bool,
+}
+
+impl DirectReady {
+    /// Whether nothing the entry's bringing up to date depends on changed
+    /// from `self` to `now`.
+    fn same(&self, now: &DirectReady) -> bool {
+        (self.epoch, self.frame, self.tested, self.stores, self.words)
+            == (now.epoch, now.frame, now.tested, now.stores, now.words)
+    }
+}
+
 /// Whether a table a list reads again, with nothing changed in the list
 /// since, is left as it is (`VICTORY_READY_ONCE=0`: every entry is gone
 /// through again at every draw).
@@ -5671,6 +5789,23 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod direct_memo_tests {
+    use super::DirectReady;
+
+    /// (RAZDA4A-XEN 6d62e1f5's test.)
+    #[test]
+    fn a_direct_entry_is_the_same_only_if_all_it_depends_on_is() {
+        let was = DirectReady { epoch: 5, frame: 9, tested: 0, stores: true, words: [1, 2, 3], depth: true };
+        assert!(was.same(&DirectReady { depth: false, ..was }));
+        assert!(!was.same(&DirectReady { epoch: 6, ..was }));
+        assert!(!was.same(&DirectReady { frame: 10, ..was }));
+        assert!(!was.same(&DirectReady { tested: 0x1000, ..was }));
+        assert!(!was.same(&DirectReady { stores: false, ..was }));
+        assert!(!was.same(&DirectReady { words: [1, 2, 4], ..was }));
     }
 }
 
