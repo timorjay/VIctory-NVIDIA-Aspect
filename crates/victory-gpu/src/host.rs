@@ -607,6 +607,53 @@ fn sweep() {
     let_go_stale_chunks();
 }
 
+/// How long between sweeps made behind flights (with the present sent ahead,
+/// [`late_free_present`]): each settles everything in the air first, and
+/// that frame took 36 to 82 ms instead of about 31 on an RTX 5070 Ti, a
+/// stutter every 1.5 s. While memory is not pressed they come every
+/// `VICTORY_SWEEP_EVERY_MS` (15,000 unless set; 1,500 as before), and every
+/// 1.5 s while it is: the card past the share textures are made up to
+/// ([`crate::resource::room_lately`]: textures are held back for room then,
+/// and the sweep lets idle ones go), or the PC's memory nine-tenths used.
+/// Looked at twice a second. From tshadofr/Leila patch 0007 (ALi, GPL-3.0,
+/// on upstream 93008750; there the slowest 1 % of frames 60 -> 39 ms); its
+/// RAM test (residency thresholds) is the memory load here.
+fn sweep_every_ms() -> u64 {
+    const PRESSED_MS: u64 = 1500;
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
+    });
+    if every <= PRESSED_MS {
+        return every;
+    }
+    static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let now = now_ms();
+    if now >= LOOKED.load(Ordering::Relaxed) + 500 {
+        LOOKED.store(now, Ordering::Relaxed);
+        let card = !crate::resource::room_lately();
+        let pressed = card || memory_load() >= 90;
+        if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+            tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+        }
+    }
+    if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+}
+
+/// The share of the PC's memory in use, in percent (`GlobalMemoryStatusEx`).
+fn memory_load() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a structure of its stated size.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return 100;
+    }
+    m.dwMemoryLoad
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -6913,11 +6960,11 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 && sweep_beside::ask() {
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_every_ms() && sweep_beside::ask() {
             // (`VICTORY_SWEEP_BESIDE`: `victory-sweep` makes that moment,
             // and this submission goes behind the flights.)
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
