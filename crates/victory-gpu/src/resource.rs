@@ -16,6 +16,9 @@ use crate::object::{
     guid,
 };
 
+/// `VICTORY_DEAD_COPIES`: dead host copies let go whatever the card's fill.
+pub(crate) mod dead;
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -3070,11 +3073,19 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // `VICTORY_DEAD_COPIES=1`; without it, nothing (taken before the table:
+    // see `dead::due`).
+    let dead_pass = dead::due();
     let all = textures();
     // Over the card's line: dead copies the host renders to go first, and
     // count against what must go ([`dead_targets`]).
     if most != u64::MAX {
         bytes += dead_targets(&all, most);
+    }
+    // Dead copies, whatever the card's fill; over the line they count
+    // against what must go too.
+    if let Some(pass) = dead_pass {
+        bytes += dead::sweep(&all, pass);
     }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();

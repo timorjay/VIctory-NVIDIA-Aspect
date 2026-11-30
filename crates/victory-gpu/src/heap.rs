@@ -94,6 +94,11 @@ unsafe impl GlobalAlloc for Heap {
 /// uses. `HeapSetInformation(HeapOptimizeResources)` gives the free pages
 /// back (list item R5). It holds the heap's lock while it works, so every
 /// thread that allocates meanwhile waits: the log says how long it took.
+///
+/// Whatever our own allocator ([`choice`]): with mimalloc ours are no longer
+/// in the process heap, but the driver's, the D3D12 runtime's and the
+/// title's (its C runtime's) still are; its segments grew from 2,132 to
+/// 2,353 MB in a run with mimalloc, and the trim did not run then.
 fn trim_seconds() -> u64 {
     std::env::var("VICTORY_HEAP_TRIM_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
 }
@@ -111,11 +116,12 @@ fn private_bytes() -> usize {
     counters.PrivateUsage
 }
 
-/// Starts the trimming thread once, if [`trim_seconds`] asks for one.
+/// Starts the trimming thread once, if [`trim_seconds`] asks for one,
+/// whichever allocator is ours.
 pub(crate) fn start_trimming() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let seconds = trim_seconds();
-    if seconds == 0 || choice() != SYSTEM {
+    if seconds == 0 {
         return;
     }
     STARTED.call_once(|| {

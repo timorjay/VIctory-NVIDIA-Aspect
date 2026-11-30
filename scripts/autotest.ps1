@@ -279,6 +279,16 @@ $memFirst = if (@($memory).Count) { @($memory)[0] } else { $null }
 $memLast = if (@($memory).Count) { @($memory)[-1] } else { $null }
 $memSlope = if ($memFirst -and $memLast -and ($memLast.At - $memFirst.At).TotalMinutes -gt 0.5) {
     ($memLast.Mb - $memFirst.Mb) / ($memLast.At - $memFirst.At).TotalMinutes } else { $null }
+# The same over the last third of that time, from its first sample there to the last: private memory rises in the
+# first minutes and then levels off, which the straight line over the whole run does not show.
+$memThird = $null
+if ($null -ne $memSlope) {
+    $thirdFrom = $memFirst.At.AddTicks([long](($memLast.At - $memFirst.At).Ticks * 2 / 3))
+    $thirdFirst = @($memory | Where-Object { $_.At -ge $thirdFrom }) | Select-Object -First 1
+    if ($thirdFirst -and ($memLast.At - $thirdFirst.At).TotalMinutes -gt 0.2) {
+        $memThird = ($memLast.Mb - $thirdFirst.Mb) / ($memLast.At - $thirdFirst.At).TotalMinutes
+    }
+}
 $failed = -not $worldAt -or $reason -or $counts['unhandled exceptions'] -gt 0 -or $counts['panics'] -gt 0 -or $counts['device losses'] -gt 0
 
 $result = [ordered]@{
@@ -310,6 +320,7 @@ $result = [ordered]@{
     private_mb_first = if ($memFirst) { $memFirst.Mb } else { $null }
     private_mb_last = if ($memLast) { $memLast.Mb } else { $null }
     private_mb_per_min = $memSlope
+    private_mb_per_min_last_third = $memThird
     pipelines_queued_end = if (@($queues).Count) { @($queues)[-1] } else { $null }
     pipelines_queued_max = if (@($queues).Count) { ($queues | Measure-Object -Maximum).Maximum } else { $null }
     counts = $counts
@@ -342,7 +353,7 @@ if (@($frames).Count -gt 0) {
     $gpuText = if ($result.gpu_ms_median -gt 0) { Format-Value $result.gpu_ms_median } else { 'not timed with these settings (try -Quality)' }
     $summary += "preparing ms: median $(Format-Value $result.preparing_ms_median); GPU ms: median $gpuText; draws/frame: median $($result.draws_median)"
     $summary += "CPU: $(Format-Value $cpuMed ' ms') a frame on all threads, $(Format-Value $result.cores_busy) cores busy"
-    $summary += "private memory: $($result.private_mb_first) -> $($result.private_mb_last) MB ($(Format-Value $memSlope ' MB/min'))"
+    $summary += "private memory: $($result.private_mb_first) -> $($result.private_mb_last) MB ($(Format-Value $memSlope ' MB/min'); last third: $(Format-Value $memThird ' MB/min'))"
     $summary += "pipelines left to make: $($result.pipelines_queued_end) at the end, $($result.pipelines_queued_max) at most"
 }
 foreach ($k in $counts.Keys) { $summary += "${k}: $($counts[$k])" }

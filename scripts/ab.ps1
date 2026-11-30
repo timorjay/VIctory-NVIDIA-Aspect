@@ -236,7 +236,7 @@ function F($v, [string]$fmt = '0.0') { if ($null -eq $v) { '-' } else { ([double
 $metrics = [ordered]@{
     'fps (median)' = 'fps_median'; 'fps (lowest 5%)' = 'fps_low5'; 'ms/frame p95' = 'ms_p95'; 'preparing ms' = 'preparing_ms_median'
     'CPU ms a frame' = 'cpu_ms_per_frame'; 'cores busy' = 'cores_busy'; 'private MB at start' = 'private_mb_first'
-    'private MB/min' = 'private_mb_per_min'; 'world after start, s' = 'world_s'; 'host device, s' = 'device_s'
+    'private MB/min' = 'private_mb_per_min'; 'private MB/min, last third' = 'private_mb_per_min_last_third'; 'world after start, s' = 'world_s'; 'host device, s' = 'device_s'
     'ready after world, s' = 'ready_after_world_s'
 }
 $md = New-Object System.Collections.Generic.List[string]
@@ -360,6 +360,7 @@ $report = Join-Path $Out 'report.md'
 $md | Set-Content -LiteralPath $report -Encoding utf8
 @($runs | ForEach-Object { $s = $_.Summary; [pscustomobject]@{ run = $_.Run; build = $_.Build; result = $s.result; fps = $s.fps_median
     low5 = $s.fps_low5; p95 = $s.ms_p95; cores = $s.cores_busy; private_mb = $s.private_mb_first; mb_per_min = $s.private_mb_per_min
+    mb_per_min_last_third = $s.private_mb_per_min_last_third
     world_s = $s.world_s; device_s = $s.device_s; ready_s = $s.ready_after_world_s; dir = $_.Dir } }) |
     Export-Csv -LiteralPath (Join-Path $Out 'runs.csv') -NoTypeInformation
 Write-Host $verdict
