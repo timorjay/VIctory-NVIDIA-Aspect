@@ -333,23 +333,25 @@ pub fn early_depth_counts() -> [u64; 3] {
 /// host-wave meeting before an LDS access left out as the writes cannot meet
 /// ([`disjoint_barriers`]) or as its order does not count ([`wave_meetings_lean`]; one both
 /// leave out is counted here), a wave64 program taken with two console lanes a host lane
-/// ([`wave64_paired`]).
+/// ([`wave64_paired`]), a meeting before an LDS atomic in a loop made a fence alone
+/// (`VICTORY_LDS_LOOP_ATOMICS`, `LdsOrder::looped` in `lower.rs`).
 pub(crate) const SHAPED: usize = 0;
 pub(crate) const DISJOINT: usize = 1;
 pub(crate) const UNORDERED: usize = 2;
 pub(crate) const PAIRED: usize = 3;
+pub(crate) const LOOPED: usize = 4;
 
-static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 pub(crate) fn switch_counted(what: usize) {
     SWITCH_COUNTS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the translation's card-side switches did since the start, by [`SHAPED`],
-/// [`DISJOINT`], [`UNORDERED`] and [`PAIRED`]: the one way a run can show that they acted,
-/// as the card's time alone cannot. Translations served from the shader cache are not
-/// counted, and a program emitted in several forms before one is kept counts in each.
-pub fn switch_counts() -> [u64; 4] {
+/// [`DISJOINT`], [`UNORDERED`], [`PAIRED`] and [`LOOPED`]: the one way a run can show that
+/// they acted, as the card's time alone cannot. Translations served from the shader cache are
+/// not counted, and a program emitted in several forms before one is kept counts in each.
+pub fn switch_counts() -> [u64; 5] {
     SWITCH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 

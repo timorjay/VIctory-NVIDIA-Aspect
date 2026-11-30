@@ -30,6 +30,12 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// Lowering tests of console wave64 programs on 32-lane hosts that reach this file's private
+/// analysis, a child module for this file's size.
+#[cfg(test)]
+#[path = "split_tests.rs"]
+mod split_tests;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -81,6 +87,9 @@ pub(crate) struct Lowered {
     /// Those left out as their order does not count ([`lds_order`]).
     #[cfg(test)]
     pub meetings_unordered: u32,
+    /// Those given a fence instead, as LDS atomics in a loop ([`LdsOrder::looped`]).
+    #[cfg(test)]
+    pub meetings_looped: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -426,6 +435,12 @@ struct Lower<'a> {
     /// out too counted here only).
     #[cfg(test)]
     meetings_unordered: u32,
+    /// With `split_lds` and [`loop_atomics_on`]: the LDS atomics in loops that get a fence
+    /// instead of a meeting ([`LdsOrder::looped`]).
+    lds_looped: HashSet<(usize, usize)>,
+    /// The meetings [`Self::lds_looped`] made fences.
+    #[cfg(test)]
+    meetings_looped: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1102,7 +1117,10 @@ fn meeting_mode() -> u32 {
 /// own meetings), with its pieces cut only at barriers that wait here. A read near an atomic
 /// may see different values in the two halves; it was taken as alike in every lane only by
 /// their `lane_uniform`'s LDS read rule, which this tree does not have.
-fn lds_order(p: &crate::ir::Program, st: &Structured, waits: impl Fn(usize) -> bool) -> HashSet<(usize, usize)> {
+///
+/// Also gives [`LdsOrder::looped`]: the accesses of a piece on a cycle (a loop without a
+/// waiting barrier in it) when it and every piece that leads into it hold nothing but atomics.
+fn lds_order(p: &crate::ir::Program, st: &Structured, waits: impl Fn(usize) -> bool) -> LdsOrder {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
         Read,
@@ -1145,7 +1163,7 @@ fn lds_order(p: &crate::ir::Program, st: &Structured, waits: impl Fn(usize) -> b
             LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
             LaneExit::End => Vec::new(),
             // (anywhere: every access stays ordered)
-            LaneExit::Indirect => return HashSet::new(),
+            LaneExit::Indirect => return LdsOrder::default(),
         };
         succ[first[b + 1] - 1].extend(to.into_iter().filter(|&t| t < n).map(|t| first[t]));
         // (the pieces of one block are not joined: a waiting barrier stands between them)
@@ -1168,7 +1186,7 @@ fn lds_order(p: &crate::ir::Program, st: &Structured, waits: impl Fn(usize) -> b
         }
         seen
     };
-    let mut out = HashSet::new();
+    let mut out = LdsOrder::default();
     for k in 0..pieces {
         if accesses[k].is_empty() {
             continue;
@@ -1177,17 +1195,54 @@ fn lds_order(p: &crate::ir::Program, st: &Structured, waits: impl Fn(usize) -> b
         let near: Vec<&(usize, usize, Kind)> =
             (0..pieces).filter(|&x| x == k || fwd[x] || bwd[x]).flat_map(|x| accesses[x].iter()).collect();
         let writes = near.iter().any(|a| a.2 == Kind::Write);
+        // (on a cycle, and nothing but atomics in it and in what leads to it)
+        if fwd[k]
+            && (0..pieces)
+                .filter(|&x| x == k || bwd[x])
+                .flat_map(|x| accesses[x].iter())
+                .all(|a| a.2 == Kind::Atomic)
+        {
+            out.looped.extend(accesses[k].iter().map(|a| (a.0, a.1)));
+        }
         for &(b, i, kind) in &accesses[k] {
             let ordered = match kind {
                 Kind::Read | Kind::Atomic => writes,
                 Kind::Write => fwd[k] || near.iter().any(|a| (a.0, a.1) != (b, i)),
             };
             if !ordered {
-                out.insert((b, i));
+                out.unordered.insert((b, i));
             }
         }
     }
     out
+}
+
+/// What [`lds_order`] finds of a program's LDS accesses (block, instruction).
+#[derive(Default)]
+struct LdsOrder {
+    /// Those whose order against the other lanes of their console wave does not count.
+    unordered: HashSet<(usize, usize)>,
+    /// LDS atomics in a loop that no plain LDS write or read leads into or stands in: they get
+    /// no meeting of the host waves, a shared-memory fence alone ([`loop_atomics_on`]).
+    ///
+    /// A meeting is a group barrier, and the host waves take a per-lane loop each on its own:
+    /// the block that closes the loop is no lane branch's region ([`all_lane_blocks`] takes it
+    /// as one every lane runs), so the accesses there met, and a host wave that makes fewer
+    /// rounds stands at the barrier behind the loop while the others stand at the one inside
+    /// it; the host lets them all go on, and the first reads what the others have not written
+    /// yet. Seen upstream in `CS_SortRayTiles` (the clouds' tile sort, 256 threads; RTX 4070
+    /// SUPER): of 1,068 tiles 971 were left, and a tile not in the list gets no ray, a box of
+    /// 8 by 4 cloud pixels after a cut.
+    ///
+    /// Without the meeting the atomic's order against the accesses around the loop is kept by
+    /// their own meetings and the title's barriers: what comes before the loop is asked for
+    /// here (nothing but atomics, back to a barrier), and what comes behind it meets first,
+    /// which every host wave does only once its loop is done.
+    /// shortcut: only the meetings before the accesses themselves are left out; they still
+    /// count where [`lds_meetings`] orders lane branches, and the meetings it puts at the edges
+    /// between a loop's blocks of a lane branch's region and the others stay.
+    /// From trustno1-coder/VIctory-NVIDIA 64d4931b (from foxhound 9f8838b).
+    looped: HashSet<(usize, usize)>,
 }
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
@@ -1514,6 +1569,22 @@ thread_local! {
     pub(super) static TEST_DISJOINT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's [`super::wave_meetings_lean`], for its thread only.
     pub(super) static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's [`loop_atomics_on`], for its thread only.
+    pub(super) static TEST_LOOP_ATOMICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the LDS atomics in a loop that nothing but atomics leads into go without a
+/// meeting of the host waves before them, a shared-memory fence alone ([`LdsOrder::looped`]).
+/// `VICTORY_LDS_LOOP_ATOMICS=0`: they meet, as before. On by default (a picture fix). Read
+/// once; part of the translation, so the shader cache keys on it (`victory-gpu`'s does).
+/// A test's own with `TEST_LOOP_ATOMICS`.
+fn loop_atomics_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_ATOMICS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0"))
 }
 
 /// [`super::wave_meetings_lean`] (a test's own with `TEST_LEAN`).
@@ -1834,6 +1905,9 @@ impl<'a> Lower<'a> {
         // with `split_lds` and `VICTORY_WAVE_MEETINGS_LEAN`: the LDS accesses that need no
         // meeting ([`lds_order`])
         let mut lds_unordered: HashSet<(usize, usize)> = HashSet::new();
+        // with `split_lds` and `VICTORY_LDS_LOOP_ATOMICS`: the LDS atomics in loops that get a
+        // fence instead of a meeting ([`LdsOrder::looped`])
+        let mut lds_looped: HashSet<(usize, usize)> = HashSet::new();
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
@@ -1894,13 +1968,22 @@ impl<'a> Lower<'a> {
                     // no guard), else a barrier would hang the group
                     // (with `VICTORY_WAVE_MEETINGS_LEAN`, in a group of several console waves,
                     // only before the accesses whose order counts: [`lds_order`])
-                    if wave_meetings_lean() && group > 64 && group % 64 == 0 {
+                    // (and with `VICTORY_LDS_LOOP_ATOMICS`, on by default, the atomics in a loop
+                    // only atomics lead into get a fence instead: [`LdsOrder::looped`])
+                    let lean = wave_meetings_lean() && group > 64 && group % 64 == 0;
+                    if lean || loop_atomics_on() {
                         let waits = |b: usize| match super::group_sync() {
                             0 => false,
                             1 => !fence_only.contains(&b),
                             _ => true,
                         };
-                        lds_unordered = lds_order(p, x.st, waits);
+                        let order = lds_order(p, x.st, waits);
+                        if lean {
+                            lds_unordered = order.unordered;
+                        }
+                        if loop_atomics_on() {
+                            lds_looped = order.looped;
+                        }
                     }
                     let lds = |b: usize, k: usize, i: &Inst| {
                         matches!(i.fields, Fields::Ds { .. })
@@ -2112,6 +2195,9 @@ impl<'a> Lower<'a> {
             meetings_left_out: 0,
             #[cfg(test)]
             meetings_unordered: 0,
+            lds_looped: if split_lds { lds_looped } else { HashSet::new() },
+            #[cfg(test)]
+            meetings_looped: 0,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -2902,6 +2988,8 @@ impl<'a> Lower<'a> {
             meetings_left_out: self.meetings_left_out,
             #[cfg(test)]
             meetings_unordered: self.meetings_unordered,
+            #[cfg(test)]
+            meetings_looped: self.meetings_looped,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -5912,6 +6000,9 @@ impl<'a> Lower<'a> {
             // with `VICTORY_WAVE_MEETINGS_LEAN`, not before an access whose order does not
             // count: `lds_order`)
             let unordered = self.lds_unordered.contains(&(b, i));
+            // (with `VICTORY_LDS_LOOP_ATOMICS`, an atomic in a loop the host waves take each on
+            // its own: a fence, no wait, [`LdsOrder::looped`])
+            let looped = !unordered && self.lds_looped.contains(&(b, i));
             let disjoint = match self.lds_phase {
                 Some(phase) => {
                     let addr = match inst.fields {
@@ -5928,8 +6019,10 @@ impl<'a> Lower<'a> {
                     // Both switches on: the meeting is left out where either says so. Where
                     // `lds_order` leaves out one that `disjoint.rs` keeps, `next` (the access
                     // alone, as after a meeting) would count on a meeting that is not there:
-                    // `disjoint.rs` gives way and knows nothing of the accesses since.
-                    self.lds_phase = Some(if unordered && !skip { super::disjoint::Phase::Unknown } else { next });
+                    // `disjoint.rs` gives way and knows nothing of the accesses since (so too
+                    // where a loop's atomic gets its fence alone).
+                    let gone = unordered || looped;
+                    self.lds_phase = Some(if gone && !skip { super::disjoint::Phase::Unknown } else { next });
                     skip
                 }
                 None => false,
@@ -5940,8 +6033,18 @@ impl<'a> Lower<'a> {
                 super::switch_counted(super::UNORDERED);
             } else if disjoint {
                 super::switch_counted(super::DISJOINT);
+            } else if looped {
+                super::switch_counted(super::LOOPED);
             }
-            if !left_out {
+            if looped && !left_out {
+                // the shared-memory fence alone: the other host waves are not waited for
+                let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+                #[cfg(test)]
+                {
+                    self.meetings_looped += 1;
+                }
+            } else if !left_out {
                 let mode = self.s.m.i32(meeting_mode());
                 let void = self.s.t.void;
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -13983,97 +14086,6 @@ mod tests {
         assert_ne!(fmac(0, 1), neg);
     }
 
-    /// Lowers a console wave64 compute program of `threads` threads without LDS (the thread
-    /// index in v0, a raw UAV's descriptor in s[8:11] as [`lowers_valu`] loads it) for a host
-    /// whose waves have at most `host_wave` lanes.
-    fn lower_wave64_group(body: &[u32], threads: u32, host_wave: u32) -> Result<Lowered, crate::ShaderError> {
-        let mut words = vec![
-            0xBE85_0380, // s_mov_b32 s5, 0
-            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
-            0xFA00_0000,
-        ];
-        words.extend_from_slice(body);
-        words.push(S_ENDPGM);
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let constants = RootParam {
-            sgprs: 4,
-            ..root(RootType::Constants, 0, 0)
-        };
-        let native = NativeProgram {
-            stage: HwStage::Cs,
-            wave64: true,
-            vgprs: 256,
-            layout: vec![constants, root(RootType::Table, 4, 1)],
-            used: vec![UsedResource {
-                kind: ResourceType::Uav,
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 0,
-                dwords: 4,
-                user_data: 4,
-                slot: 1,
-            }],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs, no LDS
-                threads: [threads, 1, 1],
-            }),
-            code,
-        };
-        let p = ir::build(&native.code, true, 256).unwrap();
-        let st = structure::structure(&p).unwrap();
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-        let io = io::raise(&p, &native).unwrap();
-        let was = super::TEST_HOST_WAVE.replace(Some(host_wave));
-        let r = lower(&Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: vec![],
-            outputs: vec![],
-            prims: vec![],
-            mesh_stride: 0,
-        });
-        super::TEST_HOST_WAVE.set(was);
-        r
-    }
-
-    /// A wave64 `ds_bpermute_b32` stays within each 32-lane half (TaynanGT):
-    /// it no longer crosses halves, so a console wave of 64 runs in host waves of 32 without
-    /// an exchange (before, it was refused there: "a lane permute across two host waves"),
-    /// also next to code that does cross them (`v_readlane`, which takes the exchange), and
-    /// in one host wave of 64 as before.
-    #[test]
-    fn a_wave64_backward_permute_stays_within_its_half() {
-        let permute = [
-            0x4A04_00FF, 0x0000_4000, // v_add_nc_u32 v2, 0x4000, v0
-            0x3602_009F, // v_and_b32 v1, 31, v0
-            0x3402_0282, // v_lshlrev_b32 v1, 2, v1
-            0x4A02_02FF, 0x0000_0103, // v_add_nc_u32 v1, 0x103, v1
-            0xDACC_000C, 0x0300_0201, // ds_bpermute_b32 v3, v1, v2 offset:12
-        ];
-        let store = [
-            0x340C_0082, // v_lshlrev_b32 v6, 2, v0
-            0xE070_1000, 0x8002_0306, // buffer_store_dword v3, v6, s[8:11], 0 offen
-        ];
-        let alone: Vec<u32> = permute.iter().chain(&store).copied().collect();
-        let on_32 = lower_wave64_group(&alone, 64, 32).unwrap();
-        assert_eq!(on_32.wave_size, Some(32), "in host waves of 32");
-        let on_64 = lower_wave64_group(&alone, 64, 64).unwrap();
-        assert_eq!(on_64.wave_size, Some(64), "in one host wave of 64");
-        // v_readlane_b32 s7, v0, 43; v_add_nc_u32 v3, s7, v3: the halves exchange
-        let crossing: Vec<u32> = permute
-            .iter()
-            .chain(&[0xD760_0007, 256 | (128 + 43) << 9, 0x4A06_0607])
-            .chain(&store)
-            .copied()
-            .collect();
-        let with_readlane = lower_wave64_group(&crossing, 64, 32).unwrap();
-        assert_eq!(with_readlane.wave_size, Some(32), "with an exchange");
-    }
-
     #[test]
     fn the_24_bit_multiplies_lower_both_halves() {
         // VOP2 `op v0, v1, v2`: v_mul_i32_i24 and v_mul_u32_u24 (the low
@@ -14661,7 +14673,7 @@ mod tests {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = ir::build(&code, true, 256).unwrap();
         let st = structure::structure(&p).unwrap();
-        let set = lds_order(&p, &st, |_| waits);
+        let set = lds_order(&p, &st, |_| waits).unordered;
         let mut at: Vec<(usize, usize)> = set.into_iter().collect();
         at.sort_unstable();
         at.iter().map(|&(b, i)| p.blocks[b].insts[i].name()).collect()
