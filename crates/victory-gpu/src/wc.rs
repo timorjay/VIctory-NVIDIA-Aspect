@@ -247,8 +247,8 @@ fn gpu_read_only_parts(start: u64, end: u64) -> Vec<(u64, u64)> {
 
 /// Whether shader writes declared over GPU read-only title memory
 /// ([`title_memory_gpu_read_only`]) are left out of the copy-back
-/// (`VICTORY_GPU_READ_ONLY_NO_BACK=1`; off by default; with `VICTORY_AB`
-/// naming it, on and off while the title runs): those bytes are not kept,
+/// (`VICTORY_GPU_READ_ONLY_NO_BACK`, on; `=0`: copied back as before; with
+/// `VICTORY_AB` naming it, on and off while the title runs): those bytes are not kept,
 /// compared, fetched or landed, since the console cannot have had a shader
 /// write them. Only ranges a shader's views declare (`draw.rs`); a copy's
 /// destination is the title's own command and stays declared. From
@@ -256,9 +256,12 @@ fn gpu_read_only_parts(start: u64, end: u64) -> Vec<(u64, u64)> {
 /// waterside on an RTX 4060 Ti, 1,340 MB a frame were declared written
 /// there (views bound for unordered access reach over the 32-bit heap's
 /// read-only parts), and in turns of 3 s the frame was 0.76 +- 0.72 ms
-/// shorter with them left out. The risk is [`title_memory_gpu_read_only`]'s.
+/// shorter with them left out. Here (RTX 5070, Ryzen 7 7700, Series S
+/// 1080p, 30 Nov): in turns of 23 s -1.50 +- 0.54 ms of frame; at launch
+/// +1.2 fps (0.5 to 1.9, three pairs), p95 -1.5 ms, captures alike and no
+/// warning of one build only. The risk is [`title_memory_gpu_read_only`]'s.
 pub(crate) fn gpu_read_only_no_back() -> bool {
-    crate::asked!("VICTORY_GPU_READ_ONLY_NO_BACK")
+    crate::toggled!("VICTORY_GPU_READ_ONLY_NO_BACK")
 }
 
 /// The parts of `[address, address + len)` that a shader's writes may have
