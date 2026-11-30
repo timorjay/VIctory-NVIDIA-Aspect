@@ -274,6 +274,14 @@ Also in, on by default:
     allocators; over the card's line, dead
     render-target copies go before live textures (`VICTORY_DEAD_TARGETS=0`:
     not).
+  - memory, dead host copies (2026-12-01; off, also by `VICTORY_AB`;
+    [CHANGES.md](../CHANGES.md)): `VICTORY_DEAD_COPIES=1` lets go, after
+    `VICTORY_DEAD_COPIES_MS` idle (30000; 1500 to 600000) and whatever the
+    card's fill, placed host copies that no list or slot holds and that are
+    dead: another description at their title address was used after them,
+    or their title memory is not mapped now. Render-target copies and their
+    depth twins count too (re-described only by another texture the host
+    writes). The memory line "memory, placed textures" says what went.
   - set by `scripts\play-nvidia.ps1` since 2026-11-30 (and so by `autotest.ps1`
     and `ab.ps1`; [CHANGES.md](../CHANGES.md)): `VICTORY_NAN_SCRUB=3` (see the
     table); `VICTORY_WAVE64_PAIRED=1`, a wave64 program the card refuses tried
@@ -487,7 +495,10 @@ Also in, off by default:
   by its cores, the title's 0-7 the first logical processor of every core and
   the rest the second ones; +0.5 fps here (3 pairs).
 - `VICTORY_HEAP_TRIM_S=<seconds>`: the process heap's free pages are given back
-  that often; the log says how long each took and what it gave back.
+  that often; the log says how long each took and what it gave back. Unset or
+  0: never (the default). Since 2026-12-01 with `VICTORY_ALLOCATOR=mimalloc`
+  too: the driver's, the D3D12 runtime's and the title's allocations are in
+  the process heap whichever allocator is ours.
 - Diagnostics builds also log the host's capabilities once ("host
   capabilities": GPU upload heaps, enhanced barriers, hardware GPU scheduling
   and more), the busiest threads every sixth memory line

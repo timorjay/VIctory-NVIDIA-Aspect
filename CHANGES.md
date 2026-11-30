@@ -8,6 +8,38 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## Memory over a long run: dead host copies, the heap trim with mimalloc, the slope that levels off (2026-12-01)
+
+Logs of 15-minute runs: private memory rose about 3 GB in the first ten minutes, then levelled off. The idle sweep
+keeps host copies of textures the title fills for 600 s while the card is under 88 % of its budget, and the title
+places 1,000-2,900 textures at new (address, description) keys every ~20 s; at minute 8 about half of what was kept
+was dead (41,956 copies, 1,644 MB, sharing their memory's start with a texture of another description; 1,211 MB whose
+title memory was no longer mapped; dead render-target copies 789, 1,737 MB; depth twins 24 -> 88 MB). Branch
+`memory-fixes`; files `crates/victory-gpu/src/resource.rs`, `resource/dead.rs` (new), `copystat.rs`, `heap.rs`,
+`scripts/autotest.ps1`, `scripts/ab.ps1`. Not built or run here: build, run the tests and measure before taking.
+
+| Commit | Change | Default |
+|---|---|---|
+| `69fd4b70` | `VICTORY_DEAD_COPIES=1`: the idle sweep lets go, after `VICTORY_DEAD_COPIES_MS` idle (30000), placed host copies held by no list and no slot that are dead whatever the card's fill: re-described (another description at the address used after them; for a render-target or host-written copy, another texture the host writes, since a filled view at a target's memory can read the target) or with title memory not mapped. Filled copies go as the sweep lets one go, targets with their twins as `dead_targets` does. At most one pass a second over 8,192 textures; the later uses by address found on a thread of its own. Counted in the "memory, placed textures" line | **Off**; `VICTORY_AB` can switch it |
+| `7415c004` | The process heap's trim (`VICTORY_HEAP_TRIM_S`) runs with `VICTORY_ALLOCATOR=mimalloc` too: the driver's, the D3D12 runtime's and the title's allocations stay in the process heap (its segments 2,132 -> 2,353 MB in a run) | Unchanged: `VICTORY_HEAP_TRIM_S` unset or 0, no trim |
+| `b0052743` | `autotest.ps1`: "private memory: A -> B (X MB/min; last third: Y MB/min)", and `private_mb_per_min_last_third` in summary.json; `ab.ps1` adds the row to its report and runs.csv | Always (a report field) |
+
+Tests: the dead-copy decision (re-described without asking about memory, unmapped asked last, held, recently used or
+unplaced copies kept), the later-use map by address, a target re-described only by a later target, the idle time's
+parsing and bounds.
+
+Looked at, not changed: the save module's "an old version could not be removed; it stays" (about once a minute in
+long runs). Our process keeps no handle to a save version: every read is `std::fs::read` (opened with delete
+sharing and closed before it returns), every write is closed before the commit's rename, nothing is mapped, and the
+title reaches saves only through that module. Unchanged blobs of a new version are hard links to the old version's
+files, so anything outside opening the new version's file (a scanner, an indexer, a sync client) also stops the old
+name's removal; a version that failed is not tried again before the next start.
+
+To measure: a 15-minute `autotest.ps1` run with `-More @{ VICTORY_DEAD_COPIES = '1' }` against one without (private
+memory's last-third slope, the memory lines, captures for textures that go missing); then
+`VICTORY_AB=23,VICTORY_DEAD_COPIES` for frame time against the scene's load; `VICTORY_HEAP_TRIM_S=60` with mimalloc
+for what the trim gives back and how long it holds the heap.
+
 ## The submitting thread: heap hooks, lists' fronts and five more (2026-11-30)
 
 A played session of 65 minutes on this PC (RTX 5070, Ryzen 7 7700) put the frame's wall on the title's submitting
