@@ -1236,6 +1236,27 @@ fn queue_marks() -> bool {
     crate::asked!("VICTORY_QUEUE_MARKS")
 }
 
+/// [`queue_marks`] for a table's read of a texture slot alone
+/// (`VICTORY_TABLED_BITS=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs: the marks are kept either way). A draw that
+/// reads a texture slot through a table takes it out of the queue once a
+/// frame, under the queue's lock, which the heap sync's threads note every
+/// texture slot under; a slot the marks show is not queued has nothing to
+/// take out.
+///
+/// Ported from ImTaneax/VIctory-RTX3050-4gb de30f886 (`TABLED_BITS`, on by
+/// default there, over its per-slot `in_queue` bits, `VICTORY_SLOT_BITS`).
+/// Measured there (bench/nightlog.md, 30.11. 19:35): in-run A/B, 20 s
+/// phases, mean frame time off 124 / 131 / 174 / 128 / 130 / 121 ms, on 109
+/// / 144 / 143 / 133 / 119 / 118 ms: 4 of 6 pairs faster, -7 ms on average
+/// (a tendency, not a clear result). Its other half, the five places that
+/// queue slots through `changed()` setting their bit too, is not needed
+/// here: [`TextureQueue::put`] and [`TextureQueue::take_out`] set the marks
+/// for every change of the queue.
+fn tabled_bits() -> bool {
+    crate::asked!("VICTORY_TABLED_BITS")
+}
+
 /// Since the last frame line: takings of the queue's lock left out by
 /// [`queue_marks`], by place: a table's read, a slot's record, slots found
 /// stale.
@@ -3504,8 +3525,10 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() {
-                // Not in the queue: nothing to take out ([`queue_marks`]).
-                if self.queued(index) == Some(false) {
+                // Not in the queue: nothing to take out ([`queue_marks`], or
+                // [`tabled_bits`] for this place alone).
+                let queued = if tabled_bits() { self.marks.get(index).map(|write| write != 0) } else { self.queued(index) };
+                if queued == Some(false) {
                     not_taken(0);
                     return;
                 }
