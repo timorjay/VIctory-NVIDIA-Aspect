@@ -2790,6 +2790,27 @@ static BESIDE: Bits = Bits::new();
 /// for anything to be taken, is in the guards' notes when the asking is.
 static OPENING: Bits = Bits::new();
 
+/// Of the blocks in [`OPENING`], those a fault's change of protection has
+/// made read-write ([`open_unlocked`], the neighbours it opens with the
+/// block too): read-write from then until the fault is settled, since
+/// nothing makes a block of `OPENING` read-only. Set after the change and
+/// before the fault's entries are queued; cleared by [`settle`] before
+/// `OPENING`'s bit is, so a block's bit here is never set without that one.
+///
+/// For the other faults on the same block, which wait for its opener
+/// ([`open_done`]): they asked Windows whether the address was writable
+/// (`writable`: `QueryWorkingSetEx`, else `VirtualQuery`) every few hundred
+/// spins, a question that waits for the address space behind the opener's
+/// change of protection. Here such waits came 126.9 times a frame, 3.46 ms
+/// in all on the title's threads (27 us each), against 423 opens without
+/// the lock taking 2.99 ms (7 us each). Upstream (#1908, FoxHound timelines
+/// in a cutscene) the question took 0.3 to 0.4 ms a call, 35 to 46 calls a
+/// frame, 11 to 15 ms a frame. The bit answers it.
+///
+/// From trustno1-coder/VIctory-NVIDIA#1908 by Nosheboo (7fcac7f1),
+/// itself ported from `readmet3xt-lab/foxhound` 4349ab56 (GPL-3.0).
+static OPEN_DONE: Bits = Bits::new();
+
 /// The other views of the pages of the blocks in [`OPENING`]: written by way
 /// of a view a fault opened, and read-only still. Told as written at every
 /// asking, and not noted clean or published, until the fault is settled,
@@ -3110,6 +3131,85 @@ thread_local! {
     static UNLOCKED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether a write fault that waits for another thread's opening of its
+/// block goes on by [`OPEN_DONE`]'s bit, with no question to Windows
+/// ([`open_by_bits`]), and one that finds its block guarded no more is made
+/// again once before Windows is asked (`VICTORY_OPEN_DONE=1`, or
+/// `VICTORY_SWEEP_LOW=1`; off by default: Windows is asked, as before; with
+/// `VICTORY_AB` naming it, on and off while the title runs). Tests choose
+/// per thread ([`OPEN_DONE_IN_TEST`]; the switch unless set).
+///
+/// A write made again too soon faults again, and is looked at anew: at most
+/// [`AGAIN_MOST`] times in a row at one address ([`again`]), then Windows is
+/// asked as before. Upstream (#1908) the bit is on by default, with
+/// `VICTORY_FAULT_ASK=1` asking as before, and waits up to 2 ms, yielding
+/// after 100 us; here the wait is still [`OPEN_LEARNT`]'s or 100 us.
+fn open_done() -> bool {
+    #[cfg(test)]
+    {
+        OPEN_DONE_IN_TEST.get().unwrap_or_else(open_done_switch)
+    }
+    #[cfg(not(test))]
+    {
+        open_done_switch()
+    }
+}
+
+/// [`open_done`]'s switch.
+fn open_done_switch() -> bool {
+    crate::asked!("VICTORY_OPEN_DONE") || crate::switch::sweep_low()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`open_done`], for this thread's faults: `None` follows the switch.
+    static OPEN_DONE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most times in a row a fault waiting for another's opening is made
+/// again at one address on [`OPEN_DONE`]'s word alone (upstream's 8).
+const AGAIN_MOST: u32 = 8;
+
+thread_local! {
+    /// The address this thread's last write fault was made again at with no
+    /// question to Windows ([`again`]), how many times in a row, and when.
+    static AGAIN: std::cell::Cell<(usize, u32, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, 0, None)) };
+}
+
+/// Whether this thread's faulted write at `at` is made again with no
+/// question to Windows: `most` times in a row for one address (each within
+/// a millisecond of the one before), then `false`, and the caller asks
+/// Windows, as before. What is read-only for another reason than ours
+/// faults `most` times more and is then looked at as it always was.
+fn again(at: usize, most: u32) -> bool {
+    again_at(at, most, std::time::Instant::now())
+}
+
+fn again_at(at: usize, most: u32, now: std::time::Instant) -> bool {
+    const NEAR: std::time::Duration = std::time::Duration::from_millis(1);
+    let (last, times, when) = AGAIN.get();
+    let recent = last == at && when.is_some_and(|w| now.saturating_duration_since(w) < NEAR);
+    let times = if recent { times } else { 0 };
+    if times >= most {
+        AGAIN.set((at, times, Some(now)));
+        return false;
+    }
+    AGAIN.set((at, times + 1, Some(now)));
+    true
+}
+
+/// For a write fault at `at` of block `block`, which another thread is
+/// opening ([`open_done`] on): `Some(true)` if the write is made again now,
+/// the opener's change being done ([`OPEN_DONE`]); `Some(false)` if it is
+/// not done yet, and nothing is to be asked; `None` to ask Windows, as
+/// before ([`again`]'s count is up).
+fn open_by_bits(block: usize, at: usize) -> Option<bool> {
+    if !OPEN_DONE.any(block, block + 1) {
+        return Some(false);
+    }
+    again(at, AGAIN_MOST).then_some(true)
+}
+
 /// Diagnostics, since the last line: write faults opened under the lock,
 /// nanoseconds waiting for it, nanoseconds holding it; opened without it,
 /// nanoseconds of that; and those that went the locked way after all.
@@ -3230,6 +3330,11 @@ fn open_unlocked(block: usize) -> bool {
         protects(15, 1);
         done = false;
     }
+    // Read-write now, the block and any neighbours the change covered, until
+    // settled (`OPEN_DONE`): before the entries that settle them are queued.
+    if done {
+        (changed.0..changed.1).for_each(|one| OPEN_DONE.set(one));
+    }
     #[cfg(feature = "diagnostics")]
     {
         protects(6, at.elapsed().as_nanos() as u64);
@@ -3304,6 +3409,7 @@ fn settle(g: &mut Guards) {
             for &other in &others {
                 TOLD.clear(other);
             }
+            OPEN_DONE.clear(block);
             OPENING.clear(block);
             continue;
         }
@@ -3338,6 +3444,8 @@ fn settle(g: &mut Guards) {
         for &other in &others {
             TOLD.clear(other);
         }
+        // (Before `OPENING`'s: never set without it.)
+        OPEN_DONE.clear(block);
         OPENING.clear(block);
     }
 }
@@ -6081,8 +6189,15 @@ pub(crate) fn install() {
             let learnt = crate::spins::less();
             let most = if learnt { OPEN_LEARNT.limit_us(crate::spins::most_us(100)) } else { 100 };
             let began = std::time::Instant::now();
+            // (`VICTORY_OPEN_DONE`: the opener's bit says when, and Windows
+            // is not asked, [`open_by_bits`]; not for our own copies'.)
+            let bits = ours.is_none() && open_done();
             while OPENING.any(block, block + 1) && (began.elapsed().as_micros() as u64) < most {
-                if writable(at) {
+                let open = match bits.then(|| open_by_bits(block, at)).flatten() {
+                    Some(open) => open,
+                    None => writable(at),
+                };
+                if open {
                     let ns = began.elapsed().as_nanos() as u64;
                     if learnt {
                         OPEN_LEARNT.spun(ns, true);
@@ -6109,8 +6224,13 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
-        for _ in 0..3 {
-            if !PROTECTED.any(block, block + 1) && writable(at) {
+        for n in 0..3 {
+            // Guarded no more: opened, and settled, since this thread
+            // faulted. With `VICTORY_OPEN_DONE` the write is made again,
+            // once, before Windows is asked ([`again`]).
+            if !PROTECTED.any(block, block + 1)
+                && ((n == 0 && ours.is_none() && open_done() && again(at, 1)) || writable(at))
+            {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -8314,6 +8434,17 @@ mod tests {
     /// tells them.
     #[test]
     fn faults_at_once_on_one_block_all_go_on() {
+        faults_at_once_go_on(false);
+    }
+
+    /// As [`faults_at_once_on_one_block_all_go_on`], the faults that wait
+    /// for another's opening going on by its bit (`VICTORY_OPEN_DONE`).
+    #[test]
+    fn faults_at_once_on_one_block_go_on_by_the_bit() {
+        faults_at_once_go_on(true);
+    }
+
+    fn faults_at_once_go_on(bits: bool) {
         const THREADS: usize = 8;
         const ROUNDS: usize = 100;
         let (section, one, two) = two_views(2 * BLOCK);
@@ -8324,6 +8455,7 @@ mod tests {
                 let barrier = &barrier;
                 s.spawn(move || {
                     UNLOCKED_IN_TEST.set(Some(t % 4 != 3));
+                    OPEN_DONE_IN_TEST.set(Some(bits));
                     for round in 0..ROUNDS {
                         barrier.wait();
                         let view = if (round + t) % 3 == 0 { two } else { one };
@@ -8352,6 +8484,108 @@ mod tests {
         });
         assert_eq!(missed, None);
         drop_views(section, &[one, two], 2 * BLOCK);
+    }
+
+    /// `VICTORY_OPEN_DONE`: a fault's opening without the lock sets the
+    /// block's bit after its change of protection, and the next holder of the
+    /// lock clears it with the opening's; a fault waiting for it goes on by
+    /// the bit, [`AGAIN_MOST`] times in a row at one address, and then asks.
+    /// (The lock held: no other test's thread settles the opening meanwhile.)
+    #[test]
+    fn an_opened_block_goes_by_its_bit_until_settled() {
+        let (p, section, views) = placed(4, |_| Vec::new());
+        let b = p / BLOCK;
+        let (start, end) = (b * BLOCK, (b + 1) * BLOCK);
+        assert_eq!(guard(start, end), Some(vec![b]));
+        assert!(!writable(start) && !OPEN_DONE.any(b, b + 1));
+        let at = start + 8;
+        {
+            let g = guards();
+            assert_eq!(open_by_bits(b, at), Some(false), "nothing opened: waited for, not asked");
+            assert!(open_unlocked(b));
+            assert!(OPENING.any(b, b + 1) && OPEN_DONE.any(b, b + 1) && writable(at));
+            assert!(!OPEN_DONE.any(b + 1, b + 4), "only what the change covered");
+            for n in 0..AGAIN_MOST {
+                assert_eq!(open_by_bits(b, at), Some(true), "time {n}");
+            }
+            assert_eq!(open_by_bits(b, at), None, "then Windows is asked");
+            assert_eq!(open_by_bits(b, at + 8), Some(true), "another address counts anew");
+            drop(g);
+        }
+        drop(guards());
+        assert!(!OPENING.any(b, b + 1) && !OPEN_DONE.any(b, b + 1), "settled");
+        assert_eq!(open_by_bits(b, at), Some(false));
+        assert_eq!(guard(start, end), Some(vec![b]), "told as written");
+        assert!(!writable(at), "guarded again");
+        assert_eq!(guard(start, end), Some(Vec::new()));
+        drop_placed(p, 4, section, &views);
+    }
+
+    /// A wider open sets the bit of each block its change covered, and none
+    /// beyond; each is writable while its bit is set (only this test guards
+    /// them), never set without its `OPENING` bit, and gone once settled.
+    #[test]
+    fn a_wider_open_sets_the_bit_of_each_block_it_opened() {
+        let (p, section, views) = placed(12, |_| Vec::new());
+        let a = group_in(p);
+        let (start, end) = (a * BLOCK, (a + 8) * BLOCK);
+        assert_eq!(guard(start, end), Some((a..a + 8).collect()));
+        assert_eq!(guard(start, end), Some(Vec::new()));
+        fault_at(a + 1, 4, false);
+        for block in a..a + 8 {
+            // (`OPENING`'s first: settling clears `OPEN_DONE`'s first.)
+            let opening = OPENING.any(block, block + 1);
+            let done = OPEN_DONE.any(block, block + 1);
+            assert!(!done || opening, "block {}", block - a);
+            assert!(!done || block < a + 4, "block {}", block - a);
+            assert_eq!(writable(block * BLOCK), block < a + 4, "block {}", block - a);
+        }
+        drop(guards());
+        assert!(!OPEN_DONE.any(a, a + 8) && !unsettled(a, a + 8));
+        assert_eq!(guard(start, end), Some((a..a + 4).collect()));
+        assert_eq!(guard(start, end), Some(Vec::new()));
+        drop_placed(p, 12, section, &views);
+    }
+
+    /// The writes and askings of [`faults_that_take_no_lock_tell_the_same`],
+    /// with faults that wait for another's opening going on by its bit.
+    #[test]
+    fn faults_that_go_by_the_bit_tell_the_same() {
+        UNLOCKED_IN_TEST.set(Some(true));
+        OPEN_DONE_IN_TEST.set(Some(true));
+        a_write_through_another_view_is_reported_at_the_guarded_one();
+        a_write_is_reported_at_every_checked_view();
+        a_write_opens_the_view_it_goes_through();
+        a_block_just_written_rests();
+        what_the_title_puts_in_beside_a_guard_is_told();
+        stores_and_copies_of_the_title_leave_the_guard();
+        bits_go_at_every_view();
+        a_page_of_many_views_is_guarded_one_view_at_a_time();
+        OPEN_DONE_IN_TEST.set(None);
+        UNLOCKED_IN_TEST.set(None);
+    }
+
+    /// [`again`]: at most `most` times in a row at one address within a
+    /// millisecond of each other; counted anew after a pause, at another
+    /// address, and on each thread apart. (Upstream #1908's test.)
+    #[test]
+    fn a_write_is_made_again_a_few_times_at_most() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let (a, b) = (0x1000_0000usize, 0x1000_1000usize);
+        assert!(again_at(a, 2, t0));
+        assert!(again_at(a, 2, t0 + Duration::from_micros(200)));
+        assert!(!again_at(a, 2, t0 + Duration::from_micros(400)));
+        assert!(again_at(a, 2, t0 + Duration::from_millis(2)), "after a pause");
+        assert!(again_at(b, 1, t0 + Duration::from_millis(2)), "another address");
+        assert!(!again_at(b, 1, t0 + Duration::from_millis(2)));
+        std::thread::spawn(move || {
+            assert!(again_at(b, 1, t0 + Duration::from_millis(2)));
+            assert!(!again_at(b, 1, t0 + Duration::from_millis(2)));
+        })
+        .join()
+        .expect("another thread's count");
+        assert!(!again_at(b, 1, t0 + Duration::from_millis(2)));
     }
 }
 

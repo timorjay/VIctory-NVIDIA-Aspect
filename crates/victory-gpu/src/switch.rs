@@ -78,7 +78,6 @@ macro_rules! asked {
 /// measured together this way, with the precision of a single switch
 /// (docs/PERF-SWEEP-PLAN.md).
 #[cfg(windows)]
-#[allow(dead_code)] // (until the first item uses it)
 pub(crate) fn sweep_low() -> bool {
     crate::asked!("VICTORY_SWEEP_LOW")
 }
