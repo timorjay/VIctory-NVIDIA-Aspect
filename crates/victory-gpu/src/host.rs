@@ -4919,6 +4919,8 @@ pub(crate) mod indirects;
 mod lane;
 mod lazy;
 pub(crate) mod merge;
+// The send thread's part of a late submission beyond its calls (VICTORY_SUBMIT_SPLIT).
+mod off_line;
 // The run's numbers at the top left of the picture (VICTORY_OVERLAY=1; off).
 mod overlay;
 #[cfg(feature = "diagnostics")]
@@ -7182,15 +7184,20 @@ impl Host {
         });
         #[cfg(feature = "diagnostics")]
         split.part(4);
-        stage.next("submit: waiting for the heaps' records");
-        let heaps_began = std::time::Instant::now();
-        drop(heaps_synced);
-        if crate::heap_marks::on() {
-            crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
+        // With `VICTORY_SUBMIT_SPLIT` both are the send thread's, before the
+        // lists go to the queue ([`off_line`]).
+        let heaps_later = (late && off_line::split_now(self)).then(|| off_line::Heaps::new(heaps_synced.take()));
+        if heaps_later.is_none() {
+            stage.next("submit: waiting for the heaps' records");
+            let heaps_began = std::time::Instant::now();
+            drop(heaps_synced);
+            if crate::heap_marks::on() {
+                crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
+            }
+            // The slots that waited for a texture's host copy, before the
+            // lists that may read them run.
+            crate::descriptor::make_waiting();
         }
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
         #[cfg(feature = "diagnostics")]
         split.part(15);
         #[cfg(feature = "diagnostics")]
@@ -7240,6 +7247,7 @@ impl Host {
                 value: *submitted,
                 // (Its compare, recorded before the calls: `card_rec`.)
                 record: card.as_mut().and_then(|c| c.check_later.take()),
+                heaps: heaps_later,
                 #[cfg(feature = "diagnostics")]
                 sending,
                 #[cfg(feature = "diagnostics")]
@@ -9603,6 +9611,7 @@ fn split_line(frames: f64) {
     lane::line(frames);
     card_table::line(frames);
     card_rec::line(frames);
+    off_line::line(frames);
     fetch_runs::line(frames);
     crate::launch::line(frames);
     crate::draw::bind_line(frames);

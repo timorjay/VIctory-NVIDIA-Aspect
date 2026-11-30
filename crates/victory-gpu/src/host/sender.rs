@@ -31,6 +31,10 @@
 //! in the card's memory, handed over ahead of its submission's [`Lists`],
 //! and a [`Lists`] may carry its compare, recorded before its calls.
 //!
+//! With `VICTORY_SUBMIT_SPLIT` ([`off_line`]) a [`Lists`] also carries the
+//! wait for its round of the heaps' records and the slots that wait for
+//! textures, done before its calls.
+//!
 //! Research 2026-11-28, `docs/cpu-research.md`. Not run in the title yet.
 
 use super::*;
@@ -48,6 +52,10 @@ pub(super) struct Lists {
     /// The compare among `calls`, to be recorded before they go to the
     /// queue ([`card_rec`]).
     pub(super) record: Option<card_rec::CheckList>,
+    /// The heaps' records the lists wait for, and the slots that wait for
+    /// textures, done before the calls (`VICTORY_SUBMIT_SPLIT`, [`off_line`]);
+    /// `None`: done by the submitting thread before it handed the lists over.
+    pub(super) heaps: Option<off_line::Heaps>,
     /// When the sending began, and the stamp slot, for the timeline.
     #[cfg(feature = "diagnostics")]
     pub(super) sending: u64,
@@ -57,7 +65,11 @@ pub(super) struct Lists {
 
 impl Lists {
     /// Puts the lists on the queue and signals the fence behind them.
-    fn run(self, host: &Host) {
+    fn run(mut self, host: &Host) {
+        // What the lists read in the host heaps, first ([`off_line`]).
+        if let Some(heaps) = self.heaps.take() {
+            heaps.wait();
+        }
         if let Some(check) = &self.record
             && let Err(e) = check.record(host)
         {
