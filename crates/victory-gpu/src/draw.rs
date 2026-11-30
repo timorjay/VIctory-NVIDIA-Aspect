@@ -5349,11 +5349,15 @@ struct FreshTable {
 }
 
 /// Whether direct table entries are left as they are when nothing they
-/// depend on changed in the list (`VICTORY_DIRECT_MEMO=1`, or the sweep's
-/// umbrella `VICTORY_SWEEP_LOW`; off by default; in-run A/B by either name;
-/// [`State::table_entry_memo`]).
+/// depend on changed in the list (`VICTORY_DIRECT_MEMO`, on by default, `=0`
+/// off; in-run A/B by its name; [`State::table_entry_memo`]). From
+/// crossducking/RAZDA4A-XEN PR #10 (6d62e1f5): list binding 171 -> 145 ms a
+/// frame there. Here (RTX 5070, Series S 1080p, three 900 s in-run A/Bs, all
+/// phases): -1.11 +- 1.02, -1.76 +- 1.10 and -2.45 +- 0.95 ms of frame, CPU
+/// -22 and -27 ms a frame; about 52,900 of 55,900 direct entries a frame left
+/// as the list had them.
 fn direct_memo() -> bool {
-    crate::asked!("VICTORY_DIRECT_MEMO") || crate::switch::sweep_low()
+    crate::toggled!("VICTORY_DIRECT_MEMO")
 }
 
 /// The most direct entries a list remembers ([`State::direct_ready`]).
