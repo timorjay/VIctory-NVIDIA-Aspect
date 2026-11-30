@@ -1,6 +1,6 @@
 //! The dot letters the on-picture text is written with (the overlay,
 //! `overlay.rs`, every build; the numbers panel, `panel.rs`, diagnostics
-//! builds), and the pixels they are painted in.
+//! builds), and the pixels the panel paints them in.
 //!
 //! Ported from another fork (GPL-3.0, as this): the table and the
 //! colours were taken out of the panel into `gpu/src/host/font.rs`
@@ -11,6 +11,7 @@
 //! moved out of `panel.rs` the same way, so that the overlay, which is in
 //! every build, has it.
 
+#[cfg(any(test, feature = "diagnostics"))]
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// A character's dots, wide and high.
@@ -87,7 +88,9 @@ pub(super) fn drawable(c: u8) -> bool {
 }
 
 /// The bytes of a black and a white pixel of a swap chain's format (the
-/// formats `super::swap_format` gives).
+/// formats `super::swap_format` gives), which the numbers panel copies its
+/// box in (the overlay draws its box blended, and has no use for them).
+#[cfg(any(test, feature = "diagnostics"))]
 pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
     Some(match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],

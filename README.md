@@ -155,7 +155,7 @@ screenshots is the launcher's default: Series S at 1080p, without `-Quality`.
 | `-SeriesX` | Series X profile: 4K output, 1080p world |
 | `-NoSmoothMotion` | Starts `victory.exe` itself; measure with this |
 | `-Adapter <name or #n>` | Picks the card (`VICTORY_ADAPTER`) |
-| `-Overlay` | The run's numbers at the top left of the picture (`VICTORY_OVERLAY=1`, off by default): fps, ms a frame, draws, CPU preparing and GPU wait, video memory, pipelines still being made |
+| `-Overlay` | The run's numbers at the top left of the picture (`VICTORY_OVERLAY=1`, off by default): fps, ms a frame, draws, video memory, pipelines still being made, on a half-transparent box |
 | `-More @{NAME='value'}` | Any other setting; the launcher clears other `VICTORY_*` variables left in the window |
 | `-Warm` | Makes the pipelines earlier runs used before starting (`victory warm --used`) |
 

@@ -919,9 +919,10 @@ pub(crate) fn log_removal_context() {
     }
 }
 
-/// Time spent in submissions since the last frame-rate line, in
-/// microseconds: preparing them on the CPU (title memory copies, texture
-/// detiling), then waiting for the GPU.
+/// Time spent in submissions, in microseconds: preparing them on the CPU
+/// (title memory copies, texture detiling), then waiting for the GPU.
+/// Counted only: nothing shows them since the overlay left its line of
+/// them out.
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
@@ -11747,10 +11748,6 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -11761,7 +11758,7 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         if overlay::on() {
             let making = crate::pipeline::making();
-            self.overlay = Some(overlay::Numbers { fps, ms, draws, dropped, cpu, gpu, making });
+            self.overlay = Some(overlay::Numbers { fps, ms, draws, dropped, making });
         }
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -12201,20 +12198,23 @@ impl Host {
             let watched = crate::popwatch::take(&self.device, list, texture);
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
-            // The overlay's box over the picture (`VICTORY_OVERLAY`), after
-            // the saved frame's copy: saved frames are the title's alone.
-            if let Some(overlay) = &mut p.overlay {
-                overlay.draw(self, copy, &back, (width, height), format);
-            }
+            // The overlay's box blended over the picture (`VICTORY_OVERLAY`),
+            // after the saved frame's copy: saved frames are the title's
+            // alone. Drawn, it leaves the buffer a render target.
+            let drawn = p
+                .overlay
+                .as_mut()
+                .is_some_and(|overlay| overlay.draw(self, copy, &back, (width, height), format));
+            let back_state = if drawn {
+                D3D12_RESOURCE_STATE_RENDER_TARGET
+            } else {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            };
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[
                 transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                ),
+                transition(&back, back_state, D3D12_RESOURCE_STATE_PRESENT),
             ]);
             copy.close();
             let flown = match slot {
