@@ -5,6 +5,10 @@
 # -SeriesX         the Series X profile instead (slower: about 7 fps at half scale)
 # -Quality         fewer stretched/jumping bodies, at about 13 fps instead of about 20
 # -RayTracing      keep the title's ray-tracing passes (off by default: see below)
+# -RayTracingNative the title's own ray tracing, Broadside-RT's native mode: the structure builder runs
+#                  (VICTORY_BVH_BUILDER=1 with VICTORY_FIRSTLANE_OWN=1) with the title's builder calls through ours
+#                  (VICTORY_RT_NATIVE=1), its ray-tracing passes kept (as -RayTracing) and rays walking the structures
+#                  (VICTORY_BVH_MISS=0). -More overrides any of them. Opt-in, not measured on this PC yet.
 # -Resolution      the height the game renders at before the title's own upscaler: 2160, 1440, 1080, 720, 540 or 480.
 #                  Series S outputs 1080p (so up to 1080 there), Series X 2160p. Default: 1080 on both (on Series S
 #                  the full output, drawn 1079 lines high: see below; on Series X half the output). The play-S-*.ps1
@@ -25,6 +29,7 @@ param(
     [switch]$SeriesX,
     [switch]$Quality,
     [switch]$RayTracing,
+    [switch]$RayTracingNative,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [string]$Adapter,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -82,6 +87,14 @@ $settings = @{
 # shaders, which are skipped. The screen-probe and visibility traces keep running: skipping those too left their
 # outputs as garbage (rainbow glitter everywhere).
 $rtList = Join-Path $PSScriptRoot 'rt_off_hashes.txt'
+if ($RayTracingNative) {
+    # The title's structures built in place and walked: the builder (which translates only with the first-lane
+    # shortcut here), its calls interposed so the layer knows each structure's length (victory-hle bvh_builder.rs,
+    # victory-gpu extents.rs; Kemerd/Broadside-RT), and no ray made to miss.
+    $RayTracing = $true
+    $settings.VICTORY_BVH_BUILDER = '1'; $settings.VICTORY_FIRSTLANE_OWN = '1'
+    $settings.VICTORY_RT_NATIVE = '1'; $settings.VICTORY_BVH_MISS = '0'
+}
 if (-not $RayTracing -and (Test-Path -LiteralPath $rtList -PathType Leaf)) {
     $settings.VICTORY_SKIP_PIPELINES = (Get-Content -LiteralPath $rtList -Raw).Trim()
 }

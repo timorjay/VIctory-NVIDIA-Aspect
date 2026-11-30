@@ -5960,6 +5960,12 @@ fn unmapping(at: usize, len: usize, kept: bool) -> usize {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // The lengths the builder's calls named there (`VICTORY_RT_NATIVE`; none
+    // without): the next structure at the address is sized by its own call.
+    if crate::extents::active() {
+        let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
+        crate::extents::forget(at as u64, end as u64);
+    }
     forget_placeholders(&mut PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner()), at, len);
     // (`VICTORY_WATCH_HOT`: the next memory there begins with no streaks.)
     if hot_kept() {

@@ -46,6 +46,9 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+// The lengths the title's structure-builder calls name (VICTORY_RT_NATIVE, Kemerd/Broadside-RT).
+#[cfg(windows)]
+mod extents;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -203,6 +206,11 @@ pub fn world_shown_for() -> std::time::Duration {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
+#[cfg(windows)]
+pub use extents::{
+    frames_begun, read_title_memory, structure_copied, structure_extent, structure_extent_at, structure_extent_from,
+    structures_walked,
+};
 #[cfg(windows)]
 pub use wc::{title_memory_protected, title_memory_unprotected};
 #[cfg(windows)]

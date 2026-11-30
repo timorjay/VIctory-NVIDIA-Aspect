@@ -1722,6 +1722,11 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
+        // (A walk of the structures, for the standing line of
+        // `VICTORY_RT_NATIVE`; counted only once its calls named an extent.)
+        if use_ == crate::memory::Use::Reads {
+            crate::extents::walked(!compute);
+        }
         crate::memory::ready(list, heap, addresses, written, constants, use_, t.threads)
     }
 

@@ -166,7 +166,15 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+    // The title's calls of its ray-tracing structure builder go through ours
+    // with `VICTORY_RT_NATIVE=1` on top of `VICTORY_BVH_BUILDER=1` (bound as
+    // before otherwise). From Kemerd/Broadside-RT (run.rs, 5caab90f).
+    #[cfg(windows)]
+    let with_dlls = victory_hle::modules::bvh_builder::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // (With that switch: one line that says whether all seven were there to bind.)
+    #[cfg(windows)]
+    victory_hle::modules::bvh_builder::bound();
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
