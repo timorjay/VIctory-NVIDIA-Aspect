@@ -2234,6 +2234,20 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        let (native, position) = triangle_mesh_after(&[], prim, reach);
+        let osg1 = container::signature(&[position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes)?;
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// [`triangle_mesh_to`]'s program with `prefix` run first, and the
+    /// position it exports.
+    fn triangle_mesh_after(prefix: &[u32], prim: u32, reach: f32) -> (NativeProgram, SigElement) {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -2274,7 +2288,7 @@ mod tests {
                 topology: 2,
                 lds_bytes: 0,
             }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            code: prefix.iter().chain(&words).flat_map(|w| w.to_le_bytes()).collect(),
         };
         let position = SigElement {
             name: "SV_Position".into(),
@@ -2288,14 +2302,56 @@ mod tests {
             usage: 0xF,
             half: false,
         };
-        let osg1 = container::signature(&[position], false);
-        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
-        let c = Container::parse(&bytes)?;
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
-        let st = structure::structure(&p)?;
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-        let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        (native, position)
+    }
+
+    /// A mesh loop whose latch jumps back unconditionally (trustno1-coder/
+    /// VIctory-NVIDIA 6bbb6bca) stops at the limit through its own exit,
+    /// which tests the count too: no block leaves the program for it, as
+    /// the `ret` that cost the group its triangles on NVIDIA did. With
+    /// `VICTORY_MESH_LOOP_EXITS=0` it leaves through that `ret`, as before.
+    /// dxil.dll, where there is one, takes both.
+    #[test]
+    fn mesh_loops_closed_by_a_jump_stop_at_their_own_exit() {
+        let looped = [
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBF09_8A01, // loop: s_cmp_ge_u32 s1, 10
+            0xBF85_0002, // s_cbranch_scc1 end
+            0x8001_8101, // s_add_u32 s1, s1, 1
+            0xBF82_FFFC, // s_branch loop
+        ];
+        let (native, position) = triangle_mesh_after(&looped, TRIANGLE, 4.0);
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        for on in [true, false] {
+            let before = lower::TEST_MESH_LOOP_EXITS.replace(Some(on));
+            let l = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![position.clone()],
+                prims: vec![],
+                mesh_stride: 32,
+            });
+            lower::TEST_MESH_LOOP_EXITS.set(before);
+            let l = l.unwrap_or_else(|e| panic!("on {on}: {e}"));
+            assert_eq!((l.exit_caps, l.aborts), if on { (1, false) } else { (0, true) }, "on {on}");
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut l.dxil.clone())
+                    .unwrap_or_else(|e| panic!("on {on}: {e}"));
+            }
+        }
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above

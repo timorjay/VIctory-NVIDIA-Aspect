@@ -146,6 +146,9 @@ fn build() -> [u8; 32] {
             // trustno1-coder/VIctory-NVIDIA 64d4931b (foxhound 9f8838b): LDS atomics in loops
             // get a fence, not a meeting of the host waves.
             "VICTORY_LDS_LOOP_ATOMICS",
+            // trustno1-coder/VIctory-NVIDIA 6bbb6bca: mesh loops closed by a jump stop at the
+            // limit through their own exit, not a `ret`.
+            "VICTORY_MESH_LOOP_EXITS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

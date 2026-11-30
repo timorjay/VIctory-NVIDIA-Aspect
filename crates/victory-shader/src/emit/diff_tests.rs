@@ -649,6 +649,27 @@ const MS_CASES: &[(&str, u32, &str)] = &[
             }
         }"#,
     ),
+    // A loop about a billion iterations long (a count the host has no data
+    // for yet) leaves at `LOOP_LIMIT`, through the loop's own exit in a mesh
+    // shader (`VICTORY_MESH_LOOP_EXITS`; trustno1-coder/VIctory-NVIDIA
+    // 6bbb6bca). WARP only (`VICTORY_WARP=1`), ours only.
+    (
+        "terminates on unknown counts",
+        1,
+        r#"MS_ATTR [numthreads(32, 1, 1)]
+        void ms(uint i : SV_GroupIndex, out vertices V verts[3], out indices uint3 tris[1]) {
+            SetMeshOutputCounts(3, 1);
+            uint n = asuint(k.w);
+            float s = 0;
+            for (uint v = i; v < n; v += 32) s = s * 0.5 + k.x * (v & 3);
+            if (i < 3) {
+                verts[i].pos = float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0.5, 1);
+                verts[i].col = float4(s, k.y, k.z, 1);
+                verts[i].uv = float2(i, s);
+            }
+            if (i == 0) tris[0] = uint3(0, 1, 2);
+        }"#,
+    ),
 ];
 
 fn tools() -> Option<(PathBuf, PathBuf)> {
@@ -898,9 +919,11 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
     };
     let mut failures = Vec::new();
     let only = std::env::var("VICTORY_DIFF_ONLY").ok();
+    let warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
     for &(name, groups, src) in MS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
+        .filter(|c| warp || !c.0.starts_with("terminates"))
     {
         let console_ms = compile(&console, &dir, src, "ms", "ms_6_5");
         let ms_c = match translate(&console_ms) {
@@ -934,8 +957,15 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
                     ],
                     groups,
                 ),
-            )
-            .unwrap();
+            );
+        if name.starts_with("terminates") {
+            match ours {
+                Ok(_) => eprintln!("{name}: finished"),
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
+            continue;
+        }
+        let ours = ours.unwrap();
         let (ms_p, ps_p) = (
             compile(&pc, &dir, src, "ms", "ms_6_5"),
             compile(&pc, &dir, src, "mps", "ps_6_5"),
