@@ -4908,6 +4908,8 @@ mod beside;
 mod card_steps;
 mod card_rec;
 mod card_table;
+// A title write forgets only the copies refreshed ahead it touches (VICTORY_COPY_SCOPED; on).
+mod copy_scoped;
 mod direct;
 mod fetch_runs;
 // The dot letters of the overlay and the numbers panel.
@@ -9219,7 +9221,10 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        batch.title_written();
+                        // It writes title memory `[dst, dst + len)` alone
+                        // (`Placed::prepare`): the copies refreshed ahead
+                        // elsewhere are kept (`VICTORY_COPY_SCOPED`).
+                        batch.title_written_scoped(p.dst, p.len);
                         merge::placed_writing(p.dst, p.len);
                         fills.writing(p.dst, p.len);
                     }
@@ -9514,6 +9519,7 @@ fn split_line(frames: f64) {
     room::line(frames);
     sweep_beside::frame_line(frames);
     one_join_line(frames);
+    copy_scoped::line(frames);
     crate::shadow::checks::line(frames);
     crate::shadow::rebar::line(frames);
     crate::watch::hot_log(frames);
@@ -10574,13 +10580,14 @@ impl Batch {
     /// of FernandoHaeser/ztrx eea590f2). When a page is shown in too many
     /// views to list, every texture is, as before.
     /// Only with `VICTORY_COPY_OVERLAP=1` ([`copy_overlap`]); otherwise
-    /// every texture, as before.
+    /// every texture, as before. Of the copies refreshed ahead, only those it
+    /// touches are forgotten with `VICTORY_COPY_SCOPED` ([`copy_scoped`]).
     fn title_written_at(&mut self, at: usize, len: usize) {
         if title_range() {
             return self.title_written_range(at, len);
         }
         if !copy_overlap() {
-            return self.title_written();
+            return self.title_written_scoped(at, len);
         }
         self.title_written_over(at, len);
     }
@@ -10652,10 +10659,11 @@ impl Batch {
         }
     }
 
-    /// [`Batch::title_written_at`] whatever the switch says.
+    /// [`Batch::title_written_at`] whatever the switch says. (The copies
+    /// refreshed ahead: [`Batch::forget_ahead_at`].)
     fn title_written_over(&mut self, at: usize, len: usize) {
         self.flush();
-        self.ahead.clear();
+        self.forget_ahead_at(at, len);
         self.last_ahead = (0, 0, 0);
         self.declared_since.clear();
         let end = at.saturating_add(len);

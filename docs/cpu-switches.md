@@ -102,6 +102,7 @@ when the set grows.
 | `VICTORY_REFRESH_STAMPS=1\|check` | off | yes | A refresh whose copy was stamped clean and whose pages were not noted since is dropped, with no lock | fpPS4; Biskwit | run `=check` first: the differing count must be 0 |
 | `VICTORY_NOTHING_NEW_BATCH` | off | yes | Up to 32 "nothing new" checks under one journal read; single-page fast path; lookup caches | upstream PR 1373, 1278 | refreshes ms |
 | `VICTORY_TITLE_RANGE` | off | yes | A title copy flushes only the refreshes it overlaps (other views included) | VIctory-lap, naixue2233 | `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_COPY_SCOPED` | **on** | yes | A title copy or a copy at its place forgets only the copies refreshed ahead whose range it touches (other views' pages whole), while the submission's one asking stands; `Step::Run` and too many views forget all. Not measured here (another fork: -2.2 ms median, RX 6800) | Another fork | frame line "VICTORY_COPY_SCOPED", `VICTORY_REFRESH_CHECK=1` |
 | `VICTORY_DECLARE_ACROSS_LISTS` | off | yes | A repeated declaration of shader writes in one submission is skipped | Kemerd | |
 | `VICTORY_BATCH_DECLARED` | off | yes | Declared ranges gathered as the steps run; `joined()` in place | upstream PR 1345 | |
 | `VICTORY_SEND_COPIED_FIND` | off | yes | Card copies found by start, not a walk of all | Kemerd | |
