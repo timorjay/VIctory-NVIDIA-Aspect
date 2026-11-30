@@ -109,6 +109,27 @@ const FAULTS_ALL: usize = 2048;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
+/// Whether a page placed in an arena at a submission ([`Memory::place`])
+/// keeps the write-watch asking it was taken after (`VICTORY_PLACE_TAKEN`,
+/// on unless `0`; with `VICTORY_AB` naming it, on and off while the title
+/// runs). Placed with 0, the next [`Memory::bring`] counts the page as never
+/// taken, sends it whole again and overwrites on the card what the structure
+/// builder stored into it meanwhile. Only with the builder
+/// (`VICTORY_BVH_BUILDER=1`): nothing else places pages. From
+/// Kemerd/Broadside-RT (`PLACE_TAKEN`, dev 9a538ca7, memory.rs).
+fn place_taken() -> bool {
+    crate::toggled!("VICTORY_PLACE_TAKEN")
+}
+
+/// What [`Memory::bring`] makes of a held page: `(stale, never)`. `taken` is
+/// the asking after which the page was last taken (0: never) and `wrote` the
+/// asking that last found it written, if the watch said anything. Stale pages
+/// are read again; never-taken ones go up whole.
+fn look(taken: u64, wrote: Option<u64>) -> (bool, bool) {
+    let never = taken == 0;
+    (never || wrote.is_none_or(|w| w > taken), never)
+}
+
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -536,11 +557,11 @@ impl Memory {
                 .as_ref()
                 .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
             let now = answer.as_ref().map_or(1, |a| a.0);
-            let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
+            let (stale, never) = look(held.taken, wrote);
             if !stale {
                 continue;
             }
-            let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+            held.taken = now.max(1);
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
@@ -640,7 +661,23 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        // The asking is read before the page is, so a write that comes after
+        // it is seen by the next look. The journal answers first; only its
+        // asking's number is kept (the page is taken whole below whatever it
+        // says). No answer: the page stays at 0, as before.
+        let stamp = place_taken()
+            .then(|| {
+                let (start, end) = ((page * PAGE) as usize, ((page + 1) * PAGE) as usize);
+                crate::watch::asked(start, end).or_else(|| crate::watch::writes(start, end, true))
+            })
+            .flatten()
+            .map(|(now, _)| now);
         self.take(page, 0, PAGE as usize, true);
+        if let Some(now) = stamp
+            && let Some(held) = self.pages.get_mut(&page)
+        {
+            held.taken = now.max(1);
+        }
         true
     }
 
@@ -1313,6 +1350,20 @@ mod tests {
         title[41] = 8;
         assert_eq!(merge(&title, &mut ours, false), 1);
         assert_eq!(ours, title);
+    }
+
+    #[test]
+    fn a_placed_page_with_its_stamp_is_not_sent_whole_again() {
+        // Placed with 0: the next look sends it whole, whatever the watch says.
+        assert_eq!(look(0, Some(0)), (true, true));
+        assert_eq!(look(0, None), (true, true));
+        // Placed with the asking it was taken after: unwritten since, left
+        // alone; written since, read again in part.
+        assert_eq!(look(7, Some(0)), (false, false));
+        assert_eq!(look(7, Some(7)), (false, false));
+        assert_eq!(look(7, Some(8)), (true, false));
+        // The watch knows nothing of it: read again, not whole.
+        assert_eq!(look(7, None), (true, false));
     }
 
     #[test]
