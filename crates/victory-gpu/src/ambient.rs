@@ -21,7 +21,10 @@
 //!
 //! What it assumes: what is not on screen sends out what is (with a slow
 //! mean of the last seconds, so that turning into a dark corner is not black
-//! at once). No occlusion but the creases'.
+//! at once). No occlusion but the creases'. That mean settles by the clock
+//! (`VICTORY_AMBIENT_SETTLE`), and no point gets less than a floor of light
+//! (`VICTORY_AMBIENT_FLOOR`), so that a room does not go black when its
+//! lamps leave the screen.
 //!
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
@@ -220,6 +223,101 @@ fn most() -> f32 {
     })
 }
 
+/// The least bounced light the estimate puts anywhere, as the constant
+/// stand-in's level (`VICTORY_AMBIENT_FLOOR=<level>`; 0.35 when unset, 0:
+/// none). The estimate is made of what is on screen: without a floor a room
+/// went black once its lamps left the screen (ViceTux 4e724959, its prison
+/// without rays; off in its code, 0.1 in that commit's Linux launcher; 0.35
+/// is the value the part-2 research took: judge it by eye, a lower one if
+/// dark rooms look washed out).
+fn floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_floor(std::env::var("VICTORY_AMBIENT_FLOOR").ok().as_deref()))
+}
+
+fn parse_floor(set: Option<&str>) -> f32 {
+    match set.map(str::trim) {
+        None | Some("") => 0.35,
+        Some(set) => set.parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+    }
+}
+
+/// How the slow mean of the light around follows the frames
+/// (`VICTORY_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
+/// seconds>]]`; `4000,0` when unset; 0: 0.04 of the way a frame, as before,
+/// which is 25 frames: 0.8 s at the console's 30 frames a second, 2-4 s at
+/// 7-13). Set, it is the same share of the way a second whatever the frame
+/// rate, and a change by more than the jump factor (3 if not given; 0: none)
+/// is taken at once. Fresh seconds (0 if not given: none): for that long
+/// after such a jump the light the title's own resolve left is bounded by
+/// the estimate, not `VICTORY_AMBIENT_MOST` times it, rising back by the end.
+/// From TaynanGT (its settle(); the light probe and the
+/// rest of that commit are not taken), `4000,0` as its Linux launcher sets.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Settle {
+    ms: f32,
+    jump: f32,
+    fresh: f32,
+}
+
+fn parse_settle(set: Option<&str>) -> Option<Settle> {
+    let set = match set.map(str::trim) {
+        None | Some("") => "4000,0",
+        Some(set) => set,
+    };
+    let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok());
+    let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
+    let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
+    let fresh = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+    Some(Settle { ms, jump, fresh })
+}
+
+fn settle() -> Option<Settle> {
+    static SET: OnceLock<Option<Settle>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let settle = parse_settle(std::env::var("VICTORY_AMBIENT_SETTLE").ok().as_deref());
+        if let Some(Settle { ms, jump, fresh }) = settle {
+            tracing::info!(
+                ms,
+                jump,
+                fresh,
+                "the stand-in's mean of the light around settles by the clock (VICTORY_AMBIENT_SETTLE)"
+            );
+        }
+        settle
+    })
+}
+
+/// The share of the way the slow mean goes at a keeping `dt` milliseconds
+/// after the last ([`Role::Radiance`]; the other passes do not read it).
+fn follow(settle: Option<Settle>, role: Role, dt: f32) -> f32 {
+    match settle {
+        Some(settle) if role == Role::Radiance => 1.0 - (-dt / settle.ms).exp(),
+        _ => 0.04,
+    }
+}
+
+/// Milliseconds since the last keeping ([`Role::Radiance`], once a frame);
+/// the first, and after a pause of over a second, as a frame of 30. Other
+/// roles: the last answer.
+fn frame_ms(role: Role) -> f32 {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static DT: AtomicU32 = AtomicU32::new(0x4204_0000); // 33.0
+    if role != Role::Radiance {
+        return f32::from_bits(DT.load(Relaxed));
+    }
+    let now = crate::host::now_ms();
+    let last = LAST.swap(now, Relaxed);
+    let dt = match now.saturating_sub(last) {
+        0 => 1.0,
+        dt if last == 0 || dt > 1000 => 33.0,
+        dt => dt as f32,
+    };
+    DT.store(dt.to_bits(), Relaxed);
+    dt
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -236,7 +334,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -246,6 +344,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float hue;
+    float jump; float fresh; float dt; float floor_level;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -287,7 +386,14 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    // (`jump` > 0: a change of more than that factor either way is
+    // followed at once, as a new room is; TaynanGT.)
+    float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
+    bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+    // Its fourth part: seconds since the light around last jumped (from
+    // 0.001; 0: nothing kept yet).
+    float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
 }
 #endif
 
@@ -517,6 +623,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // The least light a point gets (`VICTORY_AMBIENT_FLOOR`, ViceTux
+    // 4e724959): the estimate cannot see lamps off the screen, and a room
+    // went black when they left it.
+    found = max(found, float3(1.0, 0.98, 0.94) * floor_level * open);
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does ("Filter magenta garbage
@@ -543,14 +653,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
         }
     }
     // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
+    // outdoors, not the blocks of other memory. For `fresh` seconds after
+    // the light around jumped (a new room) it counts for no more than the
+    // estimate, then up to `most` times it again: its history holds the
+    // place before (TaynanGT; 0: always `most`).
+    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
+    float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     light[p] = pack(max(was, found));
 }
 #endif
 "#;
+
+/// The passes' root constants (the `Set` cbuffer of [`SOURCE`]).
+const WORDS: usize = 16;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
@@ -806,7 +923,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
-    let mut words = [0u32; 12];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
         *to = v.to_bits();
     }
@@ -818,7 +935,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -869,16 +986,21 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
+    let dt = frame_ms(role);
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
+    words[8] = follow(settle(), role, dt).to_bits();
     words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = hue().to_bits();
+    words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
+    words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
+    words[14] = (dt / 1000.0).to_bits();
+    words[15] = floor().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -886,7 +1008,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(1, depth);
         }
@@ -938,6 +1060,43 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn floor_settings() {
+        assert_eq!(parse_floor(None), 0.35);
+        assert_eq!(parse_floor(Some(" ")), 0.35);
+        assert_eq!(parse_floor(Some("0")), 0.0);
+        assert_eq!(parse_floor(Some("off")), 0.0);
+        assert_eq!(parse_floor(Some("-1")), 0.0);
+        assert_eq!(parse_floor(Some("0.1")), 0.1);
+    }
+
+    #[test]
+    fn settle_settings() {
+        let on = Some(Settle { ms: 4000.0, jump: 0.0, fresh: 0.0 });
+        assert_eq!(parse_settle(None), on);
+        assert_eq!(parse_settle(Some("")), on);
+        assert_eq!(parse_settle(Some("4000,0")), on);
+        assert_eq!(parse_settle(Some("0")), None);
+        assert_eq!(parse_settle(Some("off")), None);
+        assert_eq!(parse_settle(Some("2000")), Some(Settle { ms: 2000.0, jump: 3.0, fresh: 0.0 }));
+        assert_eq!(parse_settle(Some("2000, 4, 1.5")), Some(Settle { ms: 2000.0, jump: 4.0, fresh: 1.5 }));
+    }
+
+    /// By the clock the mean goes the same share of the way a second at any
+    /// frame rate; without it 0.04 a frame.
+    #[test]
+    fn the_mean_follows_by_the_clock() {
+        let settle = parse_settle(None);
+        let second = |dt: f32| {
+            let frames = (1000.0 / dt).round() as i32;
+            1.0 - (1.0 - follow(settle, Role::Radiance, dt)).powi(frames)
+        };
+        assert!((second(50.0) - second(100.0)).abs() < 1e-4);
+        assert!((second(50.0) - (1.0 - (-0.25f32).exp())).abs() < 1e-4);
+        assert_eq!(follow(None, Role::Radiance, 50.0), 0.04);
+        assert_eq!(follow(settle, Role::Resolve, 50.0), 0.04);
     }
 
     #[test]
