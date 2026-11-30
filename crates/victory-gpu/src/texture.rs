@@ -1137,6 +1137,93 @@ pub(crate) fn host_written(resource: This) {
     }
 }
 
+/// Textures a host copy or resolve writes, as the lists that write them are
+/// submitted ([`host_write_listed`]), for [`guard_upload`].
+static WRITE_SUBMITTED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// A host copy or resolve recorded in `list` writes `resource`: noted when
+/// `list` is submitted, in the order of its steps ([`guard_upload`]).
+pub(crate) fn host_write_listed(list: &HostList, resource: This) {
+    if !upload_guard() {
+        return;
+    }
+    let resource = resource as usize;
+    list.defer_host(move || {
+        WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(resource);
+    });
+}
+
+/// Whether an upload of a texture from title memory is skipped on the card
+/// when a list submitted before it wrote the texture on the host
+/// (`VICTORY_UPLOAD_GUARD`, on unless `0`).
+///
+/// The check at recording ([`host_written`]) sees only host writes recorded
+/// before: a list recorded on another thread at the same time, or earlier
+/// but submitted first, copied into the texture, and this list's upload of
+/// title memory then put the title's old bytes over the copy. A face in
+/// noise or black for a whole scene, about one launch in three. Now the
+/// upload is predicated on a word this list's submission sets, after the
+/// submissions ahead of it have said what they wrote. From
+/// trustno1-coder/VIctory-NVIDIA e530c003 (aventureroestelar-source, after
+/// ZigZagBoi1; GPL-3.0), part 3's P4.
+fn upload_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// The words [`guard_upload`] predicates on: an upload buffer of
+/// [`GUARD_SLOTS`] eight-byte words, given out in turn.
+const GUARD_SLOTS: u64 = 1 << 18;
+static GUARD_WORDS: std::sync::OnceLock<Option<(ID3D12Resource, usize)>> = std::sync::OnceLock::new();
+static GUARD_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Predicates what `list` records next on a word set at its submission:
+/// nonzero (the copies skipped) if a list submitted before it wrote
+/// `resource` on the host ([`WRITE_SUBMITTED`]). Whether it did; the caller
+/// ends the predication after the upload's copies ([`unguard_upload`]).
+fn guard_upload(list: &HostList, resource: This) -> bool {
+    if !upload_guard() {
+        return false;
+    }
+    // SAFETY: an open list's type.
+    let kind = unsafe { list.list.GetType() };
+    if kind != D3D12_COMMAND_LIST_TYPE_DIRECT && kind != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        return false;
+    }
+    let Some((buffer, words)) = GUARD_WORDS
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let (buffer, data) = host.upload_buffer(GUARD_SLOTS * 8)?;
+            crate::host::name(&buffer, || "texture uploads' guards".to_owned());
+            Some((buffer, data as usize))
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    let slot = GUARD_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % GUARD_SLOTS;
+    let at = (*words + slot as usize * 8) as *mut u64;
+    // SAFETY: a word of the buffer's own mapping, which lives for the run.
+    unsafe { at.write_volatile(0) };
+    let resource = resource as usize;
+    let at = at as usize;
+    list.defer_host(move || {
+        let wrote = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource));
+        // SAFETY: as above; the list that reads it is not on the card yet.
+        unsafe { (at as *mut u64).write_volatile(u64::from(wrote)) };
+    });
+    // SAFETY: an open direct or compute list; the buffer lives for the run,
+    // in an upload heap (readable for predication).
+    unsafe { list.list.SetPredication(buffer, slot * 8, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+    true
+}
+
+/// Ends [`guard_upload`]'s predication.
+fn unguard_upload(list: &HostList) {
+    // SAFETY: an open list.
+    unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+}
+
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
@@ -1198,6 +1285,10 @@ pub(crate) fn forget(resource: usize) {
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
+        set.remove(&resource);
+    }
+    drop(set);
+    if let Some(set) = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.remove(&resource);
     }
     // Its memory may be given to other textures now (run 177: most of the
@@ -1431,6 +1522,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         Some(_) => return,
         None => (&room.buffer, room.base),
     };
+    // (Skipped on the card if a list submitted ahead wrote the texture on the
+    // host, [`guard_upload`]; the detiling above is not.)
+    let guarded = guard_upload(list, resource);
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {
@@ -1480,6 +1574,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    }
+    if guarded {
+        unguard_upload(list);
     }
     if let Some(card) = &staging.card {
         card::copied(list, card);
