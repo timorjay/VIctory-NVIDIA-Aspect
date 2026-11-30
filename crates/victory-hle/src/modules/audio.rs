@@ -719,15 +719,47 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// The decoding thread's priority when `VICTORY_XMA_PRIORITY` does not set
+/// one: above normal (`THREAD_PRIORITY_ABOVE_NORMAL`).
+const XMA_PRIORITY: i32 = 1;
+
+/// `VICTORY_XMA_PRIORITY`'s value: a Windows thread priority from -2
+/// (lowest) to 2 (highest), clamped; not a number, or not given:
+/// [`XMA_PRIORITY`]. Never time-critical.
+fn parse_xma_priority(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(XMA_PRIORITY, |p| p.clamp(-2, 2))
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
+///
+/// The thread runs at `VICTORY_XMA_PRIORITY=<-2..2>` (not given: above
+/// normal, 1). It was left at normal priority, and under heavy CPU load
+/// (the GPU side's pipeline compiling and submission threads, the title's
+/// own) the decoder did not get its turn often enough: the voices' output
+/// rings ran dry, and audio cut out and lagged behind the picture. From
+/// ablmontazer2's 867a153475 (trustno1-coder/VIctory-NVIDIA PR #1985,
+/// merge a30e4a72, its issue #1970). 0 leaves the thread at normal.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            let priority =
+                parse_xma_priority(std::env::var("VICTORY_XMA_PRIORITY").ok().as_deref());
+            tracing::info!(priority, "XMA decoder: thread priority (VICTORY_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
-                .spawn(|| {
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority,
+                        };
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -989,6 +1021,19 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_decoder_priority_is_clamped_and_defaults_above_normal() {
+        assert_eq!(parse_xma_priority(None), 1);
+        assert_eq!(parse_xma_priority(Some("0")), 0);
+        assert_eq!(parse_xma_priority(Some(" -1 ")), -1);
+        assert_eq!(parse_xma_priority(Some("2")), 2);
+        // Never time-critical (15) nor idle (-15).
+        assert_eq!(parse_xma_priority(Some("15")), 2);
+        assert_eq!(parse_xma_priority(Some("-15")), -2);
+        assert_eq!(parse_xma_priority(Some("high")), 1);
+        assert_eq!(parse_xma_priority(Some("")), 1);
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
