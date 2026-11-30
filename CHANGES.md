@@ -8,6 +8,23 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## Glossy surfaces indoors: holds after the reflections' resolves and history (2026-11-30)
+
+With ray tracing off, the estimate put in after `CS_RayMiss` (`VICTORY_AMBIENT_SPECULAR`) runs, yet indoors a phone's
+screen, a varnished table, wooden floors and eyes stayed blown-out white with a sparkly grain; out of doors was right.
+The extra light enters after the miss stage, in the temporal resolves and the history they keep. Three switches, each
+**off by default**, to be judged by eye indoors; each can be turned on and off while the title runs by `VICTORY_AB`
+(diagnostics builds), at the value set or the default named. Branch `port-reflect-hold`; files
+`crates/victory-gpu/src/ambient.rs`, `ambient/hold.rs`, `draw.rs`, `draw/hold_views.rs`. Not built or run here (a
+measurement was running on the PC): build, test and judge before taking.
+
+| Commit | Change | Source / evidence there |
+|---|---|---|
+| `03caf40` | `VICTORY_AMBIENT_REFLECT=<n>` (`VICTORY_AB`: n or 1), with `VICTORY_AMBIENT_REFLECT_IN=<names>` (default `CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha`): after those resolves an 8x8 pass caps each texel of their R9G9B9E5 image (table places (1,128), (1,136)) at n times the light around it (the four points about it, with a fifth of the room's slow mean), hue kept. Direct and indirect dispatches; not after one of no groups or a counted indirect one | trustno1-coder/VIctory-NVIDIA PR #818 (Ahyildiz), TaynanGT (CowboyBingus), KyleS98/VIctory-Neo 3aca295c24, kylepelham/El1xr PR #111. Floor median luma 212 -> 96 (RTX 4070 Ti SUPER); floor 180 -> 48, table 248 -> 32, frame time unchanged (RTX 5070 Ti) |
+| `ba7293e` | `VICTORY_REFLECT_MOST=<f>` (`VICTORY_AB`: f or 0.5): after `CS_UpdateHistory` (dispatched indirectly; the history, R9G9B9E5 at (1,40)) colours more than twice their grey pulled to it and each texel capped at f times the room's mean | NotRexed, 0.5 from maren-halv/VIctory-DXR 6c30d58. Floors' oily sheen and glowing eyes gone, outdoors the same |
+| `8a87853` | `VICTORY_AMBIENT_TYPICAL_BOUND=1`: the raise bounds the title's diffuse light at `VICTORY_AMBIENT_MOST` times the estimate or times the title's own median light this frame, whichever is more, so a frame whose estimate dips (dark asphalt below) does not darken the world (a one-frame flicker) | ReTerryDavis/ReVIctory 8236863be1 (zeex64): its bound alone |
+| `10c2bec` | The two holds: an indirect execution of no records counts as a dispatch of no groups | |
+
 ## Performance sweep, part 2: the second list (2026-11-30)
 
 The second scored list (Broadside-RT, RAZDA4A XEN, TaynanGT, ViceTux, upstream picture fixes;
