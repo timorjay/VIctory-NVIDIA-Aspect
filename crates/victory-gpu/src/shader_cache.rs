@@ -127,6 +127,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            // edsuuu: a descriptor read by the lanes EXEC lets run it.
+            "VICTORY_GUARDED_DESCRIPTORS",
             "VICTORY_F16_NEAREST",
             // regiumlepidi 854f57f (by hand): console threads from a group counter.
             "VICTORY_THREAD_TICKET",
