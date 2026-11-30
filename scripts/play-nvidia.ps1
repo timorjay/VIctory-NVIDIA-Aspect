@@ -85,6 +85,11 @@ $settings = @{
     # no mask names. On an RTX 5070 / Ryzen 7 7700: +0.5 fps (-0.2 to 1.1), lowest 5 % +0.8, p95 -1.3 ms; every pair
     # faster (2026-11-30, three pairs).
     VICTORY_TITLE_AFFINITY = 'spread'
+    # The runtime's heap: mimalloc, not the process heap (victory-gpu heap.rs). A played session (30 Nov, 65 min
+    # from a new game) had 4.0 % of the title's submitting thread, the frame's wall, in RtlAllocateHeap; measured
+    # here before, mimalloc gave about +0.5 fps and -2.5 ms on that thread for about 1 GB more private memory.
+    # Taken on the user's word (31 GB here). VICTORY_ALLOCATOR=system: the process heap, as before.
+    VICTORY_ALLOCATOR = 'mimalloc'
 }
 # Ray tracing mostly off. The structure builder cannot run on NVIDIA (its 64-lane programs are refused; upstream
 # Marvisak/VIctory pull request 2311), so every ray misses, and the passes that turn misses into light made rooms go
