@@ -229,4 +229,15 @@ pub(super) fn line(frames: f64) {
             if off_line() { "on" } else { "off" },
         );
     }
+    // (The count since the start, taken as a difference.)
+    static PRESENTS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let made = sender::presents_made();
+    let presents = made.saturating_sub(PRESENTS_SEEN.swap(made, Ordering::Relaxed)) as f64;
+    if presents > 0.0 || sender::present_off_line() {
+        tracing::info!(
+            "presents made by the thread that sends submissions, per frame: {:.2} (VICTORY_PRESENT_OFF_LINE is {})",
+            presents / frames,
+            if sender::present_off_line() { "on" } else { "off" },
+        );
+    }
 }

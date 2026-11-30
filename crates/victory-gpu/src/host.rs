@@ -12168,6 +12168,9 @@ impl Host {
         let state = D3D12_RESOURCE_STATES(state as i32);
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
+            // The last `Present`, if the send thread makes it, is made: the
+            // current buffer moves there (`VICTORY_PRESENT_OFF_LINE`).
+            sender::presented();
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -12269,10 +12272,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             // The present's copy is on the queue first (crbns/victory-tapin
-            // d86d0ebb: without this wait the device was lost).
-            sender::drain();
+            // d86d0ebb: without this wait the device was lost). Or the send
+            // thread presents, behind it (`VICTORY_PRESENT_OFF_LINE`).
+            let handed = sender::present(&p.swap_chain);
+            if !handed {
+                sender::drain();
+            }
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if !handed {
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());

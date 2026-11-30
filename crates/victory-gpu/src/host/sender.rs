@@ -125,11 +125,93 @@ enum Job {
     /// The card's merge of copies in its memory, behind its plan's sync
     /// list ([`merge`]).
     Merge(merge::Job),
+    /// The swap chain's `Present`, behind the present's copy
+    /// ([`present_off_line`]).
+    Present(Present),
+}
+
+/// A swap chain to present, by the thread ([`present_off_line`]).
+struct Present(IDXGISwapChain3);
+
+// SAFETY: DXGI's swap chain is free-threaded; while a present is handed over
+// nobody else calls it ([`presented`]).
+unsafe impl Send for Present {}
+
+/// Whether the host's `Present` is made by the thread, behind the present's
+/// copy, instead of by the thread that presents after a [`drain`]
+/// (`VICTORY_PRESENT_OFF_LINE=1`; off by default; with `VICTORY_AB` naming
+/// it, on and off while the title runs: each present decides; only with
+/// [`on`]).
+///
+/// Ported from Biskwit/VIctory-reloaded a82c8c6 ("perf(host): the sender
+/// presents, behind its copy", GPL-3.0-or-later; `VICTORY_PRESENT_OFF_LINE`,
+/// on there with its split). There the thread that presented waited for the
+/// send thread at every present, 1.0-1.4 ms a frame; with this 35.9 -> 35.0
+/// and 36.2 -> 35.5 ms a frame in-run over 2 launches, the title's wait at
+/// presents 8.4 -> 6.65 ms (i9-12900K + RTX 4090). Here that wait is the
+/// [`drain`] before `Present` (crbns/victory-tapin d86d0ebb: without the
+/// present's copy on the queue first, the device was lost).
+///
+/// What holds (theirs, checked against this tree):
+/// - The thread presents behind the copy: the copy's submission was handed
+///   over first (or was waited for), and the jobs run in order.
+/// - One thread at a time calls the swap chain. The thread calls only
+///   `Present`; every other call (`GetCurrentBackBufferIndex`, `GetBuffer`,
+///   `ResizeBuffers`) is made under the presenter's lock after every present
+///   handed over is made ([`presented`], or the [`drain`] before a resize).
+///   The panel and the overlay make none.
+/// - The back buffer a copy is recorded into is the current one, which moves
+///   at a `Present`: that same wait. So at most one present is handed over
+///   and not made, and the thread that presents runs at most one present
+///   ahead of where `Present` held it before.
+/// - The window is windowed (no mode change at a `Present`), pumped by the
+///   title's thread or by `victory-window`, neither of which waits for the
+///   send thread.
+/// - A `Present` that blocks (DXGI's frame latency) holds the send thread as
+///   it held the presenting thread before; submissions handed over behind it
+///   wait that long.
+pub(crate) fn present_off_line() -> bool {
+    crate::asked!("VICTORY_PRESENT_OFF_LINE")
+}
+
+/// Presents handed to the thread, and made by it.
+static PRESENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Hands `swap_chain`'s `Present` to the thread, behind everything handed
+/// over before (the present's copy), with [`present_off_line`]. Whether it
+/// was: if not, the caller presents, after a [`drain`].
+pub(super) fn present(swap_chain: &IDXGISwapChain3) -> bool {
+    if !present_off_line() || !on() || !started() {
+        return false;
+    }
+    PRESENTS[0].fetch_add(1, Ordering::AcqRel);
+    hand(Job::Present(Present(swap_chain.clone())));
+    true
+}
+
+/// Before any call on the swap chain but `Present`: every present handed over
+/// is made (with the jobs before it).
+pub(super) fn presented() {
+    if PRESENTS[0].load(Ordering::Acquire) != PRESENTS[1].load(Ordering::Acquire) {
+        drain();
+    }
+}
+
+/// Presents made by the thread since the start, for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn presents_made() -> u64 {
+    PRESENTS[1].load(Ordering::Relaxed)
 }
 
 impl Job {
     fn run(self, host: &Host) {
         match self {
+            Job::Present(present) => {
+                let _presenting = crate::timeline::span("the host's Present (VICTORY_PRESENT_OFF_LINE)");
+                // SAFETY: our swap chain; nobody else calls it meanwhile.
+                let _ = unsafe { present.0.Present(0, DXGI_PRESENT(0)) };
+                PRESENTS[1].fetch_add(1, Ordering::AcqRel);
+            }
             Job::Lists(job) => {
                 let _sending = crate::timeline::span("sending a submission (VICTORY_SEND_THREAD)");
                 job.run(host);
