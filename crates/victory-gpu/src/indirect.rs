@@ -543,6 +543,7 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    let after = after_from(waits, clamp_no_uav());
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -556,9 +557,52 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second[after..]);
     }
     true
+}
+
+/// Whether a single clamp ([`record_clamp_as`]) is followed by the state
+/// change of its records alone, without the wait for every shader write
+/// (`VICTORY_CLAMP_NO_UAV=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs). From Marvisak/VIctory PR #3915,
+/// ca68425c (Marvisak; GPL-3.0). The change `UNORDERED_ACCESS ->
+/// INDIRECT_ARGUMENT` of the scratch buffer orders the clamp's writes of
+/// the records before the executions read them. What else the clamp wrote
+/// is the list's budget, and what next touches that waits for it already:
+/// the next clamp, alone or batched, starts with a wait for every shader
+/// write (`first` above, `batch::record`), the list's close moves the card's
+/// copy of the budget out of unordered access, and the CPU reads the mapped
+/// one after the list ran. The batched clamp (`batch::record`) ends with the
+/// state change alone already. (With `VICTORY_MESH_LAUNCH`, the
+/// amplification stage's charges of the budget are ordered by nothing
+/// among themselves either, `crate::launch`.)
+fn clamp_no_uav() -> bool {
+    crate::asked!("VICTORY_CLAMP_NO_UAV")
+}
+
+/// Where the barriers after a single clamp start in `[wait for every shader
+/// write, records to INDIRECT_ARGUMENT]`: at the state change alone when
+/// the waits are left out (`waits` false: `VICTORY_BARRIER_TEST=indirect`)
+/// or by [`clamp_no_uav`]; else at the wait.
+fn after_from(waits: bool, no_uav: bool) -> usize {
+    usize::from(!waits || no_uav)
+}
+
+#[cfg(test)]
+mod after_tests {
+    use super::after_from;
+
+    /// With both switches off, the wait and the state change, as before;
+    /// the barrier test leaves the wait out as before; `VICTORY_CLAMP_NO_UAV`
+    /// leaves it out too, and never the state change.
+    #[test]
+    fn the_wait_after_a_clamp_goes_only_when_asked() {
+        assert_eq!(after_from(true, false), 0);
+        assert_eq!(after_from(false, false), 1);
+        assert_eq!(after_from(true, true), 1);
+        assert_eq!(after_from(false, true), 1);
+    }
 }
 
 /// The batched clamp's pipeline ([`batch`]).
