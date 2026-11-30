@@ -883,13 +883,24 @@ fn log_memory() {
         mb(made[5]),
     );
     let same = crate::resource::placed_same_memory();
+    let dead: Vec<u64> = crate::resource::dead::DEAD_COPIES.iter().map(|d| d.load(Relaxed)).collect();
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it); \
          {} host copies of placed textures share their title memory's start with another of another description, \
-         {:.0} MB",
+         {:.0} MB; let go as dead whatever the card's fill (VICTORY_DEAD_COPIES) since the start: of textures the \
+         title fills {} {:.0} MB whose title memory was not mapped and {} {:.0} MB re-described, of textures the host \
+         renders to or wrote {} {:.0} MB not mapped and {} {:.0} MB re-described (twins included)",
         crate::resource::placed_filler_twins(),
         same[0],
         mb(same[1]),
+        dead[0],
+        mb(dead[1]),
+        dead[2],
+        mb(dead[3]),
+        dead[4],
+        mb(dead[5]),
+        dead[6],
+        mb(dead[7]),
     );
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
