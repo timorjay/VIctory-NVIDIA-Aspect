@@ -156,7 +156,7 @@ A read-only triage of all 46 against this tree (evidence with file:line in the s
 | 70, 61 | merged (`868097d`): `VICTORY_FORWARD_PLACED`, `VICTORY_CBV_ONCE`, off, in the umbrella, with frame-line counters |
 | 74, 76 | 74 merged (`d62c537`): `VICTORY_FILE_BUFFERED`, off, read at the first open. 76: `VICTORY_LAND_THREADS=6`, `VICTORY_UNDER_THREADS=8` (#499's values for 16 logical processors; defaults 4 and 6). Both to a launch A/B |
 | Picture: P1, P7, P9-P12 | merged (`c91dcfa`): P1 (`SMALL_WHEN_FULL`, `SHRINK_UNREAD`, on; act only past the card's line) and P12 (`STALE_FOOTPRINT`, on); P7 (`RECHECK_HOT`), P10 (`RECHECK_PARTLY`), P11 (`BOUND_BUFFER_REFRESH`), P9 (`SHOW_MAPPED`) off |
-| Umbrella A/B | measuring: two 900 s in-run runs |
+| Umbrella A/B | two 900 s runs: frame **+6.13 +- 1.37** and **+6.46 +- 1.47** ms (preparing -1.89 +- 0.73 and -4.57 +- 0.58): the bundle slows the frame while shortening the submitting thread. Split into its four switches next |
 
 ### Not planned
 
@@ -167,6 +167,30 @@ These are out:
 - #27 and #65 (Reflex), unless the launcher's profile uses Reflex.
 
 Port any of these only when cheap, with no measurement here, and say so.
+
+## 6. Part 2: "VINA performance research: part 2" (2026-11-29)
+
+The user's second scored list (Broadside-RT, RAZDA4A XEN, TaynanGT, ViceTux, upstream picture fixes, a design note),
+taken the same way: picture fixes applied, lower-scored items batched under `VICTORY_SWEEP_LOW`. A read-only triage
+against `main` at `bb33b71` (evidence in the session's scratchpad, `doc2-src/triage.txt`):
+
+| Verdict | Items |
+|---|---|
+| Already here | #3 (`PLACED_SNAPSHOT`, `PLACED_ORDER` exist), #7 (`MAP_SAME_SKIP`, `MAP_BATCH`: nothing to act on here), #8 (`SAMPLER_ORDER`, probably), #16 in part (`FORWARD_PLACED`), #30 (`FILE_BUFFERED`), P19 (`STALE_FOOTPRINT`) |
+| Settings to A/B | #2 `CARD_STEPS=1` (launcher: 2), #3 `PLACED_SNAPSHOT=1` with `PLACED_ORDER` (only the snapshot alone was measured, +0.73), P13 `RELOOK_MS` (20,000; only if grey textures stay), P20 `TEXTURE_AWAY_MS` (3,000; only if faces vanish) |
+| Do not apply here | #1 (no upload pool here), #4, #13, #18, #20, #21 (memory by address serves only the builder), #9 (declined before), #12, #23 (designs), #14 (acts at 20 GiB or less), #15, #25 (no GPU upload heaps on Windows 10 19044), #24 (warm cache), #26, #27, #35 (little streaming), #31 (card time), #34 (Wine), P12 (the title falls back to method 0x1f0, which exists here), P21 (no target aliasing), 6f179dd1 of P16 (no NaN guard on typed stores) |
+| Decisions for the user | P8 (a per-pixel miss stand-in: new work), P11 (DLSS Ray Reconstruction: no Streamline here), P18 (HDR10 output), R1 (Broadside's native ray tracing against the nightmarecatt route already in) |
+| Large, later | #10 (content-keyed tables, aims at `State::tables`, 42 % of the recording threads), #11, P4 (pipelines from pieces), P22, #16's card-step redirect |
+
+Port groups (no shared files between groups):
+
+| Group | Items | Status |
+|---|---|---|
+| A: reflections, the ambient stand-in | P1, P2, P17 (upstream 2db59d48, 9f6fb779, 88e34a4c, a45bea7d, main's `State::ambient`), P9 (ViceTux 4e724959, TaynanGT settle), then #22 (RAZDA4A 6d62e1f5, `DIRECT_MEMO`) | todo |
+| B: textures and views | P5 (RAZDA4A 75333d7b, its ahead-queue part only), P6 (b622a74f), P14 (25476f32, tiles part), P15 (TaynanGT), #17 (RAZDA4A 5e19c4a3) | todo |
+| C: translator | P16 (TaynanGT), P10, P3 (upstream 64d4931b, shader part), #5 optional | todo |
+| D: HLE, guards, builder | P7 (RAZDA4A 06c48b53), #32 (77d7fd44), R3 (Broadside `PLACE_TAKEN`: a real bug here, `hold` inserts `taken: 0`), R2 (`MEMORY_LAND_SENT`) | todo |
+| Small, low | #19 (`UNDER_PARTS`), #28 (XMA table), #29 (DirectStorage cap), #33 (micro-tile offsets): with the groups where their files fall, under the umbrella | todo |
 
 ## 5. Log
 
@@ -184,3 +208,5 @@ Port any of these only when cheap, with no measurement here, and say so.
 | 2026-11-30 | Batch 4: R1-R4 merged (`47a28c3`, by a worker in its own worktree). The builder needed `VICTORY_FIRSTLANE_OWN=1` as well to run (3 programs refused otherwise); with both: 53 pipelines, 19.0 fps, no crash. One crash in the first cold builder-on run, not reproduced (bisected: each of R1, R2, R4 alone, all off, the pre-sweep build, and all on warm, all pass). Fat LTO in measurement |
 | 2026-11-30 | Storage: my run folders in %TEMP% and `target/release` deleted (free space 42 -> 82 GB). Batch 5 triaged (6 of 46 to port); four workers porting in parallel (picture fixes; groups A, B, C). The fat-LTO A/B overlaps their builds |
 | 2026-11-30 | Fat LTO: no gain. All four workers' branches merged (picture fixes, groups A, B, C); 24 GB more of A/B caches freed (133 GB free). The umbrella `VICTORY_SWEEP_LOW` measured in two 900 s runs |
+| 2026-11-30 | The umbrella `VICTORY_SWEEP_LOW` (`OPEN_DONE`, `KEEP_GUARD_LOCK`, `FORWARD_PLACED`, `CBV_ONCE`) slows the frame by about 6 ms in two runs while the submitting thread prepares 2-4.5 ms faster. `FORWARD_PLACED`'s line: 8 fills a frame took a copy's bytes. Split run started. Doc 2 triaged (four port groups, settings #2, #3, P13, P20; decisions P8, P11, P18, R1) |
+| 2026-11-30 | Split of the umbrella (900 s, four switches): `CBV_ONCE` +4.70 +- 2.07 ms of frame (+7.28 +- 1.43 with every phase), `FORWARD_PLACED` -1.54 / -1.11, `OPEN_DONE` -0.06 / -2.00, `KEEP_GUARD_LOCK` +0.12 / -1.44. `CBV_ONCE` taken out of the umbrella (`a2f0919`); the umbrella (three items) measured again with P7 and P10. Part 2's plan written |
