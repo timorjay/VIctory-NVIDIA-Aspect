@@ -21,6 +21,22 @@ use victory_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds this process spent translating ([`host_shader`]'s misses).
+static TRANSLATING_NS: AtomicU64 = AtomicU64::new(0);
+/// Translations of [`SLOW_TRANSLATION_MS`] or more not yet taken ([`take_slow_translations`]).
+static SLOW_TRANSLATIONS: std::sync::Mutex<Vec<(String, f64, u32)>> = std::sync::Mutex::new(Vec::new());
+const SLOW_TRANSLATION_MS: f64 = 250.0;
+
+/// Milliseconds this process has spent translating so far (cache misses only).
+pub fn translating_ms() -> f64 {
+    TRANSLATING_NS.load(Ordering::Relaxed) as f64 / 1e6
+}
+
+/// The translations of 250 ms or more since the last call: the program (16 hex digits, as logs
+/// name it), milliseconds, and the forms tried (`victory_shader::emit::take_forms_tried`).
+pub fn take_slow_translations() -> Vec<(String, f64, u32)> {
+    std::mem::take(&mut *SLOW_TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -215,9 +231,20 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     // (The translator is told which program it translates, as run logs name
     // it: settings that name programs, `VICTORY_LDS_BOUNDS_EXEMPT`.)
+    // (Timed: [`translating_ms`], [`take_slow_translations`].)
     let translate = |c: &[u8]| {
         let digest = blake3::hash(c).to_hex();
-        victory_shader::emit::with_program(&digest[..16], || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+        let began = std::time::Instant::now();
+        let _ = victory_shader::emit::take_forms_tried();
+        let out = victory_shader::emit::with_program(&digest[..16], || victory_shader::emit::translate(c)).map_err(|e| e.to_string());
+        let ns = began.elapsed().as_nanos() as u64;
+        TRANSLATING_NS.fetch_add(ns, Ordering::Relaxed);
+        let forms = victory_shader::emit::take_forms_tried();
+        let ms = ns as f64 / 1e6;
+        if ms >= SLOW_TRANSLATION_MS {
+            SLOW_TRANSLATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((digest[..16].to_owned(), ms, forms));
+        }
+        out
     };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),

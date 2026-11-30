@@ -1066,6 +1066,18 @@ fn widen(
     }
 }
 
+thread_local! {
+    // Emits this thread made since `take_forms_tried` last asked: the forms a translation tried.
+    static FORMS_TRIED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many forms of a program this thread emitted since the last call ([`emit_program`]'s
+/// calls): 1 for a program that translates as it is, more for one taken through the retries.
+/// For timing tools (`victory warm`); it changes no translation.
+pub fn take_forms_tried() -> u32 {
+    FORMS_TRIED.with(|f| f.replace(0))
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -1075,6 +1087,7 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    FORMS_TRIED.with(|f| f.set(f.get().saturating_add(1)));
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),

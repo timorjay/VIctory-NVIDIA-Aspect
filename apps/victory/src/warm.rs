@@ -71,6 +71,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    // Of the pipelines' time, the translations': all of it, and the slow ones (program, ms, forms).
+    let translating = Mutex::new(0.0f64);
+    let slow_translations = Mutex::new(Vec::<(String, f64, u32)>::new());
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -81,7 +84,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
+                        let (made, ended) = child(rest, &translating, &slow_translations, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -112,6 +115,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
     });
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let translating = translating.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut slow = slow_translations.into_inner().unwrap_or_else(|e| e.into_inner());
+    slow.sort_by(|a, b| b.1.total_cmp(&a.1));
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -124,6 +130,24 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if !times.is_empty() {
+        let slow_sum: f64 = slow.iter().map(|s| s.1).sum();
+        println!(
+            "translating: {:.0} s of the pipelines' {:.0} s; {} translations of 250 ms or more took {:.0} s (warm-translations.txt)",
+            translating / 1e3,
+            times.iter().sum::<f64>() / 1e3,
+            slow.len(),
+            slow_sum / 1e3
+        );
+        let mut text = format!("# {fingerprint}: program, ms, forms tried; slowest first\n");
+        for (program, ms, forms) in &slow {
+            text += &format!("{program} {ms:.0} {forms}\n");
+        }
+        let _ = std::fs::write(dir.join("warm-translations.txt"), text);
+        for (program, ms, forms) in slow.iter().take(10) {
+            println!("  {program} {:.1} s, {forms} forms", ms / 1e3);
+        }
+    }
     Ok(())
 }
 
@@ -132,7 +156,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+/// Its translations' time is added to `translating`, its slow ones to `slow`.
+fn child(
+    these: &[usize],
+    translating: &Mutex<f64>,
+    slow: &Mutex<Vec<(String, f64, u32)>>,
+    mut each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
@@ -165,12 +195,26 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             *lock(&heard) = Instant::now();
             let mut words = line.split(' ');
-            if words.next() == Some("made")
-                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
-            {
-                made += 1;
-                each(n, ms, there == "1");
+            match words.next() {
+                Some("made") => {
+                    if let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
+                        && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
+                    {
+                        made += 1;
+                        if let Some(Ok(t)) = words.next().map(str::parse::<f64>) {
+                            *lock(translating) += t;
+                        }
+                        each(n, ms, there == "1");
+                    }
+                }
+                Some("slow") => {
+                    if let (Some(program), Some(Ok(ms)), Some(Ok(forms))) =
+                        (words.next(), words.next().map(str::parse::<f64>), words.next().map(str::parse::<u32>))
+                    {
+                        lock(slow).push((program.to_owned(), ms, forms));
+                    }
+                }
+                _ => {}
             }
         }
         over.store(true, Ordering::Relaxed);
@@ -196,11 +240,22 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // (the samplers numbered as in a run: else what the driver keeps of the
     // pipelines made here names them by other numbers)
     victory_hle::known_pipelines::use_sampler_order(dir.to_path_buf());
+    // (What the runs' library holds is loaded, not compiled again; it is
+    // only read here, by many processes at once.)
+    if std::env::var_os("VICTORY_WARM_LIBRARY").is_none_or(|v| v != "0") {
+        victory_hle::known_pipelines::use_library_read_only(dir.to_path_buf());
+    }
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            Some((ms, there, translating)) => {
+                // (The slow translations first: the parent counts a pipeline when its "made" comes.)
+                let slow = known::take_slow_translations()
+                    .into_iter()
+                    .try_for_each(|(program, ms, forms)| writeln!(out, "slow {program} {ms:.0} {forms}"));
+                slow.and_then(|()| writeln!(out, "made {n} {ms:.2} {} {translating:.2}", u8::from(there)))
+            }
         };
         if told.and_then(|()| out.flush()).is_err() {
             // Whoever asked is gone.

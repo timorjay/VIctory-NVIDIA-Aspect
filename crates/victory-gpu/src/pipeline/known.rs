@@ -210,8 +210,22 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
-/// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// The translations of 250 ms or more since the last call
+/// (`crate::shader_cache::take_slow_translations`): program, milliseconds,
+/// forms tried.
+pub fn take_slow_translations() -> Vec<(String, f64, u32)> {
+    crate::shader_cache::take_slow_translations()
+}
+
+/// The pipeline library in `dir` (the run's pipelines folder) is read, never
+/// written: a pipeline it holds is loaded, not compiled
+/// (`super::library::use_pipeline_library_read_only`).
+pub fn use_library_read_only(dir: PathBuf) {
+    super::library::use_pipeline_library_read_only(dir);
+}
+
+/// The translations of earlier runs are in `dir` (what is made here is the
+/// driver's to keep; the library is only read, [`use_library_read_only`]).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
@@ -225,9 +239,9 @@ pub fn use_sampler_order(dir: PathBuf) {
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// the number before, and what came of it after: milliseconds, whether
+/// there is one, and the milliseconds of them spent translating.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool, f64)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
@@ -249,10 +263,12 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
+        let translating = crate::shader_cache::translating_ms();
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let translated = crate::shader_cache::translating_ms() - translating;
+        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made, translated)));
     }
 }
 

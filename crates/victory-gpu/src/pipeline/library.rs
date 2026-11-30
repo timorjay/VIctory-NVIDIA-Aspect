@@ -56,10 +56,27 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+/// The library in [`DIR`] is only read ([`use_pipeline_library_read_only`]).
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
+}
+
+/// Loads pipelines from the library in `dir` and never writes there: no
+/// save, no rename of a waiting library over it, no letting go of one. For
+/// `victory warm`'s processes, many at once beside the folder a run keeps:
+/// a pipeline the library has is loaded, not compiled again. Some
+/// pipelines the driver never keeps in its own cache took the same 1.2 s at
+/// every pass (30 Nov), and made up much of the pass after each change.
+pub fn use_pipeline_library_read_only(dir: PathBuf) {
+    READ_ONLY.store(true, Ordering::Relaxed);
+    let _ = DIR.set(dir);
+}
+
+fn read_only() -> bool {
+    READ_ONLY.load(Ordering::Relaxed)
 }
 
 /// The folder the library is kept in.
@@ -216,7 +233,7 @@ impl Blob {
     fn of(dir: &std::path::Path) -> Blob {
         let path = dir.join(LIBRARY_FILE);
         let next = dir.join(NEXT_FILE);
-        if next.exists() && std::fs::rename(&next, &path).is_err() {
+        if !read_only() && next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
         if mapped()
@@ -457,6 +474,7 @@ fn library() -> Option<&'static Library> {
             // pipeline loaded from it may sample with other samplers than
             // its root signature names (fxceless/victory-fork#1459). It is let go once.
             if let Some(d) = DIR.get()
+                && !read_only()
                 && super::samplers::on()
                 && !super::samplers::listed_at_start(d)
             {
@@ -729,6 +747,9 @@ pub(crate) fn save(now: bool) {
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    if read_only() {
+        return;
+    }
     // What was made during the last save goes into this one.
     {
         let _all = one_call();
