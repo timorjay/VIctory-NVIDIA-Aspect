@@ -115,6 +115,10 @@ and the title behaviour described here come from the most-tested title, on an RT
 The upstream speed preset measured about 18–22 FPS on the RTX 5070. The current
 launchers default to `VICTORY_THIN=0` following NVIDIA whiteout reports. To
 compare with deferred command-list recording enabled, pass `-More @{VICTORY_THIN='1'}`.
+With it, the clothing decoration bake's draws are translated at the title's own
+call (`VICTORY_THIN_BAKE`: 2 by default, also waiting for every live list; 1,
+for the bake's own list only; 0, the old way, which can bake blocks of
+coloured noise into clothes).
 `-Quality` also changes the relay to reduce the first defect below; the texture
 wait for the second is on in every set.
 
