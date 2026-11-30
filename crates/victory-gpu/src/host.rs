@@ -633,7 +633,7 @@ fn sweep_every_ms() -> u64 {
     if now >= LOOKED.load(Ordering::Relaxed) + 500 {
         LOOKED.store(now, Ordering::Relaxed);
         let card = !crate::resource::room_lately();
-        let pressed = card || memory_load() >= 90;
+        let pressed = card || memory_pressed();
         if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
             tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
         }
@@ -641,17 +641,23 @@ fn sweep_every_ms() -> u64 {
     if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
 }
 
-/// The share of the PC's memory in use, in percent (`GlobalMemoryStatusEx`).
-fn memory_load() -> u32 {
+/// Whether the PC's memory is pressed, for [`sweep_every_ms`]: nine-tenths of
+/// it in use, or under 4 GB left to commit (`GlobalMemoryStatusEx`). The
+/// commit is the one that runs out first: a run commits about 39-40 GB on a
+/// 31 GB PC (13 GB of 48 left in play, 30 Nov), and where it ran short
+/// elsewhere 1,600-2,400 pipelines failed to be made (upstream issues #2293,
+/// #1060). Leila asks its residency thresholds and the page file's room to
+/// grow; this is the same question from the numbers the system gives.
+fn memory_pressed() -> bool {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a structure of its stated size.
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return 100;
+        return true;
     }
-    m.dwMemoryLoad
+    m.dwMemoryLoad >= 90 || m.ullAvailPageFile < 4 << 30
 }
 
 /// The number of the newest submission begun, and of the newest of which all
