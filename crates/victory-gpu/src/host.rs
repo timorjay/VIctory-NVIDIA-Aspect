@@ -3057,6 +3057,11 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Scratch memory of table constant views since the list last wrote
+    /// title memory, with [`cbv_once`] (source, bytes): the buffer, its GPU
+    /// address, the place of its fill among the steps, and whether more than
+    /// one slot shows it ([`HostList::constants_held`]).
+    constants: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64, usize, bool), std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3109,6 +3114,9 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        if !self.constants.is_empty() {
+            self.constants.clear();
+        }
     }
 
     /// Emptied as a new one is, each table keeping the room `keep` says
@@ -3129,6 +3137,7 @@ impl Deferred {
             refreshed,
             gpu_written,
             filled,
+            constants,
             textures,
             writes,
             backs,
@@ -3151,6 +3160,7 @@ impl Deferred {
         room.empty(refreshed);
         room.empty(gpu_written);
         room.empty(filled);
+        room.empty(constants);
         room.empty(textures);
         room.empty(writes);
         room.empty(backs);
@@ -3762,7 +3772,9 @@ fn flying() -> bool {
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
-fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+/// `forwards`: the submission's fills that take a copy's bytes
+/// ([`place::forwards`]).
+fn late_blocked(runs: &[&HostList], forwards: &place::Forwards) -> Option<usize> {
     let (written, copies) = {
         let line = line();
         if line.blocking().is_empty() {
@@ -3770,7 +3782,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.blocking().clone(), card_steps::copies(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    blocked_by(&written, runs, true, forwards).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
@@ -3940,14 +3952,19 @@ fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) 
 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
-/// counted for the frame line.
-fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
+/// counted for the frame line. The fills of `forwards` take a copy's bytes,
+/// not title memory ([`place::forwards`]; empty where it is not the
+/// submission's own look).
+fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool, forwards: &place::Forwards) -> Option<usize> {
     if written.is_empty() {
         return None;
     }
     // Destinations of copies at their place, if a step reads them.
     let mut placed: Vec<(usize, usize)> = Vec::new();
-    for list in runs {
+    // A fill waited for, counted once the list's steps are let go
+    // (`place::waited_fill` looks at them again).
+    let mut waited: Option<(usize, usize)> = None;
+    'lists: for (n, list) in runs.iter().enumerate() {
         let deferred = list.deferred();
         for (i, step) in deferred.copies.iter().enumerate() {
             match step {
@@ -3966,15 +3983,17 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 &Step::Fill(_, src, len, _) => {
-                    // (Not one shown on its host copy: `direct`.)
-                    if read_blocked(written, src, len) && !deferred.direct.kept(i) {
+                    // (Not one shown on its host copy: `direct`; nor one
+                    // that takes a copy's bytes.)
+                    if read_blocked(written, src, len) && !deferred.direct.kept(i) && !forwards.has(n, i) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             direct::held();
                             #[cfg(feature = "diagnostics")]
                             blame("a fill of upload memory", written, src, len);
                         }
-                        return Some(WHY_READ);
+                        waited = Some((n, i));
+                        break 'lists;
                     }
                 }
                 Step::Texture(staging) => {
@@ -4005,7 +4024,14 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
             }
         }
     }
-    (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
+    if let Some((_n, _i)) = waited {
+        #[cfg(feature = "diagnostics")]
+        if count {
+            place::waited_fill(runs, _n, _i);
+        }
+        return Some(WHY_READ);
+    }
+    (!placed.is_empty() && place::read_by(runs, placed, forwards)).then_some(WHY_READ)
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -4107,7 +4133,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    blocked_by(&joined, next, false, &place::Forwards::default()).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -4964,6 +4990,34 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
     d.checked_add(n) == Some(dst)
         && s.checked_add(n) == Some(src)
         && (d.checked_add(all).is_some_and(|end| end <= s) || s.checked_add(all).is_some_and(|end| end <= d))
+}
+
+/// Whether table constant views of the same bytes in one list share one
+/// copy of them until the list next writes title memory
+/// ([`HostList::constants_held`]; `VICTORY_CBV_ONCE=1`, or the umbrella
+/// `VICTORY_SWEEP_LOW=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs: a view recorded while it is off has a copy
+/// of its own, as before).
+///
+/// Before: every constant view a table holds is a fill of its own at
+/// submission (draw.rs, `scratch_held` and `defer_constants`), however many
+/// views of the list show the same bytes. Now the second and later views of
+/// the same source and size share the first one's upload memory and fill.
+/// The bytes are the same: the fill is done at the place of the first view,
+/// and no step between writes title memory ([`Deferred::title_written`]
+/// forgets them). A shared fill is done on the CPU, not on the card
+/// (`card_steps`, which gives one slot alone its bytes there); where
+/// flights may write its source the plan of steps on the card then refuses
+/// it ("a fill of memory the card cannot be given the bytes of") and the
+/// submission waits. Here some 211 fills a frame went to the card, so that
+/// may cost more than the fills saved: the frame line counts the views
+/// that shared and the fills taken off the card (copystat `CbvShared`,
+/// `CbvOffCard`).
+///
+/// Ported from trustno1-coder/VIctory-NVIDIA#1848 (101Leafy, 311cbba7,
+/// GPL-3.0), which gave no numbers of its own.
+fn cbv_once() -> bool {
+    crate::asked!("VICTORY_CBV_ONCE") || crate::switch::sweep_low()
 }
 
 /// See [`HostList::defer_gpu_write`].
@@ -6754,6 +6808,10 @@ impl Host {
         // Which table constant views stay on their host copy, before any
         // look at the steps (`VICTORY_DIRECT_CONSTANTS`).
         let _direct = direct::decide(runs);
+        // The fills that take a copy's bytes, decided once, so that the look
+        // at flights, the plan of steps on the card and the steps agree
+        // (`VICTORY_FORWARD_PLACED`).
+        let forwards = if late { place::forwards(runs) } else { place::Forwards::default() };
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6772,21 +6830,22 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let own = if late { self.card_steps(runs, &forwards) } else { None };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
-            && let Some(why) = late_blocked(runs)
+            && let Some(why) = late_blocked(runs, &forwards)
         {
             waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
-                    blocked_by(line.blocking(), runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    blocked_by(line.blocking(), runs, false, &forwards).is_none()
+                        && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
             } else {
                 self.settle(&mut submitted, why);
@@ -6955,8 +7014,9 @@ impl Host {
             lists.push(list.list.cast().ok());
         };
         let mut fills = uma::Fills::begin(*submitted);
-        for list in runs {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)), &mut fills);
+        for (n, list) in runs.iter().enumerate() {
+            let taken = |i| own.as_ref().is_some_and(|own| own.takes(list, i));
+            list.run_deferred(&mut batch, &air, taken, &mut fills, (n, &forwards));
             if !beside {
                 put(list);
             }
@@ -8368,6 +8428,48 @@ impl HostList {
         }
     }
 
+    /// Scratch memory that holds the `len` bytes of title memory at `src` as
+    /// of the list's submission, for the table constant view in `slot` (a
+    /// title heap's address, and the slot): the buffer and the GPU address,
+    /// its fill recorded ([`HostList::defer_constants`]). With [`cbv_once`]
+    /// the views of the same bytes share one copy until the list next
+    /// writes title memory; the shared fill is then done on the CPU.
+    pub(crate) fn constants_held(&self, src: *const u8, len: u32, slot: (usize, u32)) -> Option<(ID3D12Resource, u64)> {
+        let key = (src as usize, len as usize);
+        let once = cbv_once();
+        if once {
+            let mut deferred = self.deferred();
+            let Deferred { constants, copies, .. } = &mut *deferred;
+            if let Some((buffer, gpu, step, shared)) = constants.get_mut(&key) {
+                if !*shared {
+                    // Its fill, from now on not the card's: there one
+                    // slot alone is given its bytes.
+                    if let Some(Step::Fill(_, from, n, to)) = copies.get_mut(*step)
+                        && (*from, *n) == key
+                    {
+                        *to = None;
+                        *shared = true;
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::CbvOffCard, 1);
+                    }
+                }
+                if *shared {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::CbvShared, 1);
+                    return Some((buffer.clone(), *gpu));
+                }
+            }
+        }
+        let (buffer, gpu, to) = self.scratch_held(u64::from(len))?;
+        self.defer_constants(to, src, len as usize, slot, (&buffer, gpu));
+        if once {
+            let mut deferred = self.deferred();
+            let step = deferred.copies.len() - 1;
+            deferred.constants.insert(key, (buffer.clone(), gpu, step, false));
+        }
+        Some((buffer, gpu))
+    }
+
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
@@ -8920,8 +9022,17 @@ impl HostList {
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges). Copies and fills that
     /// `taken` names (by their place) are left out: they are done on the
-    /// card ([`card_steps`]).
-    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool, fills: &mut uma::Fills) {
+    /// card ([`card_steps`]). `forwards`: the list's place in the submission,
+    /// and the submission's fills that take a copy's bytes
+    /// ([`place::forwards`]).
+    fn run_deferred(
+        &self,
+        batch: &mut Batch,
+        air: &[(usize, usize)],
+        taken: impl Fn(usize) -> bool,
+        fills: &mut uma::Fills,
+        (n, forwards): (usize, &place::Forwards),
+    ) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -8982,18 +9093,39 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    // Read by the card in title memory (`VICTORY_UMA`).
-                    if fills.bind(&mut slots, dst, src, len, to) {
-                        continue;
+                    // The bytes of a copy at its place ahead of it, as that
+                    // took them (`place::forwards`): title memory may not
+                    // have them (flights may write there).
+                    // (The copy keeps them: `Placed::prepare` with `keep`.)
+                    let kept = forwards.of(n, i).and_then(|f| {
+                        let kept = batch.kept.iter().find(|k| k.0 == f.copy).map(|k| (f.at, k.1.as_slice()));
+                        debug_assert!(kept.is_some(), "a copy at its place keeps its bytes for the fills that take them");
+                        kept
+                    });
+                    if let Some((at, from)) = kept {
+                        let started = clock(&mut chain);
+                        // Its slot shows its upload memory, not title memory.
+                        fills.not_bound(&mut slots, dst, len, to);
+                        let from = &from[at..at + len];
+                        // SAFETY: the fill's upload memory, `len` bytes.
+                        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), dst as *mut u8, len) };
+                        #[cfg(feature = "diagnostics")]
+                        place::FORWARD_STATS[0].fetch_add(1, Ordering::Relaxed);
+                        (started, len)
+                    } else {
+                        // Read by the card in title memory (`VICTORY_UMA`).
+                        if fills.bind(&mut slots, dst, src, len, to) {
+                            continue;
+                        }
+                        if wide_fills() {
+                            batch.fills.push((dst, src, len));
+                            bytes += len as u64;
+                            continue;
+                        }
+                        let started = clock(&mut chain);
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                        (started, len)
                     }
-                    if wide_fills() {
-                        batch.fills.push((dst, src, len));
-                        bytes += len as u64;
-                        continue;
-                    }
-                    let started = clock(&mut chain);
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    (started, len)
                 }
                 Step::Placed(p) => {
                     let started = clock(&mut chain);
@@ -9007,8 +9139,17 @@ impl HostList {
                         merge::placed_writing(p.dst, p.len);
                         fills.writing(p.dst, p.len);
                     }
-                    if let Some(bytes) = p.prepare(free) {
-                        batch.placed.push((p.shadow.clone(), p.dst, bytes));
+                    // (Its bytes kept for fills that take them: `place::forwards`.)
+                    let keep = forwards.keeps(n, i);
+                    match p.prepare(free, keep) {
+                        Some((bytes, true)) => {
+                            if keep {
+                                batch.kept.push(((n, i), bytes.clone()));
+                            }
+                            batch.placed.push((p.shadow.clone(), p.dst, bytes));
+                        }
+                        Some((bytes, false)) if keep => batch.kept.push(((n, i), bytes)),
+                        _ => {}
                     }
                     (started, p.len)
                 }
@@ -9381,6 +9522,7 @@ fn split_line(frames: f64) {
     merge::line(frames);
     crate::inplace::pool::line(frames);
     place::snapshot_line(frames);
+    place::forward_line(frames);
     direct::frame_line(frames);
     memory_stack_line();
     small_levels_line();
@@ -9562,6 +9704,10 @@ struct Batch {
     /// What copies at their place in the submission's lists put into title
     /// memory ([`place`]): the host copy, the title address, the bytes.
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
+    /// The bytes copies at their place took, by their place (the list's in
+    /// the submission, the step's in it), for fills that take them
+    /// ([`place::forwards`]).
+    kept: Vec<((usize, usize), Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
@@ -10055,6 +10201,7 @@ impl Batch {
         self.textures.clear();
         self.due.clear();
         self.placed.clear();
+        self.kept.clear();
         self.fills.clear();
         self.ahead.clear();
         self.front = false;
