@@ -80,6 +80,11 @@ $settings = @{
     # some 80,000 small unbuffered reads (victory-hle files.rs, upstream #941). Same bytes. On an RTX 5070 / Ryzen 7
     # 7700 the world came up at 43-45 s instead of 51-67 s, fps unchanged (2026-11-30, three pairs, twice).
     VICTORY_FILE_BUFFERED = '1'
+    # The title's processor masks spread over this PC's cores (victory-gpu cores.rs title_mask_spread): its five
+    # list-recording threads, pinned by the console's layout to 2.5 cores, get five, and the helpers the two threads
+    # no mask names. On an RTX 5070 / Ryzen 7 7700: +0.5 fps (-0.2 to 1.1), lowest 5 % +0.8, p95 -1.3 ms; every pair
+    # faster (2026-11-30, three pairs).
+    VICTORY_TITLE_AFFINITY = 'spread'
 }
 # Ray tracing mostly off. The structure builder cannot run on NVIDIA (its 64-lane programs are refused; upstream
 # Marvisak/VIctory pull request 2311), so every ray misses, and the passes that turn misses into light made rooms go
