@@ -830,7 +830,12 @@ fn emit_unpaired(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        // (And for the programs in [`WIDE_BY_DEFAULT`] unless it is `0`.)
+        let wide_on = match std::env::var_os("VICTORY_WAVE_WIDE") {
+            Some(v) if v == "1" => true,
+            Some(v) if v == "0" => false,
+            _ => WIDE_BY_DEFAULT.contains(&c.digest),
+        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -945,6 +950,21 @@ fn emit_unpaired(
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res)
 }
+
+/// Console wave64 programs whose per-lane branches are taken wave-wide ([`widen`]) without
+/// `VICTORY_WAVE_WIDE=1` (`0` turns these off too), by container digest: the GPU particle
+/// emitters from models (`GpuParticleEmit:CS_Emit_Dynamic_Model_Skinned`,
+/// `_AttachMesh_Skinned`, `_EdgeHashGrid`, `_AttachMesh`; groups of 64, one console wave
+/// each, where the form is exact). Otherwise the driver refused their pipelines ("The
+/// parameter is incorrect") in every run here and their dispatches were dropped, so those
+/// particles were missing. Widened, they translated there (5, 4, 6 and 2 branches taken
+/// wave-wide). From readmet3xt-lab/foxhound 4ec928a6; part 4's P5.
+const WIDE_BY_DEFAULT: [[u8; 16]; 4] = [
+    [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e],
+    [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2],
+    [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33],
+    [0x37, 0x0e, 0x87, 0xce, 0x06, 0x2b, 0x9a, 0x4d, 0xed, 0x2a, 0xa7, 0x90, 0xf9, 0xea, 0x6b, 0xfd],
+];
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
