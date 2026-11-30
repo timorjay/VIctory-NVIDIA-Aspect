@@ -153,10 +153,12 @@ foreach ($b in $builds) {
     }
 }
 
-function Invoke-Run([pscustomobject]$b, [string]$name, [int]$secs, [int]$readyTimeout) {
+function Invoke-Run([pscustomobject]$b, [string]$name, [int]$secs, [int]$readyTimeout, [switch]$KeepLibrary) {
     $runEnv = @{ VICTORY_NO_WATCHDOG = '1' }
     foreach ($k in $More.Keys) { $runEnv[$k] = $More[$k] }
     foreach ($k in $b.Settings.Keys) { $runEnv[$k] = $b.Settings[$k] }
+    # (The warm-up run: its end never rebuilds the pipeline library with only what it used.)
+    if ($KeepLibrary) { $runEnv.VICTORY_LIBRARY_KEEP_MB = '0' }
     $runEnv.VICTORY_CACHE_DIR = $b.Cache
     $a = @{ Exe = $Exe; Out = (Join-Path $Out $name); Seconds = $secs; ReadyTimeout = $readyTimeout; Root = $b.Dir; More = $runEnv }
     if (-not $NoCaptures) { $a.Captures = $true }
@@ -194,7 +196,7 @@ if (-not $NoWarm) {
             } finally { $ErrorActionPreference = 'Stop'; if ($null -eq $kept) { Remove-Item Env:VICTORY_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:VICTORY_CACHE_DIR = $kept } }
         }
         Write-Progress -Id 1 -Activity 'A/B' -Status "warm-up run of $($b.Name)" -PercentComplete -1
-        $null = Invoke-Run $b "warm-$($b.Label)" 10 1800
+        $null = Invoke-Run $b "warm-$($b.Label)" 10 1800 -KeepLibrary
     }
 }
 
