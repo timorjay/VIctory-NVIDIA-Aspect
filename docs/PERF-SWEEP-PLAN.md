@@ -290,8 +290,8 @@ on each, for 2.6 ms of frame: nearer a quarter). To settle with a measured delay
 | P7 | Mesh loops closed by a plain jump leave through their own exit (`MESH_LOOP_EXITS`) | to port (UP 6bbb6bca) |
 | P8 (part 3) | Transparent surfaces' and particles' light held to 4 times the light around (`AMBIENT_ALPHA=4`: white specks indoors) | to port; by eye |
 | P10 | NaN scrub keeps infinities in image stores (`NAN_SCRUB_STORE_INF`: a black disc toward the sun over water) | to port |
-| P11 | Translator corrections: saturating float-to-int, SCC of `s_lshl{1..4}_add_u32`, `v_div_fixup_f32` zeros, a constant view with no description is null, global stores count as UAV writes | to port |
-| P12 | Partly mapped textures read again after a write (`PARTIAL_WRITTEN`), painted textures looked at every few frames (`PAINTED_EVERY`) | to port |
+| P11 | Translator corrections: saturating float-to-int, SCC of `s_lshl{1..4}_add_u32`, `v_div_fixup_f32` zeros, a constant view with no description is null, global stores count as UAV writes | **done**: `eba25d1` `LSHL_ADD_SCC`, `6e78bca` `CVT_SATURATE`, `69695ef` `DIV_FIXUP_ZERO_FIRST` (on; tests on the card); the null constant view was here already; BC7 rotation was here already |
+| P12 | Partly mapped textures read again after a write (`PARTIAL_WRITTEN`), painted textures looked at every few frames (`PAINTED_EVERY`) | **done** in part: `6fa4bb2` `PARTIAL_WRITTEN` (on, also in-run); `PAINTED_EVERY` not ported: `VICTORY_RECHECK_HOT` (on) covers most of it, only a slot painted after its five looks stays stale |
 | P13 | Reflections held to a multiple of the light around (`REFLECT_MOST=0.5`: oily white sheen on wooden floors indoors) | **this is our P8 floor**: compare with the per-pixel stand-in by eye |
 | 24 | GPU read-only parts of the 32-bit heap left out of shader writes (`GPU_READ_ONLY_NO_BACK`; 1,340 MB a frame declared written over them) | to port; corrects section 7 |
 | 25 | A null view copied from one made once (`NULL_COPY`: 24.6 -> 2.4 ns) | to port |
@@ -312,8 +312,8 @@ on each, for 2.6 ms of frame: nearer a quarter). To settle with a measured delay
 | 22 | `TABLES_KEEP`, a lock-free view table, kept SRV bindings, immutable tables reused | low confidence (AMD only) |
 | 26 | Card-time savings with the same output (`MINMAX_NONZERO`, `MED3_CLAMP`, `ALIAS_CAST`) | once the card is the wall |
 | 27 | Pipelines with static samplers kept in the library, checked (`LIBRARY_STATIC_SAMPLERS`) | load and stutter |
-| P5 | Programs named in a list take the paired form (another fork names 44: black cap in sunlight, white blotches, dropped particles; decals 2.9 -> 0.03 ms of card) | to port; medium-high |
-| P9 | The title's sample mask honoured through a masked twin pipeline (plants and trees fading between levels) | to port; medium |
+| P5 | Programs named in a list take the paired form (another fork names 44: black cap in sunlight, white blotches, dropped particles; decals 2.9 -> 0.03 ms of card) | **built**: `cc0bd12` `VICTORY_PAIRED_FOR` (none named); first `VICTORY_WAVE64_PAIRED=1` against off, then which to name |
+| P9 | The title's sample mask honoured through a masked twin pipeline (plants and trees fading between levels) | being ported on branch `port-sample-mask` |
 | P14, P15 | Render-target room that follows use; idle list trimming | only if the log shows refusals or flashing trees |
 | 17 | PGO of the layer from a gameplay run | last, on the finished build |
 | 29 | Fewer `ExecuteCommandLists` calls and fences; `EnqueueMakeResident` | = T2; count first |
@@ -348,6 +348,142 @@ reading system memory at about 23 GB/s against 720 GB/s; PR #2734 (RTX 4090) a c
 | Upstream PR #3102's discrete-card mode: an image of title memory kept in video memory, changes found on the card (-46 % to -50 % a submission, synthetic, RTX 5070 Ti; open, unmerged, no in-game figure) | **to watch**; it acts on the submitting thread, so it matters once thin lists (#1) move the wall there: look again after #1 |
 | Settle the bus question here: one run with the graphics slot at PCIe 4.0 x8 in the BIOS (if fps does not move, the bus is no limit) | the user's (a BIOS setting): with the system settings, after the code list |
 
+### 9.5.1 Leila (part 3.5, added 30 Nov)
+
+tshadofr/Leila: a one-click launcher for upstream at `93008750` with 32 patches (read at `3063d6a`), about a third of
+them features (a mod menu, saves as JSON, mouse and keyboard). Its one result, 8-15 fps on an i5-14400F with an RTX
+2060 SUPER, is not ahead of VINA, and it turns the title's ray tracing off by default (a picture trade, not taken).
+
+| # | Patch | What it does | Status here |
+|---|---|---|---|
+| L1 | 0007: sweep every 15 s | With the present sent ahead, the engine waits every 1.5 s for all card work to land to free unused memory: 36-82 ms frames instead of about 31 (RTX 5070 Ti). Every 15 s (1.5 s under RAM or VRAM pressure): slowest 1 % of frames 60 -> 39 ms | **done** (`7059853`): card past the texture line, or memory 90 % used or under 4 GB of commit left, keeps 1.5 s |
+| L2 | 0011, 0013: HDR clamp | Finite colours a pixel program writes held to +-65,024, NaNs left (the 16-bit stand-in for R9G9B9E5 stored past 65,504 as infinity, made black by the tonemap: black sun, glitter, sky) | **porting** with P10 (the translator worker) |
+| L3 | 0011: `s_min`/`s_max` set SCC | The console sets the condition flag when the first source wins | **porting** (the translator worker) |
+| L4 | 0011: null view size | A null view reads as one texel and one level, as the console's empty descriptor, not 65,536 texels and 16 levels | **done**: `ea87e6a` `NULL_VIEW_SIZE` (on); with it `d5badf4` `LEGACY_FMA`, 0011's legacy multiply-add (on) |
+| L5 | 0025: light in mirrors | A mirror's view gets the light around it | only if rooms in mirrors show black here |
+| L6 | 0006: `LIBRARY_PRIMED` | Pipelines whose static samplers were all made with the device stay in the library (half the early pipelines compiled in play on an RTX 2060 SUPER) | backs part 3's #27 |
+| L7 | 0002: `DYNAMIC_WAIT`, `THIN_GATE` | A draw short of dynamic slots waits for the next landing without the submission lock | only if the frame line shows such waits (look again with thin lists) |
+| - | Refresh batching (0007, 0026-0030), memory trim (0012), the title's ray tracing off (0002) | | not taken: `NOTHING_NEW_BATCH` is here; trim is for 16 GB PCs; ray tracing: Leila keeps the structure builder off, which is already this launcher's default (`-RayTracing` turns it on) |
+
+## 10. Part 4: "VINA performance research: part 4" (2026-11-30)
+
+Eight repositories (foxhound, VIctory-NVIDIA-HWRT, victory-amd, Slaktarn700, VIctory-xmem, NVIctory, an engine repository and a
+list of lists) read against `7eaf5bf9`. Step 0's log checks done here on 30 Nov (the picture-fix A/B's runs): no
+"no free dynamic descriptor slots" with thin lists off; "a texture copied back could not be tiled" once a run (P4);
+all four of P5's particle emitters refused by the driver ("The parameter is incorrect") every run.
+
+| # | Item | Source | Status here |
+|---|---|---|---|
+| 1 | `VICTORY_DYNAMIC_SLOTS=393216` with thin lists (262,144 ran out: 1,100-4,800 of 12,000-16,600 tables a frame refused, each a dropped draw) | foxhound 16605151, from upstream d7c2d8a7 | **with the thin-lists A/B** (part 3's #1): same run; watch refused tables |
+| 2 / P2 | The water's tiled light on 32-lane cards: every lane stores the column (`WATER_ALL_WRITE`); local-light tiles that never finish go to the plain list (`WATER_LOCAL_PLAIN`). One dispatch looping to its limit, 8.5 ms of card; dark 16x16 blocks on water, 384 of 3,334 tiles unlit | foxhound 85b56b99 | **done**: `e0d9a5d` `WATER_ALL_WRITE` (on), `WATER_LOCAL_PLAIN` (off until the local-lights program is seen looping here). Both water light programs are among the 14 refused pipelines here |
+| 3 | Texture turns that back off: a guarded texture whose hash finds nothing doubles its interval up to 64 frames, a change sends it back to every 8th (`TEXTURE_TURN_MAX`): refreshes 12 -> 3 ms a frame, submitting thread 2-5 ms less | foxhound PR #83 (open) | **built**: `5bbaf2e` `TEXTURE_TURN_MAX` (8, no change; in-run 64): to measure |
+| 4 | The submitting-thread set re-measured: `SUBMIT_SPLIT` + `OFF_LINE`, `ASK_FIRST`, the asking thread at highest, preludes on their own thread (+4-6 % on an RTX 5080) | HWRT 0f953c09; foxhound 662ed959, 1af17abf, PRs #89, #93 | after thin lists (with part 3's #14, #20) |
+| 5 | Per-thread shape numbers for placed views; the shared table asked only for new shapes | HWRT 05054212 | after thin lists |
+| 6 | Exact host forms for max/min/med3 and the legacy product (`HOST_FLOAT`): card time | foxhound 03ab7396 | once the card is the wall (with part 3's #26) |
+| 7 / R1 | Ray-tracing structures let go when unused (28,000 structures, 18 GB on a 16 GB card after a 20-minute drive) | HWRT 93d25392 | only with `RT_NATIVE` on (off): later |
+| 8 | Dynamic slots given back many at a time | Slaktarn700 | here as `DYN_BLOCKS`, measured +1.06 ms (worse): not again without new evidence |
+| 9 | Host lists let go after many resets (`LIST_RESETS_MOST`) | VIctory-xmem PR #3 | not seen on NVIDIA: low |
+| 10 | `VICTORY_LATE_WAIT_LISTS=512` (256 here) | Slaktarn700 issue #15 | settings A/B after thin lists |
+| P1 | Indirect mesh records run as their first count alone: (n, 0, 0) as (n, 1, 1) (black beaches, no shore sand, no plants on water) | victory-amd 803a301c, Slaktarn700, from ReVIctory f165475 | **done**: `b6ffc11`, the single, batched and bench clamps; A/B and captures under way |
+| P3 | The terrain's page table gets its host copy when its view is written (`UNORDERED_NOW_KB`, 1 MiB): ground beside water from one atlas tile, black patches | foxhound 39e33eb0, from upstream cfa18bfb | **done**: `d7473d0` `UNORDERED_NOW_KB` (1024) |
+| P4 | The ocean's height map read back in its console layout (`SW_64KB_R_X`): the CPU read stale waves | foxhound PR #71, from cool_fox d9f3ea6f8 | **done**: `2c0ddcc` (golden digests of both consoles match) |
+| P5 | GPU particle emitters from models translated by widening (four digests refused on 32-lane hosts) | foxhound 4ec928a6 | **done**: `56e8a86`, the four widened by default (`WIDE_BY_DEFAULT`); to confirm they are no longer refused |
+| P6 | Garbage light-probe colours filtered (neon green and blue patches) | VIctory-xmem 5a60834 | only if seen |
+| P7 | Pixel quad reads guarded (`QUAD_GUARD`) | VIctory-xmem PR #28 (open) | low confidence; later |
+
+Not taken (part 4's list): NVIctory's frame clock, victory-amd's reduced first uploads, HWRT's flat
+`TEXTURE_HASH_EVERY=64`, swapping in HWRT's whole shader crate, two-die CPU switches, foxhound's card-hole texture
+path, victory-amd's low-commit hysteresis, Linux-only work, and launcher features.
+
+**The 30 fps step** (part 4's notes): the title steps its world by at least 1/30 s a frame, at most 1/15 s, so it runs
+slow below 15 fps and fast above 30 if uncapped. Here the title asks for a 33.3 ms interval, so it caps itself; check
+that the cap holds once a scene passes 30 (upstream's frame-rate patch if not).
+
+### 10.1. Part 4's addendum: another fork's last 24 hours (2026-11-30, 17:40)
+
+Another fork's `main` from 29 Nov 15:00 to 30 Nov 16:15, and its branches. Its README does not claim 30+
+fps: 16-18 rendered fps on an RTX 4060 Ti + Ryzen 5 7600X at Series X settings, a steady 30 "not reached yet"; a
+30+ figure is frame generation's shown rate. Checked here: `heap_buffer_pass` (`draw.rs`) and the single-lock
+`PLACED_TEXTURES` map with `PLACED_CACHE` in front (`resource.rs`) are as the addendum says; none of A1-A4's
+switches is here.
+
+| # | Item | Source | Status here |
+|---|---|---|---|
+| A1 | Heap buffer spans kept indexed as slots change (`INDEX_HEAP_SPANS`): -1.6 ms median frame (RTX 4060 Ti, by turns), about -5 ms walking (RX 6800) | Another fork | **to port** next after the picture batch; in-run A/B |
+| A2 | Quiet textures hashed one turn in 16 (`TEXTURE_HASH_BACKOFF`): -1.67 and -0.76 ms, submitting thread -2.6 to -2.9 ms, no texture late on a recorded tour | Another fork | confirms #3: `TEXTURE_TURN_MAX` (`5bbaf2e`) measured in-run next, default 64 if it holds |
+| A3 | A title write forgets only the copies it touches (`COPY_SCOPED`): -2.2 ms (RX 6800) | Another fork | to port after A1 (submitting thread) |
+| A4 | Placed textures looked up in 64 shared-lock tables (`PLACED_SHARDS`): 55 % of the list threads' contended waits were on that one map | Another fork | first `PLACED_CACHE`'s miss rate here; port only if it misses often |
+| A5 | Texture queue by due frame, blocks made with the pool's lock released, heap-pass spans without per-copy holds, landing-pool limit asked once a batch | Another fork | each checked against our pools; with A1 (the heap pass) |
+| A6 | BC block post-processing table-driven, eight bytes at a time | Another fork | low: CPU texture decode is not the wall |
+
+Picture items on another fork's `main`: P1's mesh records (fixed here, `b6ffc11`: four forks and upstream agree; A/B -0.1
+fps, no difference); three emitters in the paired form (here P5 widens four: if the widened ones are still refused,
+name another fork's in `VICTORY_PAIRED_FOR`); image stores keep infinities (here, `10e9ccc`); `TWIN_BIAS` (AMD raw twins;
+not here); `SIM_MAX_STEP_MS` (frames over 66.7 ms only; not taken).
+
+Findings to check here: `ExecuteIndirect` calls of 50 us or more (51 ms a frame of list threads' time there); 785-841
+of about 950 indirect batches a frame end at a compute program's undeclared stores, which bears on
+`INDIRECT_BATCH=2` (count the batch ends here); their submitting thread waits 32 % of its time, over half for the
+list ahead. Another fork's view cache, content tables and quick alias, retried by turns, did not move its frame: D2 and D4
+stay behind the thin-lists run. `perf/ahead-split`: `AHEAD_EARLY` 0.7-1.9 ms but fell back on 90 % of frames; not
+taken.
+
+Order from the addendum: P1 (done), A1, #3 with A2's numbers, A4's miss rate.
+
+## 11. A played session from a new game, and the order it gives (2026-11-30, evening)
+
+65 minutes from a new game to the autotest's save (cutscenes, interiors, on foot, combat, boat, plane, car), with
+every frame line, the busiest threads, CPU samples of the 28 busiest threads every 20 ms in 5-minute slices
+(`VICTORY_PROFILE`), the card's load from `nvidia-smi` every second, and the player's notes of what was on screen.
+Logs kept in `%LOCALAPPDATA%\victory\play\session-20261130-185130`.
+
+**Where the frame goes.** Frame time follows the draws: 1,400-2,000 draws (interior cutscenes) reach the 30 fps cap;
+3,000-4,500 (exterior cutscenes, boat) 21-25 fps; 5,000-7,000 (driving, on foot outdoors) 16-19; 7,000-7,800 (combat,
+busy streets) 13-17. The autotest's balcony (5,400 draws, 22.5 fps) is lighter than ordinary open-world play. Fitted
+over 459 frame lines with nothing compiling and no hitch: **33 ms a frame + 3.7 us a draw** (r 0.68); preparing grows
+3.1 ms per 1,000 draws. Both parts must shrink for 30 fps outdoors, and the fixed one is the larger.
+
+**The wall** is the title's submitting thread: 87 % of its time inside our `ExecuteCommandLists` (`queue::execute`),
+2 % in the driver's submit. Of that thread: 14 % waits (5.7 % `Spread::finish`, the helpers' last job; 4.8 % a
+`SyncedHeaps` drop waiting for the heap mirror's round), 6.6 % `NtGetWriteWatch` (`watch::kernel_written`), 4.4 %
+`card_dirty`'s walk over every copy in card memory, 4.0 % the process heap, 3.9 % `safe_copy_at`, 2.3 % `watch::guards`,
+2.0 % protection changes. The title's threads hold about 6 of the 8 cores in use (16 there); the audio thread 0.6
+cores (13 % of it our Opus decoder); list threads show lock waits in `draw::State::tables`/`bind`.
+
+**The card**: 92 W median (128 W most) of about 250; Task Manager's 3D engine 15-30 %. **Video memory 10.6 GB
+median, 11.3 GB most, of 12**: "textures picked by index: the card has no room for more; they wait" once, a
+pipeline refused for want of memory once; the pipeline library at 940 MB, past what NVIDIA's driver keeps (about
+448-512 MB).
+
+**Picture and sound noted in play** (grouped by likely cause): transparent and refractive surfaces pure black (clear
+glasses, aircraft engine smoke, raindrops on glass); glossy surfaces blown out white with grain indoors only (a phone
+screen, a varnished table, floors: P8/P13); car blinker lamps unlit though their glow shows; objects through hair;
+a rare one-frame darkening of the whole world's light; floor reflections ghosting; low-detail models in the open world
+(memory); the caller's voice missing in phone calls while off screen (twice, nothing logged); audio cutting out and
+behind the picture while pipelines compile; hitches and 1-2 fps seconds where a scene's pipelines are made for the
+first time. 201 "texture picked by index changed after its upload with nothing to tell of it" (P12's
+`PAINTED_EVERY`), 29 calls of an unimplemented pipeline method (device slot 0x1c8, shaped like a ray-tracing state
+object), pipeline refusals 14 -> 9 (P5's emitters).
+
+**Order from here** (nothing dropped; less likely items moved down):
+
+| # | Item | Why now |
+|---|---|---|
+| 1 | The batch, A1, the touched-copies list (`VICTORY_CARD_TOUCHED_LIST`, `bdfc82b`), #3, P12 measured | built |
+| 2 | M3: one write-watch asking for consecutive submissions | 6.6 % of the wall thread |
+| 3 | The heap mirror's round off the submission's path (`SyncedHeaps` wait) | 4.8 % |
+| 4 | `Spread::finish` balance: which callers' last job runs long | 5.7 % |
+| 5 | mimalloc as the runtime's heap (`1a60ceb`, taken on the user's word) | 4.0 % |
+| 6 | Video memory: what fills 12 GB; P14 (room follows what targets take); pipeline library pruning | low-detail models, refusals, device-loss risk |
+| 7 | Black transparency (glasses, smoke, rain); glossy indoors (P8/P13); blinker lamps; hair; flicker; ghosting | picture, with the research agents' findings |
+| 8 | `PAINTED_EVERY` (P12's other half) | 201 stale textures in play |
+| 9 | Audio: the phone voice path; the audio thread's priority over pipeline workers | sound |
+| 10 | A3 `COPY_SCOPED`, A4's `PLACED_CACHE` miss count, A5 | submitting thread, list threads |
+| 11 | Thin lists with `DYNAMIC_SLOTS=393216`, then the submitting-thread set (part 4 #4/#5, part 3 #14/#20/#21/#23, `LATE_WAIT_LISTS`, PR #3102) | the per-draw part |
+| 12 | D1, D3, T5, M2, M4-M6, T4, T6, #12, #16; D2 (another fork saw no change from its view cache) | the rest of section 8 |
+| 13 | First-time pipeline hitches: the pre-pass over scenes not yet seen (`VICTORY_PIPELINE_BOOK` in play) | hitches |
+| 14 | PGO; the rewrite-branch candidates; system settings (VBS, HAGS, SMT, PCIe x8) | last |
+
 ## 5. Log
 
 | Date | What happened |
@@ -378,3 +514,9 @@ reading system memory at about 23 GB/s against 720 GB/s; PR #2734 (RTX 4090) a c
 | 2026-11-30 | Part 3 triaged into section 9. Checked here: #6 is real (twins off, a second view made of every buffer view in lists' tables); #11 VBS running, HVCI not; HAGS not set. #7 targets the same drain as T1. P13 is the P8 floor. Section 7's "no GPU-read-only memory" corrected by #24 |
 | 2026-11-30 | Part 3.5 triaged into section 9.5: no memory rewrite (in-place title memory measured slower on discrete cards); PR #3102's discrete-card mode to watch after #1; a PCIe x8 run joins the deferred system settings |
 | 2026-11-30 | `PLACED_SHARED` off (worse twice: +6.64, then +1.94 ms with one copy a list). Spread kept in the launcher. #6 done (no fps change). P1 (BC7 indices), P2 (face programs' shared memory), P4 (upload guard) ported; A/B with captures running |
+| 2026-11-30 | Part 3.5's Leila section triaged (9.5.1): L1 sweep every 15 s to port; L2 HDR clamp and L3 `s_min`/`s_max` SCC given to the translator worker; L4 null view size to check with #25 |
+| 2026-11-30 | P1, P2, P4 against the build before them: +0.3 fps (-0.5 to 1.0), no errors, no warning of one build only, captures alike: kept. Merged: P3 (`6b25977`), #25, #24, part 3's P8 (`8de0ec9`, all off), P7, P10, L2, L3 (`ea7244e`, on); L1 (`7059853`, `24a0fc8`: commit under 4 GB also counts as pressed). `lower.rs` past the size policy: its tests moved (`925e855`). Running: merged main against `0ea02f6` with captures, then `NULL_COPY`, `GPU_READ_ONLY_NO_BACK`, `BATCH_SPARES` in-run |
+| 2026-11-30 | Part 4 triaged (section 10). Checked here: P1's clamp bug present (fixed in the work tree), P4's tiling message in every run, P5's four emitters refused every run. Thin lists to be tried with `DYNAMIC_SLOTS=393216` |
+| 2026-11-30 | Merged main (translator fixes on) against `0ea02f6`: +0.1 fps (-0.3 to 0.5), captures alike. In-run: `GPU_READ_ONLY_NO_BACK` -1.50 +- 0.54 ms (to a launch A/B), `NULL_COPY` -0.50 +- 0.55 (noise, off), `BATCH_SPARES` +0.85 +- 0.55 (worse, off). Built and committed: the test runtime (`79db605`, gpu 624/0, shader 322/0), the fingerprint (`60a5228`), part 4's P1-P5 and #3, part 3's P5 (`PAIRED_FOR`), P11, P12, Leila's L4 and legacy multiply-add. Found: 14 compute pipelines refused by the driver every run since 27 Nov (64-lane waves kept), among them both water light programs |
+| 2026-11-30 | Part 4's addendum triaged (10.1): A1 `INDEX_HEAP_SPANS` to port next, A2 confirms #3 (in-run next), A3 `COPY_SCOPED` after A1, A4 after a `PLACED_CACHE` miss count. P1 against the build before it: -0.1 fps (-0.5 to 0.2), no warning of one build only |
+| 2026-11-30 | Played session from a new game (section 11): 33 ms a frame + 3.7 us a draw; the wall is the submitting thread inside `queue::execute`; video memory near full. Order revised (section 11); mimalloc on (`1a60ceb`); A1 merged; `card_dirty` walks only touched copies (`bdfc82b`); `GPU_READ_ONLY_NO_BACK` on (+1.2 fps, `60e6bb2`). Caches cleaned (163 GB) |
