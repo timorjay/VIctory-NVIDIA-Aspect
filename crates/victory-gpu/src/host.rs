@@ -12032,9 +12032,27 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // The window's text: the title's own caption and the runtime's name
+        // (the run's numbers are on the overlay, `VICTORY_OVERLAY`); with
+        // `VICTORY_TITLE_STATS=1` the numbers every second as before.
+        static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let stats = *STATS.get_or_init(|| std::env::var_os("VICTORY_TITLE_STATS").is_some_and(|v| v == "1"));
+        let text = if stats {
+            format!(" | VINA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+        } else {
+            " | VINA".to_owned()
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
+        // (The same text is not set again.)
+        static SENT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+        {
+            let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+            if *sent == text {
+                return;
+            }
+            sent.clone_from(&text);
+        }
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
         // presenting never waits; it takes the newest text when free.
