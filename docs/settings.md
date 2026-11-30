@@ -384,6 +384,11 @@ Also in, off by default:
   `VICTORY_TABLE_COPY_ONE` (on since the first batch of the performance sweep: a fresh table's descriptors in one
   call, -1.8 to -2.6 ms of frame here). `RAM-WORK`'s `VICTORY_POOL_FULLEST` is off here (`=1` turns it on): at
   its defaults the branch held 287 MB more at the start. Measured here: [cpu-switches.md](cpu-switches.md) section 14.
+- The sweep's batches 2 to 5 (2026-11-30): `VICTORY_CARD_DIRTY_SHARED` on, picture fixes `VICTORY_RECHECK_HOT`,
+  `VICTORY_RECHECK_PARTLY`, `VICTORY_STALE_FOOTPRINT`, `VICTORY_SMALL_WHEN_FULL`, `VICTORY_SHRINK_UNREAD`,
+  `VICTORY_XG_TAIL_SURFACE` on (each `=0` turns it off); the rest off. The ray-tracing structure builder:
+  `VICTORY_BVH_BUILDER=1` with `VICTORY_FIRSTLANE_OWN=1` (about 2.4 fps in the test scene). Every switch and what
+  it measured: [cpu-switches.md](cpu-switches.md) section 15.
 - `VICTORY_CODE_TABLE_AFTER=1`: a program's constant table starts after its instructions (upstream #1880, #550;
   in the shader cache's key). Off: here it cost 0.9 fps and the card held more memory.
 - `VICTORY_HEAP_LOOK_QUIET=1`: the heap's buffer-view pass does not mark the slots its own look made again as

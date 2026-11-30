@@ -358,6 +358,39 @@ Read once at start, compared by `ab.ps1` (300 s runs):
 - The merge of `CPU-WORK-2` and `RAM-WORK` at their defaults (with `VICTORY_POOL_FULLEST` off) against `main` before
   them: -0.3 fps (-1.7 to 1.1, 4 pairs), private memory -25 MB (-309 to 260), no new warning.
 
+## 15. The sweep's batches 2 to 5 (2026-11-30)
+
+The same PC and method as section 14 (900 s runs). Switches marked "umbrella" are also on with `VICTORY_SWEEP_LOW=1`.
+
+| Switch | Default | A/B | Source | Measured here |
+|---|---|---|---|---|
+| `VICTORY_CARD_DIRTY_SHARED` | **on** | yes | upstream #1345 (rest) | -1.08 +- 1.22, -1.66 +- 1.19 ms of frame |
+| `VICTORY_SHADOW_FUSED_UPDATE` | off | yes | #1637 | +1.08 +- 1.35 |
+| `VICTORY_STALE_LINEAR` | off | yes | #1637 | +0.22 +- 1.35 |
+| `VICTORY_SAFE_COPY_AVX2` | off | yes | #1298 | -0.91 +- 1.22, then +1.91 +- 1.28 |
+| `VICTORY_RECYCLE_ONE_LOCK` | off | yes | #1298 | +1.35 +- 1.33, CPU +42 +- 14 ms a frame |
+| `VICTORY_BATCH_SPARES` | off | yes | #1441 | +0.22 +- 0.93 (a VRAM fix for long runs) |
+| `VICTORY_SUBMIT_ROOM` (CPU-WORK-2) | off | yes | | -0.39 +- 1.58 |
+| `VICTORY_HEAP_LOOK_QUIET` | off | yes | upstream efc721780 | -1.69, -0.42, +0.36 |
+| `VICTORY_OPEN_DONE` | off | yes, umbrella | #1908 | -0.06 +- 1.15, -2.00 +- 1.37 |
+| `VICTORY_KEEP_GUARD_LOCK` | off | yes, umbrella | #653 | +0.12 +- 1.21, -1.44 +- 1.36 |
+| `VICTORY_FORWARD_PLACED` | off | yes, umbrella | #1786 | -1.54 +- 1.83, -1.11 +- 1.43 |
+| `VICTORY_CBV_ONCE` | off | yes | #1848 | **+4.70 +- 2.07** (taken out of the umbrella) |
+| `VICTORY_SWEEP_LOW` (the three above) | off | yes | | +0.11 +- 1.07, -0.93 +- 1.00 |
+| `VICTORY_FILE_BUFFERED` | off | no (at open) | #941 | load time; not measured |
+| `VICTORY_RECHECK_HOT` (P7) | **on** | yes | cxchhh | -0.45 +- 1.19, +1.27 +- 1.00 |
+| `VICTORY_RECHECK_PARTLY` (P10) | **on** | yes | nightmarecatt e3b717c7 | +0.20 +- 1.09, +0.72 +- 0.99 |
+| `VICTORY_STALE_FOOTPRINT` (P12) | **on** | | nightmarecatt e308469a | picture fix |
+| `VICTORY_SMALL_WHEN_FULL`, `VICTORY_SHRINK_UNREAD` (P1) | **on** | | cxchhh | act only past the card's line |
+| `VICTORY_SHOW_MAPPED` (P9), `VICTORY_BOUND_BUFFER_REFRESH` (P11) | off | | nightmarecatt | as their sources |
+| `VICTORY_XG_TAIL_SURFACE` (P6 of the first list) | **on** | no | MystifiedSky 77e3e6b | picture fix |
+| `VICTORY_AMBIENT_HUE` | **0.15** | no | cxchhh | picture fix |
+| `VICTORY_CODE_TABLE_AFTER` | off | no (translation) | upstream #1880, #550 | -0.9 fps, more card memory |
+| `VICTORY_STORED_READ_BACK`, `VICTORY_PARTIAL_LANES`, `VICTORY_RT_ASYNC_RESOLVE` | on with the builder | | nightmarecatt (R1, R2, R4) | builder only |
+
+CPU-WORK-2's 16 switches for the title's threads (four a run): none helped; `GUARD_OPEN_KB` +3.47 +- 1.48;
+`MAP_SAME_SKIP` acts on nothing here (no view kept). `RELEASE_BESIDE` +0.74, `FENCE_WAIT_EXACT` +0.29.
+
 ## Not done, or partial
 
 - **Fourth round:**

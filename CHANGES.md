@@ -8,6 +8,55 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## Performance sweep, batches 2 to 5: the rest of the first list (2026-11-30)
+
+The rest of the first scored list ([docs/PERF-SWEEP-PLAN.md](docs/PERF-SWEEP-PLAN.md) sections 4 and "Batch 5"). RTX
+5070, Ryzen 7 7700, 31 GB, Windows 10 19044, Series S 1080p, warm cache, from a copy of the same save; in-run figures
+are `VICTORY_AB=23`, 900 s, fitted against draws a frame (each run resolves about +-1.1 ms of frame).
+
+**On by default**
+
+| Commit | Change | Measured here |
+|---|---|---|
+| `2f25eda` (`f6631d6`) | `VICTORY_CARD_DIRTY_SHARED`: the ranges `card_dirty` takes shared by `Arc` with the sends' notes; the rehash skip; `flush_one`'s early return (the rest of upstream #1345, qlfu) | -1.08 +- 1.22 and -1.66 +- 1.19 ms of frame |
+| `0a93cf8` | P7 `VICTORY_RECHECK_HOT` (cxchhh) and P10 `VICTORY_RECHECK_PARTLY` (nightmarecatt e3b717c7): picture fixes for textures picked by index | Cost within the noise (-0.45, +1.27; +0.20, +0.72 ms) |
+| `b88bb91` | P12 `VICTORY_STALE_FOOTPRINT`: the stale-view rule bounded by a texture's footprint (nightmarecatt e308469a) | Exact for views that overlap; a picture fix |
+| `7f22f44` | P1 `VICTORY_SMALL_WHEN_FULL`, `VICTORY_SHRINK_UNREAD`: small levels instead of the neutral texture on a full card (cxchhh) | Acts only past the card's line; this scene never gets there |
+| `2532a52` | P6 `VICTORY_XG_TAIL_SURFACE`: a tail mip reports the surface's own mode (MystifiedSky 77e3e6b, via cxchhh) | A picture fix |
+| `fe78228`, `10ae978` | An idle texture let go is passed by until used again (foxhound #12); the staging table not held while a staging is made (cxchhh) | Long sessions and camera turns; not visible in 900 s here |
+| `dccd32f` | P3, P4: the title's probe light dropped when violet or off the estimate's hue (upstream 826ba150, cxchhh; `VICTORY_AMBIENT_HUE`) | Captures unchanged in this scene |
+
+**In, off** (each `=1` turns it on)
+- **Ray-tracing builder fixes R1-R4:** `47a28c3`, from nightmarecatt. They act only with `VICTORY_BVH_BUILDER=1`.
+  - The builder runs here only with `VICTORY_FIRSTLANE_OWN=1` as well; otherwise 3 of its 53 programs do not translate.
+  - With both on: 19.0 fps against about 21.4, no crash, captures right.
+- **Batch 5, the lower-scored items, under the umbrella `VICTORY_SWEEP_LOW` (`fe7e389`):**
+  - `VICTORY_OPEN_DONE` (#1908) and `VICTORY_KEEP_GUARD_LOCK` (#653), merged in `47539b5`.
+  - `VICTORY_FORWARD_PLACED` (#1786), merged in `868097d`.
+  - `VICTORY_CBV_ONCE` (#1848): +4.7 to +7.3 ms of frame, so it was taken out of the umbrella.
+
+  The umbrella without `CBV_ONCE` measured +0.11 and -0.93 ms of frame in two runs: no gain.
+- **Batch 2's ports:**
+  - `VICTORY_SHADOW_FUSED_UPDATE`, `VICTORY_STALE_LINEAR` (#1637).
+  - `VICTORY_SAFE_COPY_AVX2`, `VICTORY_RECYCLE_ONE_LOCK` (#1298). `RECYCLE_ONE_LOCK` costs +42 ms of CPU a frame.
+  - `VICTORY_BATCH_SPARES` (#1441).
+- **Others:**
+  - `VICTORY_FILE_BUFFERED` (#941; load time).
+  - `VICTORY_SHOW_MAPPED` (P9) and `VICTORY_BOUND_BUFFER_REFRESH` (P11), as their sources ship them.
+
+**Not taken**
+- CPU-WORK-2's switches for the title's threads, all 16, measured four a run. None helped. `GUARD_OPEN_KB` is +3.47
+  ms; `MAP_SAME_SKIP` acts on nothing here.
+- Fat LTO with one codegen unit: -0.1, +1.0 and -0.5 fps over three pairs.
+- `RELEASE_BESIDE` and `FENCE_WAIT_EXACT`.
+
+**Do not apply to this PC or scene:** see the plan (streaming, camera turns, VRAM pressure, GPU time, Reflex,
+Streamline).
+
+**Still open:**
+- The watch tests fail about 2 in 30 parallel runs since the batch's new tests, in older tests (races).
+- One crash in the first cold builder-on run was not reproduced.
+
 ## Performance sweep, first batch (2026-11-29)
 
 The first batch of the plan in [docs/PERF-SWEEP-PLAN.md](docs/PERF-SWEEP-PLAN.md), which takes the scored list of
