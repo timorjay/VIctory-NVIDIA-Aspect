@@ -1030,7 +1030,53 @@ fn next_look(hot: bool, looks: u8) -> (Option<u64>, u8) {
     if hot {
         return (Some(1), looks);
     }
-    (RECHECK_FRAMES.get(usize::from(looks) + 1).copied(), looks + 1)
+    (RECHECK_FRAMES.get(usize::from(looks) + 1).copied(), looks.saturating_add(1))
+}
+
+/// How many frames apart a texture picked by index whose memory a look once
+/// found changed with nothing to tell of it is looked at after
+/// [`RECHECK_FRAMES`]' looks end, for good (`VICTORY_PAINTED_EVERY=<frames>`,
+/// 16; at most 120; 0: no more looks, as before). Such memory is a texture
+/// the title paints through another view of its pages: a played session here
+/// (30 Nov, 65 min from a new game) warned of 201 of them, and once the five
+/// looks found it as it was, a later paint showed only when its slot was
+/// written again. A look reads its fingerprint (about 48 KiB). After
+/// trustno1-coder/VIctory-NVIDIA cbf5d68d and 76db3ec3 (Chris James; off by
+/// default there); part 3's P12. The memory is kept by its start address
+/// ([`PAINTED_AT`], at most 4,096 of them), so it keeps its looks under any
+/// slot.
+fn painted_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("VICTORY_PAINTED_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16).min(120))
+}
+
+/// The start addresses of textures a look found painted ([`painted_every`]).
+static PAINTED_AT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+/// `at` holds a texture a look found changed with nothing to tell of it.
+fn painted_note(at: u64) {
+    if painted_every() == 0 {
+        return;
+    }
+    let mut set = PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() >= 4096 {
+        set.clear();
+    }
+    set.insert(at);
+}
+
+/// [`next_look`], then for memory found painted ([`painted_note`]) a look every
+/// [`painted_every`] frames once the schedule has ended.
+fn next_look_at(hot: bool, looks: u8, at: u64) -> (Option<u64>, u8) {
+    match next_look(hot, looks) {
+        (None, looks) if painted_every() > 0
+            && PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&at)) =>
+        {
+            (Some(painted_every()), looks)
+        }
+        other => other,
+    }
 }
 
 /// Looks at uploaded textures picked by index that found the memory as it
@@ -2900,7 +2946,7 @@ impl State {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     // A slot found changed lately is looked at every frame
                     // (`VICTORY_RECHECK_HOT=1`, [`hot`]).
-                    let (wait, looks) = next_look(hot(heap_key, index, frame), looks);
+                    let (wait, looks) = next_look_at(hot(heap_key, index, frame), looks, at);
                     tells.tell(index, write, match wait {
                         Some(wait) => Told::Recheck(frame + wait, (at, len, print, looks, uploaded, mapped)),
                         // One partly mapped waits for more of it, as before.
@@ -2913,6 +2959,7 @@ impl State {
                     again_in = 1;
                 }
                 hot_note(heap_key, index, frame);
+                painted_note(at);
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
@@ -5996,7 +6043,7 @@ mod record_hash_tests {
 
 #[cfg(test)]
 mod hot_tests {
-    use super::{HOT_FRAMES, RECHECK_FRAMES, hot_rule, next_look};
+    use super::{HOT_FRAMES, RECHECK_FRAMES, hot_rule, next_look, next_look_at, painted_every, painted_note};
 
     /// A slot found changed is hot for [`HOT_FRAMES`] after its last change,
     /// then forgotten (`VICTORY_RECHECK_HOT`, cxchhh).
@@ -6019,5 +6066,21 @@ mod hot_tests {
         assert_eq!(next_look(false, 0), (Some(RECHECK_FRAMES[1]), 1));
         assert_eq!(next_look(false, 3), (Some(RECHECK_FRAMES[4]), 4));
         assert_eq!(next_look(false, 4), (None, 5));
+    }
+
+    /// Memory found painted keeps a look every `painted_every` frames once
+    /// the schedule has ended, under any slot; other memory has no more
+    /// looks; the count of looks never overflows.
+    #[test]
+    fn painted_memory_is_looked_at_for_good() {
+        let (painted, other) = (0x7000_1234_0000u64, 0x7000_5678_0000u64);
+        painted_note(painted);
+        let every = painted_every();
+        assert_eq!(every, 16, "the default");
+        assert_eq!(next_look_at(false, 4, painted), (Some(every), 5));
+        assert_eq!(next_look_at(false, 4, other), (None, 5));
+        assert_eq!(next_look_at(false, 0, painted), (Some(RECHECK_FRAMES[1]), 1), "the schedule first");
+        assert_eq!(next_look_at(true, 7, painted), (Some(1), 7), "hot first");
+        assert_eq!(next_look_at(false, u8::MAX, painted), (Some(every), u8::MAX));
     }
 }
