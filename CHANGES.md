@@ -8,6 +8,21 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## On-screen overlay: the run's numbers at the top left (2026-11-30)
+
+The fps, ms a frame and draws were only in the window's caption, and whether host pipelines were still being made only
+in the log. Another fork shows the frame rate at the top left of the picture, with "SHADERS COMPILING: n LEFT"
+while pipelines are being made. Branch `port-overlay`; files `crates/victory-gpu/src/host/overlay.rs` and
+`host/font.rs` (new), `host.rs`, `host/panel.rs`, `scripts/play-nvidia.ps1`, `autotest.ps1`, `ab.ps1`. Not built or
+run here (a measurement was running on the PC): build, run the tests and look at the box in a run before taking.
+
+| Commit | Change | Default / source |
+|---|---|---|
+| `07e32a6` | `VICTORY_OVERLAY=1` (`-Overlay` on the three scripts): five lines in white on a black box at the top left, made again once a second: fps and ms a frame, draws and those dropped without a host pipeline, ms preparing submissions and waiting for the GPU, video memory in use of the budget (and shared), host pipelines being made. Painted on the CPU into an upload buffer and copied onto the swap chain's buffer in the present's list (no shader). Captures never show it; the F3 panel takes the corner while shown. The dot font moves to `host/font.rs` | **Off**: off, nothing is made or recorded. NotRexed (from trustno1-coder/VIctory-NVIDIA 22c6be2) (TheGeogeo), GPL-3.0 |
+
+Tests: the lines fit the box and use drawable characters for any numbers (huge, negative, NaN), the formatted lines,
+the number forms, the dot scale and box size, a painted box, the font's pictures and colours.
+
 ## Video memory: room by what the system counts, and a pipeline library that shrinks (2026-11-30)
 
 A played session on an RTX 5070 (12 GB): video memory 10.6 GB median, 11.3 GB at the peak, a budget of about
