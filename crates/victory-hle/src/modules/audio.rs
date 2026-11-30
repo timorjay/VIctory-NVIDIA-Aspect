@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -274,6 +275,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.enabled = (0..(counts[4] as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
     S_OK
 }
 
@@ -357,13 +359,50 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// A bit per context, set while its voice is enabled (under the voice's
+    /// lock), so that the decoding pass can go over the enabled ones alone
+    /// ([`voice_bits`]).
+    enabled: Vec<AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        enabled: Vec::new(),
     };
+
+    /// Notes voice `index` enabled or not, under its lock.
+    fn note_enabled(&self, index: u32, on: bool) {
+        if let Some(word) = self.enabled.get(index as usize / 64) {
+            let bit = 1u64 << (index % 64);
+            if on {
+                word.fetch_or(bit, Ordering::Release);
+            } else {
+                word.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Whether the decoding pass (500 times a second, on a thread of high
+/// priority) goes over the enabled voices by their bits ([`Xma::enabled`])
+/// instead of taking the lock of every context's slot, 1,000 and more of
+/// them mostly empty (`VICTORY_XMA_VOICE_BITS=1`, or `VICTORY_SWEEP_LOW=1`;
+/// off by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs). The same voices in the same order: a voice enabled while a pass
+/// runs is decoded by the next one, which its enabling wakes. From
+/// crossducking/RAZDA4A-XEN 6dcc3202 (audio.rs), without its other skips
+/// (a full ring, an ended voice), which change what a pass does.
+fn voice_bits() -> bool {
+    #[cfg(windows)]
+    {
+        crate::fast::asked!("VICTORY_XMA_VOICE_BITS") || victory_gpu::sweep_low()
+    }
+    #[cfg(not(windows))]
+    {
+        crate::fast::asked!("VICTORY_XMA_VOICE_BITS")
+    }
 }
 
 /// Written only when the context arrays are allocated or released.
@@ -439,6 +478,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        self.note_enabled(index, true);
         drop(slot);
         wake_decoder();
     }
@@ -447,9 +487,12 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let mut slot = lock(&self.voices[index as usize]);
+        let Some(voice) = slot.take() else {
             return;
         };
+        self.note_enabled(index, false);
+        drop(slot);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -496,13 +539,25 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
+        let mut one = |index: u32| {
             if let (Some(context), Some(voice)) =
                 (self.context(index), &mut *lock(&self.voices[index as usize]))
             {
                 pump(context, voice);
                 active += 1;
             }
+        };
+        if voice_bits() {
+            for (w, word) in self.enabled.iter().enumerate() {
+                let mut bits = word.load(Ordering::Acquire);
+                while bits != 0 {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    one(w as u32 * 64 + b);
+                }
+            }
+        } else {
+            (0..self.voices.len() as u32).for_each(&mut one);
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
@@ -1221,6 +1276,8 @@ mod tests {
             );
         };
         submit(ENABLE_XMA, &[1]);
+        // Its bit, for the pass that goes by them (`VICTORY_XMA_VOICE_BITS`).
+        assert_eq!(xma().enabled.first().map(|w| w.load(Ordering::Acquire) & 0b11), Some(0b10));
         xma().pump();
         // Full: all four blocks written (silence), the write block wrapped
         // onto the read block, and the ring no longer writable.
@@ -1254,6 +1311,7 @@ mod tests {
 
         submit(DISABLE_XMA, &[1]);
         assert_eq!(produced(&xma()), None);
+        assert_eq!(xma().enabled.first().map(|w| w.load(Ordering::Acquire) & 0b11), Some(0));
         (m.release)(acp);
         ApuFree(input);
         ApuFree(output);

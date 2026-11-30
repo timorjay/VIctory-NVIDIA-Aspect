@@ -1074,16 +1074,46 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Staging bytes a request holds while it runs: every buffer a worker makes
+/// for it besides the destination itself ([`execute`]). That is a compressed
+/// request's file source (memory sources need none, as on the console), the
+/// zlib output that feeds BCPack (`intermediate_size`) and the bounce buffer
+/// of a page-list destination ([`into_pages`] where no one view shows the
+/// pages: the output's size, the source's for a raw read, which goes
+/// straight into it). Raw reads to an address hold nothing.
+///
+/// Before, only the file source was counted, so a request that also held the
+/// zlib output or a bounce buffer held more than the cap saw, and many such
+/// at once went past it (`VICTORY_DSTORAGE_STAGING_ALL=0`: counted so, as
+/// before). From crossducking/RAZDA4A-XEN PR #33 (56c092ce, edb70641).
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
+    let options = request.options;
+    let file_source = options & MEMORY_SOURCE == 0;
+    if !staging_all() {
+        let buffered = options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
+        return if buffered && file_source { u64::from(request.source_size) } else { 0 };
     }
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let mut bytes = 0u64;
+    // (A raw read goes straight into its output: to pages, that is the bounce
+    // buffer below, not a copy of the source beside it.)
+    if file_source && compressed {
+        bytes += u64::from(request.source_size);
+    }
+    if options & ZLIB != 0 && options & BCPACK != 0 {
+        bytes += u64::from(request.intermediate_size);
+    }
+    if options & PAGE_DESTINATION != 0 {
+        bytes += u64::from(if compressed { request.destination_size } else { request.source_size });
+    }
+    bytes
+}
+
+/// [`staging_bytes`] counts every buffer, not only the file source (on
+/// unless `VICTORY_DSTORAGE_STAGING_ALL=0`, read once).
+fn staging_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_STAGING_ALL").is_none_or(|v| v != "0"))
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -2612,6 +2642,66 @@ mod tests {
         l.submit(0, false);
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
+        assert!(l.start().is_some());
+    }
+
+    fn push_request(lanes: &mut Lanes, r: Request) {
+        let note = Note::default();
+        lanes.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(Read { request: r, note }));
+    }
+
+    /// The staging cap counts a compressed file source, the zlib output that
+    /// feeds BCPack and a page-list destination's bounce buffer, and an error
+    /// gives back exactly what was held.
+    #[test]
+    fn staging_counts_source_and_buffers_and_returns_them_on_error() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let mut r = request(ZLIB | BCPACK, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        (r.source_size, r.intermediate_size, r.destination_size) = (10, 20, 40);
+        assert_eq!(staging_bytes(&r), 30, "source + zlib output");
+        r.options |= MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&r), 20, "memory source: no source copy");
+        r.options |= PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&r), 60, "plus the page bounce buffer");
+        r.options = ZLIB;
+        assert_eq!(staging_bytes(&r), 10, "plain zlib: source only");
+        r.options = ZLIB | BCPACK;
+        push_request(&mut l, r);
+        l.submit(0, false);
+        let job = l.start().unwrap();
+        assert_eq!((job.staging, l.staged), (30, 30));
+        l.finish(&job, Err(INVALID_DATA));
+        assert_eq!(l.staged, 0, "an error returns exactly what was held");
+    }
+
+    /// A raw read to pages goes straight into its one bounce buffer (of the
+    /// source's size), with no copy of the source beside it.
+    #[test]
+    fn a_raw_read_to_pages_holds_one_bounce_buffer() {
+        let mut r = request(PAGE_DESTINATION, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        (r.source_size, r.destination_size) = (10, 40);
+        assert_eq!(staging_bytes(&r), 10, "raw file source to pages: the bounce buffer only");
+        r.options |= MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&r), 10, "raw memory source to pages: the bounce buffer");
+        r.options = ZLIB | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&r), 50, "zlib to pages: the source and a bounce buffer of the output");
+    }
+
+    /// Alone, a request over the cap still runs, and others wait for it.
+    #[test]
+    fn one_request_over_the_staging_limit_runs_alone() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let mut big = request(ZLIB | BCPACK, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        (big.source_size, big.intermediate_size, big.destination_size) = (80, 80, 80);
+        push_request(&mut l, big);
+        read(&mut l, 0, ZLIB, 10);
+        l.submit(0, false);
+        let job = l.start().expect("nothing in flight: it must run");
+        assert_eq!(job.staging, 160);
+        assert!(l.start().is_none(), "others wait while it holds the buffer");
+        l.finish(&job, Ok(()));
         assert!(l.start().is_some());
     }
 

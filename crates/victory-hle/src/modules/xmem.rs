@@ -746,8 +746,55 @@ fn gaps(kept: &[bool]) -> Vec<(usize, usize)> {
 
 /// The title's pages by number.
 struct Pages {
+    /// Where the next numbers are looked for: past every number given while
+    /// they fit the title's 21 bits, then a cursor over the freed ones.
     next_page: usize,
     pages: HashMap<usize, Slice>,
+}
+
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last given while they fit the title's 21 bits (as before: nothing past
+    /// `next_page` was given then), then the next run of `n` freed ones from
+    /// where the last was found, once round. `None` if there is no such run.
+    ///
+    /// The title keeps a page's number as 21 bits of `number >> 4`; numbers
+    /// went on growing, so a session that allocated 120 GiB of pages in all
+    /// was given numbers the title cut short, which named other pages or
+    /// none. From crossducking/RAZDA4A-XEN 06c48b53 (also in
+    /// trustno1-coder/VIctory-NVIDIA), there the lowest free run; here the
+    /// next one from a cursor, so no allocation sorts every number held under
+    /// the lock DirectStorage's workers read.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let len = n.checked_mul(FRAMES).filter(|&len| len <= PAGE_LIMIT - FIRST_PAGE)?;
+        let mut start = self.next_page.max(FIRST_PAGE);
+        let mut wrapped = false;
+        loop {
+            if start + len > PAGE_LIMIT {
+                if wrapped {
+                    return None;
+                }
+                static REUSING: std::sync::Once = std::sync::Once::new();
+                REUSING.call_once(|| tracing::info!("physical page numbers reach the title's 21 bits: freed ones given again"));
+                (start, wrapped) = (FIRST_PAGE, true);
+                continue;
+            }
+            // The last number of the run that is held, if one is.
+            match (start..start + len).step_by(FRAMES).rev().find(|k| self.pages.contains_key(k)) {
+                None => {
+                    self.next_page = start + len;
+                    return Some(start);
+                }
+                Some(held) => start = held + FRAMES,
+            }
+        }
+    }
 }
 
 /// Where the title sees its pages: [`Physical::views`] the other way.
@@ -847,8 +894,8 @@ fn physical() -> MutexGuard<'static, Physical> {
 /// where both are.
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        // Page numbers are opaque to titles.
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -889,8 +936,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         "XMemAllocatePhysicalPages"
     );
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        drop(table);
+        // The title keeps 21 bits of a number ([`FRAMES`]). (The sections
+        // go with `sections`.)
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    };
     // Page numbers go on from one section to the next: the title's pages
     // are consecutive numbers whatever sections hold them (a run of them
     // over two slabs is two views: `runs`, `XMemMapPhysicalPages`).
@@ -3562,6 +3616,47 @@ mod tests {
             assert!(report.contains("Windows paging file size"));
         }
         assert!(!fallback.contains("System commit:"));
+    }
+
+    /// Page numbers: one after the other while they fit the title's 21 bits,
+    /// then the freed ones again, never one held nor one the title cuts.
+    #[test]
+    fn page_numbers_freed_are_given_again_within_the_title_s_21_bits() {
+        let section = physical_sections(1, false).expect("a section").remove(0);
+        let slice = || Slice { section: section.clone(), index: 0 };
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        let mut table = Pages { next_page: FIRST_PAGE, pages: HashMap::new() };
+        // As before: one after the other from the first.
+        assert_eq!(table.take(3), Some(f(0)));
+        assert_eq!(table.take(1), Some(f(3)));
+        assert_eq!(table.next_page, f(4));
+        // The last numbers that fit.
+        table.next_page = PAGE_LIMIT - 2 * FRAMES;
+        assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        // Then freed runs from the first: 0, 1 and 3 are held.
+        for k in [0, 1, 3] {
+            table.pages.insert(f(k), slice());
+        }
+        assert_eq!(table.take(1), Some(f(2)));
+        table.pages.insert(f(2), slice());
+        assert_eq!(table.take(2), Some(f(4)));
+        assert_eq!(table.next_page, f(6));
+        // A cursor: the next run comes after the last, not the lowest.
+        table.pages.remove(&f(0));
+        assert_eq!(table.take(1), Some(f(6)));
+        // Round once: from the cursor to the limit, then from the first.
+        table.next_page = PAGE_LIMIT - FRAMES;
+        table.pages.insert(PAGE_LIMIT - FRAMES, slice());
+        assert_eq!(table.take(1), Some(f(0)));
+        // None: more than there are, or no run long enough anywhere.
+        assert_eq!(table.take(usize::MAX), None);
+        assert_eq!(table.take((PAGE_LIMIT - FIRST_PAGE) / FRAMES + 1), None);
+        assert_eq!(table.take((PAGE_LIMIT - FIRST_PAGE) / FRAMES), None);
+        // Every number given survives the title's `>> 4`, 21 bits, `<< 4`.
+        let p = table.take(1).expect("a number");
+        assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+        assert!(!table.pages.contains_key(&p));
     }
 
     /// `VICTORY_UMA_POOL`'s slabs: pages one after the other in two of them

@@ -3519,6 +3519,43 @@ fn back_piece(
 /// compared, changed runs put in, and their bytes.
 static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Whether a page the copy took before is read in
+/// [`Shadow::merge_under_writes`] only for the 4 KiB parts
+/// `crate::watch::parts_written` shows written since, the rest taken from the
+/// reference, which holds them already (`VICTORY_UNDER_PARTS=1`, or
+/// `VICTORY_SWEEP_LOW=1`; off by default; with `VICTORY_AB` naming it, on and
+/// off while the title runs). The journal gives every part when it does not
+/// know (and `VICTORY_PAGE_PARTS=0` makes it so); a page never taken is read
+/// whole, as before. The same runs either way; less title memory read. From
+/// Kemerd/Broadside-RT (`UNDER_PARTS`, dev 9a538ca7, shadow.rs).
+fn under_parts() -> bool {
+    crate::asked!("VICTORY_UNDER_PARTS") || crate::switch::sweep_low()
+}
+
+/// The address ranges `(a, b)` of the maximal runs of set bits of `parts`
+/// (bit k is the 4 KiB part at `page * PAGE + k * KERNEL_PAGE`), cut to
+/// `[from, to)`, adjacent parts as one range, empty ranges left out.
+fn part_ranges(page: usize, parts: u16, from: usize, to: usize) -> Vec<(usize, usize)> {
+    let base = page * PAGE;
+    let mut ranges = Vec::new();
+    let mut k = 0;
+    while k < 16 {
+        if parts & (1 << k) == 0 {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < 16 && parts & (1 << k) != 0 {
+            k += 1;
+        }
+        let (a, b) = ((base + first * KERNEL_PAGE).max(from), (base + k * KERNEL_PAGE).min(to));
+        if a < b {
+            ranges.push((a, b));
+        }
+    }
+    ranges
+}
+
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -4540,6 +4577,21 @@ mod parts_tests {
             ]
         );
     }
+
+    /// [`super::part_ranges`]: runs of written parts as ranges, cut to the
+    /// range merged.
+    #[test]
+    fn written_parts_are_ranges_cut_to_the_merge() {
+        use super::part_ranges;
+        const P: usize = PAGE / 16;
+        let at = |part: usize| 3 * PAGE + part * P;
+        assert_eq!(part_ranges(3, u16::MAX, at(0), at(16)), [(at(0), at(16))]);
+        assert_eq!(part_ranges(3, 0, at(0), at(16)), []);
+        assert_eq!(part_ranges(3, 0b1000_0000_0110_0001, at(0), at(16)), [(at(0), at(1)), (at(5), at(7)), (at(15), at(16))]);
+        // From the middle of part 5 to that of part 15.
+        assert_eq!(part_ranges(3, 0b1000_0000_0110_0001, at(5) + 9, at(15) + 4), [(at(5) + 9, at(7)), (at(15), at(15) + 4)]);
+        assert_eq!(part_ranges(3, 0b1, at(1), at(16)), []);
+    }
 }
 
 #[cfg(test)]
@@ -5541,13 +5593,27 @@ impl Shadow {
                 note_stale(1);
                 return true;
             };
-            let stale: Vec<usize> = {
+            // With each stale page's asking it was taken at (0: never),
+            // read under the same lock as the list ([`under_parts`]).
+            let (stale, took): (Vec<usize>, Vec<u64>) = {
                 let copied = self.copied_look();
-                stale_pages_in(base, &copied, a, e, &written)
+                let stale = stale_pages_in(base, &copied, a, e, &written);
+                let took = if under_parts() { stale.iter().map(|&page| copied.get(page - base).copied().unwrap_or(0)).collect() } else { Vec::new() };
+                (stale, took)
             };
             if stale.is_empty() {
                 continue;
             }
+            // The parts of each page the title wrote since the copy took it:
+            // all of them for a page never taken, which has nothing to
+            // compare by, and without the switch.
+            let parts: Vec<u16> = if under_parts() {
+                let seen: Vec<(usize, u64)> = (0..stale.len()).filter(|&i| took[i] != 0).map(|i| (stale[i], took[i])).collect();
+                let mut answers = crate::watch::parts_written(&seen).into_iter();
+                (0..stale.len()).map(|i| if took[i] == 0 { u16::MAX } else { answers.next().unwrap_or(u16::MAX) }).collect()
+            } else {
+                vec![u16::MAX; stale.len()]
+            };
             if self.card.is_some() {
                 crate::host::sends_copied();
             }
@@ -5588,7 +5654,7 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left, parts[i]) };
                     match runs {
                         Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
                         Err(()) => over.store(true, Ordering::Relaxed),
@@ -5642,6 +5708,12 @@ impl Shadow {
     /// The runs that changed, none if it cannot be read, and an error if
     /// there were more to copy one by one than `left`.
     ///
+    /// With `parts` not all set ([`under_parts`]) only the 4 KiB parts it
+    /// names are read from title memory; the others were not written since
+    /// the copy took the page, are the reference's bytes already, and are
+    /// taken from it, so they compare the same. A part that cannot be read
+    /// leaves the whole page as it is, as an unreadable page does.
+    ///
     /// # Safety
     /// The reference holds the copy's length, and nothing else writes these
     /// bytes of it during the call.
@@ -5651,6 +5723,7 @@ impl Shadow {
         n: usize,
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
+        parts: u16,
     ) -> Result<Option<Vec<(usize, usize)>>, ()> {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -5658,13 +5731,22 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let title = &mut title[..n];
-            if !crate::host::read_into(lo as *const u8, title) {
-                return Ok(None);
-            }
-            MERGED[0].fetch_add(1, Ordering::Relaxed);
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            if parts == u16::MAX {
+                if !crate::host::read_into(lo as *const u8, title) {
+                    return Ok(None);
+                }
+            } else {
+                title.copy_from_slice(held);
+                for (a, b) in part_ranges(lo / PAGE, parts, lo, lo + n) {
+                    if !crate::host::read_into(a as *const u8, &mut title[a - lo..b - lo]) {
+                        return Ok(None);
+                    }
+                }
+            }
+            MERGED[0].fetch_add(1, Ordering::Relaxed);
             if self.card.is_some() && crate::host::words_under() && relay() && crate::masked::on() && at.is_multiple_of(4) && n.is_multiple_of(4) {
                 // The words that differ, by mask, 4 KiB at a time
                 // ([`crate::masked`]): the CPU side takes the title's (where

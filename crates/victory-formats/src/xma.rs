@@ -200,13 +200,23 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    /// The next 32 bits (zeros past the data). Eight bytes in one load where
+    /// there are eight, else byte by byte: the same bits either way (the
+    /// test `peeks_are_the_bytewise_ones`). From crossducking/RAZDA4A-XEN
+    /// 6dcc3202.
+    #[inline]
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        let shift = self.pos % 8;
+        if let Some(chunk) = self.data.get(byte..byte + 8) {
+            let v = u64::from_be_bytes(chunk.try_into().unwrap());
+            return (v << shift >> 32) as u32;
+        }
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
-        (v << (24 + self.pos % 8) >> 32) as u32
+        (v << (24 + shift) >> 32) as u32
     }
 
     fn read(&mut self, n: u32) -> u32 {
@@ -1253,6 +1263,52 @@ mod tests {
                     (vlc.codes[i].2, usize::from(vlc.codes[i].1)),
                     "{v:#010x}"
                 );
+            }
+        }
+    }
+
+    /// [`Bits::peek32`] as it was: five bytes, one at a time.
+    fn peek32_bytewise(data: &[u8], pos: usize) -> u32 {
+        let mut v = 0u64;
+        let byte = pos / 8;
+        for i in 0..5 {
+            v = v << 8 | *data.get(byte + i).unwrap_or(&0) as u64;
+        }
+        (v << (24 + pos % 8) >> 32) as u32
+    }
+
+    /// The eight-byte peek gives the bits the bytewise one did, at every
+    /// position of streams of every short length and of a long one, up to
+    /// past their ends; and a stream of codes of every table, read with
+    /// either, ends at the same symbols and positions.
+    #[test]
+    fn peeks_are_the_bytewise_ones() {
+        let mut noise = Noise(11);
+        let mut streams: Vec<Vec<u8>> = (0..24).map(|n| (0..n).map(|_| noise.next() as u8).collect()).collect();
+        streams.push((0..4096).map(|_| noise.next() as u8).collect());
+        streams.push(vec![0xFF; 64]);
+        for data in &streams {
+            for pos in 0..data.len() * 8 + 48 {
+                let b = Bits { data, pos, end: data.len() * 8 };
+                assert_eq!(b.peek32(), peek32_bytewise(data, pos), "{} bytes, bit {pos}", data.len());
+            }
+        }
+        let c = codes();
+        let data = &streams[24];
+        for vlc in [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec4, &c.vec2, &c.vec1] {
+            let mut b = Bits { data, pos: 0, end: data.len() * 8 };
+            let mut old = 0usize;
+            while b.pos < data.len() * 8 {
+                let symbol = vlc.read(&mut b);
+                let v = peek32_bytewise(data, old);
+                let i = vlc.codes.partition_point(|e| e.0 <= v) - 1;
+                old += usize::from(vlc.codes[i].1);
+                assert_eq!((symbol, b.pos), (vlc.codes[i].2, old));
+                // A plain field between codes, as the decoder reads them.
+                let n = (b.pos % 17) as u32;
+                let field = b.read(n);
+                assert_eq!(field, if n == 0 { 0 } else { peek32_bytewise(data, old) >> (32 - n) });
+                old += n as usize;
             }
         }
     }
