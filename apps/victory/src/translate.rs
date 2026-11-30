@@ -542,7 +542,9 @@ fn translate(
 }
 
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
-    for p in programs {
+    for mut p in programs {
+        // (the program as this host runs it, as at run time)
+        emit::host_form(container, &mut p);
         t.programs += 1;
         match victory_shader::spill::build(&p) {
             Ok(program) => {

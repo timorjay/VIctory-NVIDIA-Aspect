@@ -56,20 +56,22 @@ pub(crate) fn line(_frames: f64) {
 
 /// For the frame-rate line (`split_line`): what the translation's card-side switches
 /// (`VICTORY_WATERFALL_SHAPE`, `VICTORY_DISJOINT_BARRIERS`, `VICTORY_WAVE_MEETINGS_LEAN`,
-/// `VICTORY_WAVE64_PAIRED`) did in the programs translated so far, when that changed. They
+/// `VICTORY_WAVE64_PAIRED`, `VICTORY_LDS_LOOP_ATOMICS`) did in the programs translated so
+/// far, when that changed. They
 /// are read once and keyed in the cache, so this is the line that shows a run with one on
 /// translated with it (a cold or new key: what the cache serves is not counted).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn switches_line(_frames: f64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let [shaped, disjoint, unordered, paired] = victory_shader::emit::switch_counts();
-    let total = shaped + disjoint + unordered + paired;
+    let [shaped, disjoint, unordered, paired, looped] = victory_shader::emit::switch_counts();
+    let total = shaped + disjoint + unordered + paired + looped;
     if total > 0 && LAST.swap(total, Ordering::Relaxed) != total {
         tracing::info!(
             "card-side switches of the translation, in programs translated so far: {shaped} waterfall loops proven by their shape \
              (VICTORY_WATERFALL_SHAPE), {disjoint} meetings of host waves before LDS accesses left out as the writes cannot meet \
              (VICTORY_DISJOINT_BARRIERS), {unordered} as their order does not count (VICTORY_WAVE_MEETINGS_LEAN), {paired} wave64 \
-             programs taken with two console lanes a host lane (VICTORY_WAVE64_PAIRED)"
+             programs taken with two console lanes a host lane (VICTORY_WAVE64_PAIRED), {looped} made a fence alone before an LDS \
+             atomic in a loop (VICTORY_LDS_LOOP_ATOMICS)"
         );
     }
 }
@@ -138,6 +140,12 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE64_PAIRED",
             // trustno1-coder/VIctory-NVIDIA #1880, #550: the constant table after the instructions.
             "VICTORY_CODE_TABLE_AFTER",
+            // TaynanGT (fxceless cd935520): the water light's tile lists,
+            // one slot a lane, on 32-lane hosts.
+            "VICTORY_WATER_TILE_SLOTS",
+            // trustno1-coder/VIctory-NVIDIA 64d4931b (foxhound 9f8838b): LDS atomics in loops
+            // get a fence, not a meeting of the host waves.
+            "VICTORY_LDS_LOOP_ATOMICS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

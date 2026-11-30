@@ -113,6 +113,7 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod water_tile_slots;
 // stellarr-studio/kelvaroq patch 0052 (VICTORY_WAVE64_PAIRED).
 #[cfg(test)]
 mod paired_tests;
@@ -332,23 +333,25 @@ pub fn early_depth_counts() -> [u64; 3] {
 /// host-wave meeting before an LDS access left out as the writes cannot meet
 /// ([`disjoint_barriers`]) or as its order does not count ([`wave_meetings_lean`]; one both
 /// leave out is counted here), a wave64 program taken with two console lanes a host lane
-/// ([`wave64_paired`]).
+/// ([`wave64_paired`]), a meeting before an LDS atomic in a loop made a fence alone
+/// (`VICTORY_LDS_LOOP_ATOMICS`, `LdsOrder::looped` in `lower.rs`).
 pub(crate) const SHAPED: usize = 0;
 pub(crate) const DISJOINT: usize = 1;
 pub(crate) const UNORDERED: usize = 2;
 pub(crate) const PAIRED: usize = 3;
+pub(crate) const LOOPED: usize = 4;
 
-static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 pub(crate) fn switch_counted(what: usize) {
     SWITCH_COUNTS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the translation's card-side switches did since the start, by [`SHAPED`],
-/// [`DISJOINT`], [`UNORDERED`] and [`PAIRED`]: the one way a run can show that they acted,
-/// as the card's time alone cannot. Translations served from the shader cache are not
-/// counted, and a program emitted in several forms before one is kept counts in each.
-pub fn switch_counts() -> [u64; 4] {
+/// [`DISJOINT`], [`UNORDERED`], [`PAIRED`] and [`LOOPED`]: the one way a run can show that
+/// they acted, as the card's time alone cannot. Translations served from the shader cache are
+/// not counted, and a program emitted in several forms before one is kept counts in each.
+pub fn switch_counts() -> [u64; 5] {
     SWITCH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -602,13 +605,25 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// The program of container `c` as this host runs it: the console program, but for the
+/// one known wave64 program whose tile lists a host of 32-lane waves fills with each lane
+/// taking its own slot (`water_tile_slots`, `VICTORY_WATER_TILE_SLOTS`, on by default).
+/// Returns whether it changed `native`. Translation at run time and `victory shaders` both
+/// take programs through it.
+pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
+    lower::host_max_wave() == 32
+        && c.digest == water_tile_slots::CONTAINER
+        && water_tile_slots::on()
+        && water_tile_slots::rewrite(native)
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -620,6 +635,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    host_form(&c, &mut native);
     let mut p = crate::spill::build(&native)?;
     p.partial_lanes = lower::partial_lanes(&native, &p);
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -658,9 +674,7 @@ fn emit_with_paired(
     // stopped where the two halves of a console wave would have to meet.
     let refused = match &today {
         Ok((_, wave)) => *wave == Some(64),
-        Err(ShaderError::Unsupported { what, .. }) => {
-            lower::needs_every_lane(what) || *what == lower::LANE_PERMUTE_ACROSS
-        }
+        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
     if paired && refused && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
