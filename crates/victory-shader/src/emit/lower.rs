@@ -175,7 +175,23 @@ fn hdr_clamp() -> bool {
 /// maximum of the console's HDR formats (R9G9B9E5 ends at 65408, a 16-bit float at 65504).
 const HDR_MAX: f32 = 65024.0;
 
+/// Whether `s_min_*` / `s_max_*` set SCC to whether the first source won, as RDNA 2 does
+/// (code after them may branch or select on it). On by default; `VICTORY_SCALAR_MINMAX_SCC=0`:
+/// SCC is whether the result is nonzero, as before. Read once; part of the translation, so the
+/// shader cache keys on it (`victory-gpu`'s does). A test's own with `TEST_MINMAX_SCC`.
+/// After tshadofr/Leila (patch 0011).
+fn scalar_minmax_scc() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MINMAX_SCC.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCALAR_MINMAX_SCC").is_none_or(|v| v != "0"))
+}
+
 thread_local! {
+    /// A test's [`scalar_minmax_scc`], for its thread only.
+    pub(super) static TEST_MINMAX_SCC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's [`hdr_clamp`], for its thread only.
     pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's [`nan_scrub_mode`], for its thread only.
@@ -6779,8 +6795,13 @@ impl<'a> Lower<'a> {
                     "s_min_i32" => pred::SLT,
                     _ => pred::SGT,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                let first_wins = self.s.m.cmp(c, p, a, b);
+                // SCC is whether the first source won (RDNA 2 ISA: `S0 < S1`
+                // for a minimum, `S0 > S1` for a maximum), not whether the
+                // result is nonzero, as an operation without a carry of its
+                // own got below (`scalar_minmax_scc`).
+                let scc = scalar_minmax_scc().then_some(first_wins);
+                (self.s.m.select(c, first_wins, a, b), scc)
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -14655,6 +14676,31 @@ mod tests {
         for head in bit_tests {
             let words: Vec<u32> = head.iter().chain(&tail).copied().collect();
             lowers(&words, 0).unwrap();
+        }
+    }
+
+    /// `s_min_*` / `s_max_*` hand SCC on as whether the first source won
+    /// (`VICTORY_SCALAR_MINMAX_SCC`, tshadofr/Leila 0011): an `s_cselect`
+    /// after one reads that compare, so the code differs from the switch
+    /// off (SCC whether the result is nonzero, as before), and both lower.
+    /// (What SCC holds is checked on the card in `valu_tests`.)
+    #[test]
+    fn scalar_min_max_hand_on_their_compare_as_scc() {
+        for op in 6..=9u32 {
+            // s_min_i32, s_min_u32, s_max_i32, s_max_u32 s2, s0, s1
+            let minmax = 0x8000_0000 | op << 23 | 2 << 16 | 1 << 8;
+            let body = [
+                minmax,
+                0x8503_8081, // s_cselect_b32 s3, 1, 0
+                0x7E00_0203, // v_mov_b32 v0, s3
+            ];
+            let lowered = |on: bool| {
+                let before = super::TEST_MINMAX_SCC.replace(Some(on));
+                let l = lowered_valu(&body);
+                super::TEST_MINMAX_SCC.set(before);
+                l.unwrap_or_else(|e| panic!("op {op}, on {on}: {e}")).dxil
+            };
+            assert_ne!(lowered(true), lowered(false), "op {op}");
         }
     }
 
