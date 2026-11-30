@@ -55,6 +55,10 @@
 //! 829188e9 has it), 88e34a4c (without a depth, [`without_depth`]) and
 //! a45bea7d (the depth made readable first), GPL-3.0-or-later; the search
 //! of the tables for the image and the depth is upstream main's.
+//!
+//! The light still enters after the miss program, in the reflections'
+//! temporal resolves and history: [`hold`] has passes after those, each off
+//! unless its switch is set.
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
@@ -63,6 +67,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+
+mod hold;
+pub(crate) use hold::{hold_follows, hold_places};
 
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,6 +88,19 @@ pub(crate) enum Role {
     /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
     /// it).
     Alpha,
+    /// Resolves the traced reflections over time
+    /// (`VICTORY_AMBIENT_REFLECT_IN` names the programs): after it each
+    /// texel is held to a multiple of the light around ([`hold`]). Only
+    /// while `VICTORY_AMBIENT_REFLECT` is set or `VICTORY_AB` names it.
+    Reflect,
+}
+
+impl Role {
+    /// Whether a pass of ours holds the image this program wrote ([`hold`]),
+    /// and so does not follow a dispatch that may have run no group.
+    pub(crate) fn holds_image(self) -> bool {
+        matches!(self, Role::Reflect)
+    }
 }
 
 /// The program's part in this, by its name in the container.
@@ -97,7 +117,9 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
-        None
+        // The holds of the reflections, last: no name given takes a program
+        // of the roles above.
+        hold::role(container)
     }
 }
 
@@ -590,7 +612,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
+#if defined(RAISE) || defined(HOLD)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -604,6 +626,44 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#ifdef HOLD
+// The reflections a temporal resolve wrote (`hold`, VICTORY_AMBIENT_REFLECT):
+// no brighter than `most` times the light around, as the estimate has it at
+// the four points about the texel with a fifth of the room's slow mean, or
+// the constant; hue kept. Texels under it are not written. (Ahyildiz's
+// trustno1-coder/VIctory-NVIDIA #818, from TaynanGT, from
+// avatarmanz/VIctory-7900XTX #314; beloooo's idea, VIctory-Belobug-AMD
+// 44dcd437.)
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    light.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 around = float3(1.0, 0.98, 0.94) * constant;
+    if (constant <= 0.0) {
+        float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        around = 0;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+            float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+            uint at0 = (q.y * PX + q.x) * 3;
+            around += b.x * b.y * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        }
+        around = lerp(around, cells[CELLS].rgb, 0.2);
+    }
+    float top = most * dot(around, LUMA);
+    float3 c = unpack(light[at.xy]);
+    float has = dot(c, LUMA);
+    if (has > top) light[at.xy] = pack(c * (top / max(has, 1e-9)));
+}
+#endif
+
+#ifdef RAISE
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -724,6 +784,10 @@ struct Pass {
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
+    /// The hold of the reflections' resolves ([`hold`]): made only while it
+    /// may run (`VICTORY_AMBIENT_REFLECT` set or named by `VICTORY_AB`);
+    /// `None` too if it did not compile.
+    hold: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -759,6 +823,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
+    // Not made unless it may run, and on its own: without it the rest of the
+    // stand-in still runs.
+    let hold = if hold::reflect_made() {
+        pipeline("HOLD", s!("hold")).inspect_err(|e| tracing::warn!(error = %e, "no hold of the reflections")).ok()
+    } else {
+        None
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -770,6 +841,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         bound,
+        hold,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -990,6 +1062,10 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
+    // The holds of the reflections have passes of their own.
+    if role.holds_image() {
+        return hold::after(list, role, views);
+    }
     let Some(pass) = pass() else {
         return false;
     };
@@ -1089,6 +1165,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 GATHERED.store(true, Ordering::Relaxed);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            // (`hold::after`, above.)
+            Role::Reflect => {}
         }
     }
     true
@@ -1183,6 +1261,7 @@ mod tests {
             ("AIR", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
+            ("HOLD", s!("hold")),
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"));
