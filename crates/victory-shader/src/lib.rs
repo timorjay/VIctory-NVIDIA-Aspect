@@ -6,6 +6,10 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+/// The on-card tests' D3D12 runtime ([`test_agility`]'s file).
+#[cfg(all(test, victory_test_agility))]
+mod test_agility;
+
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;

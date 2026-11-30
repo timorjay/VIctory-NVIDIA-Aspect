@@ -42,4 +42,31 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    test_agility();
+}
+
+/// The on-card tests' device on a Windows 10 build whose own D3D12 runtime
+/// stops at Shader Model 6.5: as in `victory-shader`'s build script, the
+/// test executables export `D3D12SDKVersion` and `D3D12SDKPath` (Microsoft's
+/// runtime beside the diag build, `cargo xtask agility`), as `victory.exe`
+/// does. The exports are asked for by the test module itself
+/// (a linker directive), so the crate's other linked targets (integration
+/// tests, benches) are left as they were.
+fn test_agility() {
+    println!("cargo:rustc-check-cfg=cfg(victory_test_agility)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
+        return;
+    }
+    // OUT_DIR is <target>/<profile>/build/<package>-<hash>/out.
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let Some(target) = out.ancestors().nth(4) else {
+        return;
+    };
+    let core = target.join("diag").join("D3D12").join("D3D12Core.dll");
+    if core.is_file() {
+        println!("cargo:rerun-if-changed={}", core.display());
+        println!("cargo:rustc-cfg=victory_test_agility");
+    }
 }

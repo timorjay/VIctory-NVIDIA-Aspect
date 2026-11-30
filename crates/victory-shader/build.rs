@@ -62,4 +62,33 @@ fn main() {
     println!("cargo:rustc-env=VICTORY_SHADER_SOURCE_HASH={:016x}{:016x}", state[0], state[1]);
     let joined: Vec<_> = switches.into_iter().collect();
     println!("cargo:rustc-env=VICTORY_SHADER_SWITCHES={}", joined.join(","));
+    test_agility();
+}
+
+/// The on-card tests' device, on a Windows 10 build whose own D3D12 runtime
+/// stops at Shader Model 6.5: where `cargo xtask agility` put Microsoft's
+/// runtime beside the diag build (`<target>/diag/D3D12/D3D12Core.dll`), the
+/// test executables export `D3D12SDKVersion` and `D3D12SDKPath` (pointing
+/// there from `<target>/<profile>/deps`) as `victory.exe` does
+/// (`apps/victory/build.rs`), so the system loader takes it. Without it, the
+/// 36 on-card tests failed for want of a Shader Model 6.6 device. The
+/// exports are asked for by the test module itself (a linker directive), so
+/// the crate's other linked targets (benches) are left as they were.
+fn test_agility() {
+    println!("cargo:rustc-check-cfg=cfg(victory_test_agility)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
+        return;
+    }
+    // OUT_DIR is <target>/<profile>/build/<package>-<hash>/out.
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let Some(target) = out.ancestors().nth(4) else {
+        return;
+    };
+    let core = target.join("diag").join("D3D12").join("D3D12Core.dll");
+    if core.is_file() {
+        println!("cargo:rerun-if-changed={}", core.display());
+        println!("cargo:rustc-cfg=victory_test_agility");
+    }
 }
