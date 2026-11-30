@@ -547,14 +547,16 @@ static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::n
 pub(crate) fn bind_line(frames: f64) {
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
     let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
-    let [cbv, halves, past, all] = std::array::from_fn(|i| FRESH_WHY[i].take() as f64 / frames);
+    let [cbv, halves, past, all, in_place] = std::array::from_fn(|i| FRESH_WHY[i].take() as f64 / frames);
     let [a256, a16, odd] = std::array::from_fn(|i| CBV_ALIGN[i].take() as f64 / frames);
     if a256 + a16 + odd > 0.0 {
         tracing::info!("constant buffer views in fresh tables per frame: {a256:.0} at 256-byte aligned addresses, {a16:.0} at 16 only, {odd:.0} other");
     }
     if all > 0.0 {
         tracing::info!(
-            "tables per frame: {all:.0} bound; made afresh for a constant buffer view {cbv:.0}, a 16-bit view shown              converted {halves:.0}, reaching past the host heap's end {past:.0}"
+            "tables per frame: {all:.0} bound; made afresh for a constant buffer view {cbv:.0}, a 16-bit view shown \
+             converted {halves:.0}, reaching past the host heap's end {past:.0}; kept in place with a constant buffer view \
+             {in_place:.0} (VICTORY_CBV_IN_PLACE)"
         );
     }
     if kept + made > 0.0 {
@@ -4452,12 +4454,23 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
+        // With `VICTORY_CBV_IN_PLACE` a constant buffer view is a raw view of
+        // its bytes, on 16 (`descriptor::host::cbv`), which the title's own
+        // slot shows: such a table stays in place, its constants brought up
+        // to date as a buffer view's are (`readable`). Not one whose views the
+        // program picks by an index: only a fresh table makes the slots the
+        // index selects.
+        let in_place = crate::descriptor::host::cbv::on();
         let mut fresh: Few<u8, 16> = Few::default();
         for u in used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
-            if !fresh.contains(&u.slot) {
+            if !fresh.contains(&u.slot) && (!in_place || indexed.iter().any(|index| index.table_slot == u.slot)) {
                 fresh.push(u.slot);
             }
         }
+        // (The tables made afresh for a constant buffer view: the first of
+        // `fresh`.)
+        #[cfg(feature = "diagnostics")]
+        let for_constants = fresh.len();
         // The view shown in place of the title's at dword `at` of the table
         // in root parameter `slot`, if the shader moves halves there and
         // the title's view is a 16-bit float or signed buffer view.
@@ -4527,18 +4540,23 @@ impl State {
                 }
                 f
             };
-            let halves = half.iter().filter(|(slot, _)| fresh.contains(slot) && !cbv_slots.contains(slot)).map(|&(slot, _)| slot).fold(Few::<u8, 16>::default(), |mut f, slot| {
+            // (Every one of them without `VICTORY_CBV_IN_PLACE`.)
+            let for_constants = &fresh[..for_constants];
+            let halves = half.iter().filter(|(slot, _)| fresh.contains(slot) && !for_constants.contains(slot)).map(|&(slot, _)| slot).fold(Few::<u8, 16>::default(), |mut f, slot| {
                 if !f.contains(&slot) {
                     f.push(slot);
                 }
                 f
             });
-            let cbv = cbv_slots.len() as u64;
+            let cbv = for_constants.len() as u64;
             let past = (fresh.len() as u64).saturating_sub(cbv + halves.len() as u64);
+            // Tables with a constant buffer view that stay in place.
+            let kept = if in_place { cbv_slots.iter().filter(|slot| !fresh.contains(slot)).count() as u64 } else { 0 };
             FRESH_WHY[0].add(cbv);
             FRESH_WHY[1].add(halves.len() as u64);
             FRESH_WHY[2].add(past);
             FRESH_WHY[3].add(seen.len() as u64);
+            FRESH_WHY[4].add(kept);
         }
         fresh.sort_unstable();
         for u in used.iter().filter(tables) {
@@ -4778,7 +4796,13 @@ impl State {
                         // bytes share, `VICTORY_CBV_ONCE`.)
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         let Some((buffer, gpu)) = list.constants_held(address as *const u8, size, slot) else {
-                            host.make_null(index);
+                            // (Read as raw bytes with `VICTORY_CBV_IN_PLACE`:
+                            // a null raw view.)
+                            if in_place {
+                                host.null_raw_at(index);
+                            } else {
+                                host.make_null(index);
+                            }
                             continue;
                         };
                         host.constant_at(index, &buffer, gpu, size);
@@ -5708,9 +5732,10 @@ static DIRECT: [crate::striped::Striped; 2] = [const { crate::striped::Striped::
 
 /// Tables made afresh since the last frame line, by why ([`State::tables`]):
 /// a constant buffer view in them, a 16-bit view shown converted, reaching
-/// past the host heap's end; and the tables bound in all.
+/// past the host heap's end; the tables bound in all; and those with a
+/// constant buffer view kept in place (`VICTORY_CBV_IN_PLACE`).
 #[cfg(feature = "diagnostics")]
-static FRESH_WHY: [crate::striped::Striped; 4] = [const { crate::striped::Striped::new() }; 4];
+static FRESH_WHY: [crate::striped::Striped; 5] = [const { crate::striped::Striped::new() }; 5];
 
 /// Constant buffer views in tables made afresh since the last frame line, by
 /// their title address: 256-byte aligned (the host's rule), 16 only, other.
@@ -5768,6 +5793,17 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    // A constant buffer view of a table kept in place (`VICTORY_CBV_IN_PLACE`):
+    // a raw view of its bytes on their host copy, brought up to date at
+    // submission as a buffer view's are (no fill of its own).
+    if let View::Constant(address, size) = *view {
+        if kind == ResourceType::Cbv
+            && let Some((shadow, address, len)) = crate::descriptor::host::cbv::copy(address, size)
+        {
+            shadow.refresh(list, address, len);
+        }
+        return;
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {

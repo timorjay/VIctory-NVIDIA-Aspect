@@ -30,6 +30,11 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// Constant buffers read through the view heap as raw bytes (`VICTORY_CBV_IN_PLACE`), a child
+/// module for this file's size.
+#[path = "cbv_raw.rs"]
+mod cbv_raw;
+
 /// Pixel programs for draws under the console's sample mask (part 3's P9), a child module
 /// for this file's size.
 #[path = "pixel_mask.rs"]
@@ -7308,13 +7313,14 @@ impl<'a> Lower<'a> {
                 None => self.s.m.cmp(self.cur, pred::EQ, stride, zero),
             };
             let at = self.begin_guarded(Some(other));
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            // (A raw view there too with `VICTORY_CBV_IN_PLACE`, `cbv_raw`.)
+            let (h, raw_view) = self.constants_handle(site, src)?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k as u32);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
+                let x = self.constant_dword(h, raw_view, a);
                 both.push((x, r));
             }
             let both = self.end_guarded(at, &both);
@@ -7371,7 +7377,14 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        let (h, raw_view) = self.constants_handle(site, src)?;
+        if raw_view {
+            // A raw view of the constants (`VICTORY_CBV_IN_PLACE`, `cbv_raw`).
+            for (k, x) in self.raw_constants_at(h, addr, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -12953,7 +12966,8 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            // (A raw view with `VICTORY_CBV_IN_PLACE`, `cbv_raw`.)
+            let (h, raw_view) = self.constants_handle(site, src)?;
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -12968,7 +12982,7 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = self.cbuffer_dword(h, a);
+                let x = self.constant_dword(h, raw_view, a);
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

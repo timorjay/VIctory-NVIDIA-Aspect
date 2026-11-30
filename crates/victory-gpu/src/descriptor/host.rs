@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+pub(crate) mod cbv;
 pub(crate) mod copies;
 mod keep;
 mod stamped;
@@ -4171,6 +4172,10 @@ impl HostHeap {
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        // (A raw view of them with `VICTORY_CBV_IN_PLACE`.)
+        if cbv::on() {
+            return self.raw_constant_at(index, buffer, gpu, size, holds);
+        }
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
@@ -5547,6 +5552,8 @@ fn make_twinned(
     let host = host()?;
     let device = &host.device;
     match view {
+        // A raw view of its bytes, on 16 bytes (`VICTORY_CBV_IN_PLACE`).
+        &View::Constant(address, size) if cbv::on() => cbv::make(address, size, at, twin),
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
@@ -6198,6 +6205,8 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_buffer_view(at);
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        // Read as raw bytes (`VICTORY_CBV_IN_PLACE`): a null raw view.
+        View::Constant(..) if cbv::on() => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
