@@ -4377,6 +4377,49 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+/// Whether [`guard`] keeps the guards' lock from its first look at the
+/// range to its guarding, when none of the range's blocks is a hole to ask
+/// Windows about (`VICTORY_KEEP_GUARD_LOCK=1`, or `VICTORY_SWEEP_LOW=1`;
+/// off by default: let go and taken again, as before; with `VICTORY_AB`
+/// naming it, on and off while the title runs). Tests choose per thread
+/// ([`KEEP_GUARD_LOCK_IN_TEST`]; the switch unless set).
+///
+/// The lock was let go only so that Windows is asked with it not held; with
+/// nothing to ask, letting it go gave the title's faults a moment to take it
+/// and made this wait for it again behind them. Here a run logged the
+/// guards' lock at 175 spins (4.75 ms) a frame plus 2.8 parks (1.34 ms),
+/// 4.0 ms a frame waiting for the guards. Faults that open blocks meanwhile
+/// take no lock (`VICTORY_FAULT_UNLOCKED`), and what they open is left as it
+/// is here and settled by the next holder ([`OPENING`]), as before.
+///
+/// From trustno1-coder/VIctory-NVIDIA#653 by Blitzball996 (50bef02a), where
+/// it is a switch to compare (the patch gives no numbers).
+fn keep_guard_lock() -> bool {
+    #[cfg(test)]
+    {
+        KEEP_GUARD_LOCK_IN_TEST.get().unwrap_or_else(keep_guard_lock_switch)
+    }
+    #[cfg(not(test))]
+    {
+        keep_guard_lock_switch()
+    }
+}
+
+/// [`keep_guard_lock`]'s switch.
+fn keep_guard_lock_switch() -> bool {
+    crate::asked!("VICTORY_KEEP_GUARD_LOCK") || crate::switch::sweep_low()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`keep_guard_lock`], for what this thread asks: `None` follows the
+    /// switch.
+    static KEEP_GUARD_LOCK_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// How often this thread's [`guard`] let the lock go between its look
+    /// and its guarding.
+    static GUARD_RETAKES_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -4403,33 +4446,38 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
-        let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
-            // Nothing written, mapped or new since the range was last taken.
-            #[cfg(feature = "diagnostics")]
-            tally(3, 1);
-            return Some(Vec::new());
-        }
-        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
-    };
+    let mut g = guards_timed();
+    if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        // Nothing written, mapped or new since the range was last taken.
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
+    }
+    let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let mut came: Vec<(usize, bool)> = Vec::new();
-    let mut uncommitted_until = first;
-    for block in unsure {
-        // One question for the blocks of a region.
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
+    // (`VICTORY_KEEP_GUARD_LOCK`: with nothing to ask Windows, the lock is
+    // kept.)
+    if !unsure.is_empty() || !keep_guard_lock() {
+        drop(g);
+        #[cfg(test)]
+        GUARD_RETAKES_IN_TEST.set(GUARD_RETAKES_IN_TEST.get() + 1);
+        let mut uncommitted_until = first;
+        for block in unsure {
+            // One question for the blocks of a region.
+            if block >= uncommitted_until {
+                uncommitted_until = uncommitted_end(block);
+                #[cfg(feature = "diagnostics")]
+                tally(9, 1);
+            }
+            if block >= uncommitted_until {
+                // The hole may have been given up, and its address be the
+                // title's heap's, or code's, now: not ours to guard.
+                came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            }
         }
-        if block >= uncommitted_until {
-            // The hole may have been given up, and its address be the
-            // title's heap's, or code's, now: not ours to guard.
-            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
-        }
+        g = guards_timed();
     }
     let rest = rest();
-    let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
@@ -8587,6 +8635,57 @@ mod tests {
         .expect("another thread's count");
         assert!(!again_at(b, 1, t0 + Duration::from_millis(2)));
     }
+
+    /// `VICTORY_KEEP_GUARD_LOCK`: with no hole in the range to ask Windows
+    /// about, the asking keeps the guards' lock from its look to its
+    /// guarding, and tells and guards the same as with it let go.
+    #[test]
+    fn an_asking_with_nothing_to_ask_windows_keeps_the_lock() {
+        let (p, section, views) = placed(4, |_| Vec::new());
+        let b = p / BLOCK;
+        let (start, end) = (b * BLOCK, (b + 4) * BLOCK);
+        for keep in [true, false, true] {
+            KEEP_GUARD_LOCK_IN_TEST.set(Some(keep));
+            // All written (by faults, after the first time round).
+            for block in b..b + 4 {
+                // SAFETY: a view's, opened by the handler if guarded.
+                unsafe { ((block * BLOCK + 16) as *mut u8).write_volatile(2) };
+            }
+            let before = GUARD_RETAKES_IN_TEST.get();
+            assert_eq!(guard(start, end), Some((b..b + 4).collect()), "keep {keep}");
+            assert_eq!(GUARD_RETAKES_IN_TEST.get() - before, usize::from(!keep), "keep {keep}");
+            assert!((b..b + 4).all(|block| !writable(block * BLOCK)), "guarded, keep {keep}");
+            // Clean: no second look either way.
+            assert_eq!(guard(start, end), Some(Vec::new()));
+            assert_eq!(GUARD_RETAKES_IN_TEST.get() - before, usize::from(!keep));
+            // Written, by a fault with or without the lock.
+            UNLOCKED_IN_TEST.set(Some(keep));
+            // SAFETY: a guarded view's, opened by the handler.
+            unsafe { ((start + BLOCK + 8) as *mut u8).write_volatile(1) };
+            UNLOCKED_IN_TEST.set(None);
+            assert_eq!(guard(start, end), Some(vec![b + 1]), "keep {keep}");
+            assert_eq!(guard(start, end), Some(Vec::new()));
+        }
+        KEEP_GUARD_LOCK_IN_TEST.set(None);
+        drop_placed(p, 4, section, &views);
+    }
+
+    /// The askings of other tests, the lock kept where nothing is to be
+    /// asked of Windows; holes among them are asked about as before.
+    #[test]
+    fn askings_with_the_lock_kept_tell_the_same() {
+        KEEP_GUARD_LOCK_IN_TEST.set(Some(true));
+        a_range_that_begins_in_an_unmapped_block_is_guarded();
+        unmapped_blocks_are_reported_once_until_mapped();
+        what_is_left_alone_is_no_known_hole();
+        a_write_through_another_view_is_reported_at_the_guarded_one();
+        a_write_is_reported_at_every_checked_view();
+        a_block_just_written_rests();
+        an_unsettled_block_is_told_and_left_alone();
+        a_fault_that_takes_no_lock_is_settled_by_the_next_holder();
+        a_wider_open_opens_the_group_and_tells_it_written();
+        KEEP_GUARD_LOCK_IN_TEST.set(None);
+    }
 }
 
 #[cfg(test)]
@@ -9127,6 +9226,16 @@ mod many_askers_tests {
         bits_go_with_the_guard();
         holes_are_known_until_the_runtime_tells();
         super::UNLOCKED_IN_TEST.set(None);
+    }
+
+    /// The two tests around, the guards' lock kept where no hole is to be
+    /// asked about (`VICTORY_KEEP_GUARD_LOCK`).
+    #[test]
+    fn bits_and_holes_with_the_guards_lock_kept() {
+        super::KEEP_GUARD_LOCK_IN_TEST.set(Some(true));
+        bits_go_with_the_guard();
+        holes_are_known_until_the_runtime_tells();
+        super::KEEP_GUARD_LOCK_IN_TEST.set(None);
     }
 
     /// A block's bit goes with everything that makes it the title's to write,
