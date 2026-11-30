@@ -641,7 +641,21 @@ fn pump(context: Context, voice: &mut Voice) {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
+        if xma_refill() {
+            // A skipped frame or an input boundary can move the decoder on
+            // without samples. Only whole blocks are written, but for the
+            // padded tail of an ended voice; the empty steps are limited, so
+            // a broken looping voice does not hold its lock and stall the
+            // others for the whole pass (codec_d, 3bcc96f9bb).
+            for _ in 0..8 {
+                if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
+                    break;
+                }
+            }
+            if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+                return;
+            }
+        } else if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
             return;
         }
         // The write block is the title's too: taken modulo the ring before
@@ -670,15 +684,42 @@ fn pump(context: Context, voice: &mut Voice) {
     }
 }
 
+/// Whether a voice whose input ran out, and is still enabled, starts
+/// decoding again when the title makes an input valid again
+/// (`VICTORY_XMA_REFILL=0`: never, as before; on by default). Without it a
+/// voice that ran dry once stayed silent until the title disabled and
+/// enabled it again, though the title kept refilling it. From cool_fox's
+/// fabb872a (codec-d), in trustno1-coder/VIctory-NVIDIA as codec_d's
+/// 3bcc96f9bb.
+fn xma_refill() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMA_REFILL").is_none_or(|v| v != "0"))
+}
+
+/// The refill rule: an ended voice resumes when an input is valid again
+/// (`valid`, the context's two valid bits) and refilling is on.
+fn refilled(valid: u32, refill: bool) -> bool {
+    refill && valid & 3 != 0
+}
+
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: Context, voice: &mut Voice) -> bool {
+    let valid = context.field(0, 20, 2);
     if voice.ended {
-        return false;
+        if !refilled(valid, xma_refill()) {
+            return false;
+        }
+        // The title refilled an input while the context stayed enabled. The
+        // tail was flushed once when the input ran out, which reset the
+        // decoder's overlap; the error status that reported it is cleared.
+        voice.ended = false;
+        if context.field(2, 26, 5) == INPUT_INVALID {
+            context.set_field(2, 26, 6, 0);
+        }
     }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
-    let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
@@ -1507,6 +1548,72 @@ mod tests {
         assert_eq!(step(second), 2 * subframe, "the loop's first frame");
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
+        ApuFree(input);
+    }
+
+    #[test]
+    fn the_refill_rule() {
+        assert!(!refilled(0, true), "no valid input: stays ended");
+        assert!(refilled(1, true));
+        assert!(refilled(2, true));
+        assert!(refilled(3, true));
+        assert!(!refilled(3, false), "VICTORY_XMA_REFILL=0: never");
+    }
+
+    #[test]
+    fn an_ended_voice_resumes_when_its_input_is_refilled() {
+        if !xma_refill() {
+            // VICTORY_XMA_REFILL=0 in this test's environment.
+            return;
+        }
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Two packets, no loop, input 0 valid, a ring of four; 48 kHz mono.
+        context.set(0, 2 | 1 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(5, input_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        // Its six frames, the tail, then nothing.
+        let mut steps = 0;
+        while decode(context, &mut voice) {
+            steps += 1;
+            assert!(steps < 32, "the input never ran out");
+        }
+        assert!(voice.ended);
+        assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        assert_eq!(context.field(2, 31, 1), 1);
+        assert!(!decode(context, &mut voice), "still nothing valid");
+
+        // The title refills input 0 while the voice is still enabled.
+        voice.pcm.clear();
+        context.set_field(2, 0, 26, 0);
+        context.set_field(0, 20, 2, 1);
+        assert!(decode(context, &mut voice));
+        assert!(!voice.ended);
+        assert_eq!(context.field(2, 26, 6), 0, "the error status cleared");
+        assert!(!voice.pcm.is_empty(), "a frame decoded again");
         ApuFree(input);
     }
 
