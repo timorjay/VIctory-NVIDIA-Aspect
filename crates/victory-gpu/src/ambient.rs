@@ -58,7 +58,7 @@
 //!
 //! The light still enters after the miss program, in the reflections'
 //! temporal resolves and history: [`hold`] has passes after those, each off
-//! unless its switch is set.
+//! unless its switch is set (`VICTORY_AMBIENT_REFLECT`, `VICTORY_REFLECT_MOST`).
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
@@ -93,13 +93,18 @@ pub(crate) enum Role {
     /// texel is held to a multiple of the light around ([`hold`]). Only
     /// while `VICTORY_AMBIENT_REFLECT` is set or `VICTORY_AB` names it.
     Reflect,
+    /// Keeps the reflections' history (`CS_UpdateHistory`): after it each
+    /// texel is held to a multiple of the room's mean, colours far from grey
+    /// pulled towards it ([`hold`]). Only while `VICTORY_REFLECT_MOST` is set
+    /// or `VICTORY_AB` names it.
+    History,
 }
 
 impl Role {
     /// Whether a pass of ours holds the image this program wrote ([`hold`]),
     /// and so does not follow a dispatch that may have run no group.
     pub(crate) fn holds_image(self) -> bool {
-        matches!(self, Role::Reflect)
+        matches!(self, Role::Reflect | Role::History)
     }
 }
 
@@ -612,7 +617,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(HOLD)
+#if defined(RAISE) || defined(HOLD) || defined(HISTORY)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -660,6 +665,32 @@ void hold(uint3 at : SV_DispatchThreadID) {
     float3 c = unpack(light[at.xy]);
     float has = dot(c, LUMA);
     if (has > top) light[at.xy] = pack(c * (top / max(has, 1e-9)));
+}
+#endif
+
+#ifdef HISTORY
+// The reflections' history `CS_UpdateHistory` keeps (`hold`,
+// VICTORY_REFLECT_MOST): a colour whose brightest channel is more than twice
+// its grey (its luma) pulled towards that grey, all the way at four times
+// (nothing the scene lights does that; the sky of a missed ray or a stale
+// history does), then no brighter than `most` times the room's slow mean (at
+// least 0.05 of it); hue otherwise kept. Texels it leaves as they were are
+// not written. (NotRexed's another fork.)
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void history(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    light.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 c = unpack(light[at.xy]);
+    float y = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    float grey = saturate((peak / max(y, 1e-6) - 2.0) * 0.5);
+    float cap = most * max(dot(cells[CELLS].rgb, LUMA), 0.05);
+    if (grey <= 0.0 && y <= cap) return;
+    c = lerp(c, y.xxx, grey);
+    if (y > cap) c *= cap / y;
+    light[at.xy] = pack(c);
 }
 #endif
 
@@ -788,6 +819,8 @@ struct Pass {
     /// may run (`VICTORY_AMBIENT_REFLECT` set or named by `VICTORY_AB`);
     /// `None` too if it did not compile.
     hold: Option<ID3D12PipelineState>,
+    /// The hold of the reflections' history, as `hold` (`VICTORY_REFLECT_MOST`).
+    history: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -830,6 +863,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     } else {
         None
     };
+    let history = if hold::history_made() {
+        pipeline("HISTORY", s!("history"))
+            .inspect_err(|e| tracing::warn!(error = %e, "no hold of the reflections' history"))
+            .ok()
+    } else {
+        None
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -842,6 +882,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         reflect,
         bound,
         hold,
+        history,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -1166,7 +1207,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             // (`hold::after`, above.)
-            Role::Reflect => {}
+            Role::Reflect | Role::History => {}
         }
     }
     true
@@ -1262,6 +1303,7 @@ mod tests {
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
             ("HOLD", s!("hold")),
+            ("HISTORY", s!("history")),
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"));

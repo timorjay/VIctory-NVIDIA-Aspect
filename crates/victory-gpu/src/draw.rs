@@ -3502,7 +3502,7 @@ impl State {
             Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
             // (`ambient_hold`, above.)
-            Role::Reflect => return false,
+            Role::Reflect | Role::History => return false,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (upstream's
@@ -3672,7 +3672,7 @@ impl State {
                     }
                     plain
                 }),
-            Role::Radiance | Role::Air | Role::Alpha | Role::Reflect => None,
+            Role::Radiance | Role::Air | Role::Alpha | Role::Reflect | Role::History => None,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`,
@@ -3743,7 +3743,7 @@ impl State {
                     return false;
                 }
             },
-            Role::Radiance | Role::Air | Role::Alpha | Role::Reflect => None,
+            Role::Radiance | Role::Air | Role::Alpha | Role::Reflect | Role::History => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
@@ -5295,13 +5295,18 @@ impl State {
         // dispatches too; direct ones are followed in `dispatch`), and the
         // holds of the reflections (`Role::Reflect`: the title dispatches
         // the resolves indirectly; not after a count buffer, whose count
-        // the card reads and may be 0: `crate::ambient::hold_follows`).
+        // the card reads and may be 0: `crate::ambient::hold_follows`) and
+        // of their history (`Role::History`: the title dispatches
+        // `CS_UpdateHistory` indirectly, and hooked on direct dispatches
+        // alone another fork's guard never ran, another fork).
         if kind == DISPATCH
             && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && match role {
                 crate::ambient::Role::Miss => crate::ambient::reflections(),
                 crate::ambient::Role::Alpha => true,
-                crate::ambient::Role::Reflect => crate::ambient::hold_follows(role, None, counter.is_some()),
+                crate::ambient::Role::Reflect | crate::ambient::Role::History => {
+                    crate::ambient::hold_follows(role, None, counter.is_some())
+                }
                 crate::ambient::Role::Resolve | crate::ambient::Role::Radiance | crate::ambient::Role::Air => false,
             }
             && crate::ambient::on()

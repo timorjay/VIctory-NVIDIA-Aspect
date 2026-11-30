@@ -48,6 +48,26 @@
 //!   RTX 3090 Ti a terrarium's white box, a white table top and a bluish
 //!   white wooden floor gone, the deck outside the same but for a glass door
 //!   (KyleS98). No frame time difference measured anywhere.
+//!
+//! - `VICTORY_REFLECT_MOST=<f>` ([`Role::History`]): right after
+//!   `CS_UpdateHistory` (the reflections' history, R9G9B9E5 in R32_UINT at
+//!   [`HISTORY`]) a colour whose brightest channel is more than twice its
+//!   grey (its luma) is pulled towards that grey (all the way at four times),
+//!   and each texel is held to no more than `f` times the room's slow mean
+//!   (one level for the picture, at least 0.05). `VICTORY_AB` on phases: `f`
+//!   as set, else 0.5 (maren-halv/VIctory-DXR 6c30d58's value, which
+//!   another fork's launcher sets).
+//!
+//!   The title dispatches `CS_UpdateHistory` indirectly: another fork's guard,
+//!   hooked on direct dispatches alone, never ran (no line of it in any log)
+//!   until NotRexed's change hooked the indirect ones too. It is
+//!   followed after a count buffer too (as there): if the count was 0 the
+//!   image holds the history already held, which the cap leaves as it is.
+//!   Not after a direct dispatch of no groups. Their evidence: in the
+//!   house, at 0.5 on and off by turns of 3 s in one run, the oily white
+//!   sheen of the wooden floors and the white glow of eyes gone; the water
+//!   and sky outdoors the same either way. From NotRexed and the guard before it in that fork's
+//!   `ambient.rs`, GPL-3.0-or-later.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -64,11 +84,19 @@ const REFLECT_IN: &str = "CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha";
 /// the first, the transparent ones' at the second).
 const REFLECTIONS: [(u8, u32); 2] = [(1, 128), (1, 136)];
 
+/// The program that keeps the reflections' history (not
+/// `CS_BilateralBlurAndUpdateHistory_`), and where it keeps them (R32_UINT
+/// holding R9G9B9E5; the place lepotane measured, as another fork
+/// has it).
+const HISTORY_PROGRAM: &[u8] = b"CS_UpdateHistory_";
+const HISTORY: (u8, u32) = (1, 40);
+
 /// Where the image of a hold may be: root parameter and place in its table,
 /// in dwords, the first that holds a 2D R32_UINT image taken (`crate::draw`).
 pub(crate) fn hold_places(role: Role) -> &'static [(u8, u32)] {
     match role {
         Role::Reflect => &REFLECTIONS,
+        Role::History => &[HISTORY],
         _ => &[],
     }
 }
@@ -148,10 +176,45 @@ fn reflect() -> Option<f32> {
     now(set, bit, 1.0)
 }
 
+/// `VICTORY_REFLECT_MOST` as set, and its number in `VICTORY_AB`.
+fn most_set() -> (Option<f32>, Option<u32>) {
+    static SET: OnceLock<(Option<f32>, Option<u32>)> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = (
+            positive(&std::env::var("VICTORY_REFLECT_MOST").unwrap_or_default()),
+            ab_bit("VICTORY_REFLECT_MOST"),
+        );
+        if set != (None, None) {
+            tracing::info!(
+                most = ?set.0,
+                ab = set.1.is_some(),
+                "the reflections' history held after CS_UpdateHistory to a multiple of the room's mean, \
+                 colours far from grey pulled towards it (VICTORY_REFLECT_MOST)"
+            );
+        }
+        set
+    })
+}
+
+/// The multiple of the room's mean the reflections' history is held to now,
+/// if it is (`VICTORY_REFLECT_MOST`; with `VICTORY_AB` naming it, 0.5
+/// unless set).
+fn reflect_most() -> Option<f32> {
+    let (set, bit) = most_set();
+    now(set, bit, 0.5)
+}
+
+/// Whether the history's hold is to be made: its switch set, or named by
+/// `VICTORY_AB`.
+pub(super) fn history_made() -> bool {
+    most_set() != (None, None)
+}
+
 /// The multiple the hold of `role` holds its image to now, if it is on.
 fn multiple(role: Role) -> Option<f32> {
     match role {
         Role::Reflect => reflect(),
+        Role::History => reflect_most(),
         _ => None,
     }
 }
@@ -166,19 +229,25 @@ fn reflect_names() -> &'static [String] {
     })
 }
 
-/// The hold's role for a program, by its name in the container (after the
-/// other roles: no text given takes one of theirs). Only while the hold may
+/// A hold's role for a program, by its name in the container (after the
+/// other roles: no text given takes one of theirs). Only while that hold may
 /// run in this process (its switch set, or named by `VICTORY_AB`).
 pub(super) fn role(container: &[u8]) -> Option<Role> {
-    let (set, bit) = reflect_set();
-    let reflect_in: &[String] = if set.is_some() || bit.is_some() { reflect_names() } else { &[] };
-    role_in(container, reflect_in)
+    let reflect_in: &[String] = if reflect_made() { reflect_names() } else { &[] };
+    role_in(container, reflect_in, history_made())
 }
 
-/// [`role`], with the texts that name the reflections' resolves.
-fn role_in(container: &[u8], reflect_in: &[String]) -> Option<Role> {
+/// [`role`], with the texts that name the reflections' resolves, and whether
+/// the history's program is looked for.
+fn role_in(container: &[u8], reflect_in: &[String], history: bool) -> Option<Role> {
     let has = |name: &[u8]| !name.is_empty() && container.windows(name.len()).any(|w| w == name);
-    reflect_in.iter().any(|name| has(name.as_bytes())).then_some(Role::Reflect)
+    if reflect_in.iter().any(|name| has(name.as_bytes())) {
+        Some(Role::Reflect)
+    } else if history && has(HISTORY_PROGRAM) {
+        Some(Role::History)
+    } else {
+        None
+    }
 }
 
 /// Whether the hold's pass is to be made: its switch set, or named by
@@ -211,15 +280,16 @@ fn way(groups: Option<[u32; 3]>, counted: bool) -> Way {
 }
 
 /// Whether a hold of `role` follows a dispatch so made. Not after one that
-/// may have written nothing: the hold would rewrite what the image held
-/// before (TaynanGT).
+/// wrote nothing (no groups), and the resolves' hold not after one that may
+/// have (a count the card reads): it would rewrite what the image held before
+/// (TaynanGT). The history's is (as another fork follows every
+/// indirect dispatch of it): its image then holds the history already held,
+/// which the cap leaves as it was.
 fn follows(role: Role, way: Way) -> bool {
     match way {
         Way::Direct | Way::Indirect => true,
-        Way::Empty | Way::Counted => {
-            let _ = role;
-            false
-        }
+        Way::Empty => false,
+        Way::Counted => role == Role::History,
     }
 }
 
@@ -252,18 +322,21 @@ pub(super) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     let pso = match role {
         Role::Reflect => &pass.hold,
+        Role::History => &pass.history,
         _ => return false,
     };
     let (Some(pso), Some(most)) = (pso, multiple(role)) else {
         return false;
     };
-    // The light around: the room's slow mean, and the points about each
-    // texel (gathered by either stand-in), or the constant's level.
+    // The light around: the room's slow mean, and for the resolves' hold
+    // the points about each texel (gathered by either stand-in), or the
+    // constant's level.
     let constant = match super::set() {
         Set::Constant(level) => level,
         _ => 0.0,
     };
-    if !super::KEPT.load(Relaxed) || (constant == 0.0 && !super::GATHERED.load(Relaxed)) {
+    let points = role == Role::Reflect && constant == 0.0;
+    if !super::KEPT.load(Relaxed) || (points && !super::GATHERED.load(Relaxed)) {
         return false;
     }
     let n = HELD[usize::from(role != Role::Reflect)].fetch_add(1, Relaxed) + 1;
@@ -350,6 +423,24 @@ mod tests {
         (has > top).then(|| pack(c.map(|v| v * (top / has.max(1e-9)))))
     }
 
+    /// The history's hold of one texel (`VICTORY_REFLECT_MOST`): the texel
+    /// written, or `None` where it is left as it was.
+    fn history(texel: u32, most: f32, mean: [f32; 3]) -> Option<u32> {
+        let mut c = unpack(texel);
+        let y = luma(c);
+        let peak = c[0].max(c[1]).max(c[2]);
+        let grey = ((peak / y.max(1e-6) - 2.0) * 0.5).clamp(0.0, 1.0);
+        let cap = most * luma(mean).max(0.05);
+        if grey <= 0.0 && y <= cap {
+            return None;
+        }
+        c = c.map(|v| v + (y - v) * grey);
+        if y > cap {
+            c = c.map(|v| v * (cap / y));
+        }
+        Some(pack(c))
+    }
+
     fn close(a: f32, b: f32, share: f32) -> bool {
         (a - b).abs() <= share * a.abs().max(b.abs()).max(1e-6)
     }
@@ -374,15 +465,21 @@ mod tests {
     #[test]
     fn programs_by_name() {
         let given = names(REFLECT_IN);
-        assert_eq!(role_in(b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped..", &given), Some(Role::Reflect));
-        assert_eq!(role_in(b"..CS_TemporalResolve1_Alpha_68979fba_Wrapped..", &given), Some(Role::Reflect));
-        assert_eq!(role_in(b"..CS_TemporalResolve2_Water_357e0818_Wrapped..", &given), None);
-        assert_eq!(role_in(b"..CS_TemporalResolve1_Alpha_68979fba..", &[]), None);
-        assert_eq!(role_in(b"..anything..", &[String::new()]), None);
+        let opaque = b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped..";
+        assert_eq!(role_in(opaque, &given, false), Some(Role::Reflect));
+        assert_eq!(role_in(b"..CS_TemporalResolve1_Alpha_68979fba_Wrapped..", &given, true), Some(Role::Reflect));
+        assert_eq!(role_in(b"..CS_TemporalResolve2_Water_357e0818_Wrapped..", &given, true), None);
+        assert_eq!(role_in(b"..CS_TemporalResolve1_Alpha_68979fba..", &[], true), None);
+        assert_eq!(role_in(b"..anything..", &[String::new()], true), None);
+        let history = b"..CS_UpdateHistory_e877ef6e_Wrapped..";
+        assert_eq!(role_in(history, &[], true), Some(Role::History));
+        assert_eq!(role_in(history, &given, false), None);
+        assert_eq!(role_in(b"..CS_BilateralBlurAndUpdateHistory_e877ef6e_Wrapped..", &[], true), None);
         // Unset and not named by `VICTORY_AB` (the tests' environment): no
-        // program takes the role.
-        if reflect_set() == (None, None) {
-            assert_eq!(role(b"..CS_TemporalResolve2_Opaque_357e0818_Wrapped.."), None);
+        // program takes either role.
+        if !reflect_made() && !history_made() {
+            assert_eq!(role(opaque), None);
+            assert_eq!(role(history), None);
         }
     }
 
@@ -397,6 +494,58 @@ mod tests {
         assert!(follows(Role::Reflect, Way::Indirect));
         assert!(!follows(Role::Reflect, Way::Empty));
         assert!(!follows(Role::Reflect, Way::Counted));
+        assert!(follows(Role::History, Way::Direct));
+        assert!(follows(Role::History, Way::Indirect));
+        assert!(follows(Role::History, Way::Counted));
+        assert!(!follows(Role::History, Way::Empty));
+        assert_eq!(hold_places(Role::History), [HISTORY]);
+        assert_eq!(hold_places(Role::Reflect), REFLECTIONS);
+        assert!(hold_places(Role::Miss).is_empty());
+    }
+
+    /// A colour more than twice its grey is pulled towards it, its light
+    /// kept; all the way at four times. One within twice is not.
+    #[test]
+    fn the_history_pulls_colours_far_from_grey() {
+        let room = [0.5, 0.5, 0.5];
+        // The sky's blue in a missed ray (its brightest channel over four
+        // times its luma): grey, as bright.
+        let sky = pack([0.1, 0.2, 1.0]);
+        let was = unpack(sky);
+        let c = unpack(history(sky, 0.5, room).expect("pulled"));
+        assert!(close(c[0], c[2], 0.01) && close(c[1], c[2], 0.01), "{c:?}");
+        assert!(close(luma(c), luma(was), 0.01), "{c:?} {was:?}");
+        // Between twice and four times: part of the way.
+        let red = unpack(pack([0.6, 0.06, 0.06]));
+        let y = luma(red);
+        let ratio = red[0] / y;
+        assert!(ratio > 2.0 && ratio < 4.0, "{ratio}");
+        let share = (ratio - 2.0) * 0.5;
+        let c = unpack(history(pack(red), 100.0, room).expect("pulled"));
+        assert!(close(c[0], red[0] + (y - red[0]) * share, 0.01), "{c:?}");
+        assert!(close(luma(c), y, 0.01));
+        // A lamp's warm light, within twice its grey, under the cap: left.
+        assert_eq!(history(pack([1.0, 0.8, 0.6]), 2.0, room), None);
+    }
+
+    /// No brighter than `f` times the room's mean, hue kept; the mean
+    /// counts as 0.05 at least.
+    #[test]
+    fn the_history_caps_at_the_rooms_mean() {
+        let white = pack([10.0, 10.0, 10.0]);
+        let c = unpack(history(white, 0.5, [0.2, 0.2, 0.2]).expect("held"));
+        assert!(close(luma(c), 0.1, 0.01) && close(c[0], c[2], 0.01), "{c:?}");
+        // A dark room (no mean): 0.05 of light at the least.
+        let c = unpack(history(white, 0.5, [0.0; 3]).expect("held"));
+        assert!(close(luma(c), 0.025, 0.01), "{c:?}");
+        // A warm colour over the cap keeps its hue.
+        let warm = pack([8.0, 6.0, 4.0]);
+        let was = unpack(warm);
+        let c = unpack(history(warm, 1.0, [0.1; 3]).expect("held"));
+        assert!(close(luma(c), 0.1, 0.01));
+        assert!(close(c[0] / c[2], was[0] / was[2], 0.02) && close(c[1] / c[2], was[1] / was[2], 0.02), "{c:?}");
+        // Under the cap and near grey: left.
+        assert_eq!(history(pack([0.05, 0.05, 0.05]), 0.5, [0.2; 3]), None);
     }
 
     #[test]
@@ -461,6 +610,11 @@ mod tests {
             "around = lerp(around, cells[CELLS].rgb, 0.2);",
             "float top = most * dot(around, LUMA);",
             "if (has > top) light[at.xy] = pack(c * (top / max(has, 1e-9)));",
+            "float grey = saturate((peak / max(y, 1e-6) - 2.0) * 0.5);",
+            "float cap = most * max(dot(cells[CELLS].rgb, LUMA), 0.05);",
+            "if (grey <= 0.0 && y <= cap) return;",
+            "c = lerp(c, y.xxx, grey);",
+            "if (y > cap) c *= cap / y;",
         ] {
             assert!(source.contains(line), "{line}");
         }
