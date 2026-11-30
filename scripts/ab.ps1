@@ -125,11 +125,24 @@ if ($builds[0].Sha -eq $builds[1].Sha -and $builds[0].Dir -eq $builds[1].Dir -an
     Write-Host 'Old and new are the same build with the same settings (-OldMore, -NewMore compare settings).'; exit 1
 }
 foreach ($b in $builds) { if ($b.Settings.Count) { $b.Name += " [$(Format-Settings $b.Settings)]" } }
+# The cache a new build's copy starts from: the build cache here a run used last, else yours.
+# Translations are kept per translator (its fingerprint is in each entry's name) and pipelines by their code, so
+# whatever the new build shares with that one is warm at once: an A/B of a change that leaves the shaders alone
+# warms neither side. (Started from yours, every commit warmed from cold: about 10 minutes a side.)
+function Get-Seed([string]$except) {
+    $fresh = Get-ChildItem -LiteralPath (Join-Path $Root 'cache') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $except -and (Test-Path -LiteralPath (Join-Path $_.FullName 'pipelines')) } |
+        # (A run's end saves the pipeline library there, by a rename, which changes the folder's time.)
+        ForEach-Object { [pscustomobject]@{ Path = $_.FullName; Last = (Get-Item -LiteralPath (Join-Path $_.FullName 'pipelines')).LastWriteTime } } |
+        Sort-Object Last -Descending | Select-Object -First 1
+    if ($fresh) { $fresh.Path } else { $userCache }
+}
 foreach ($b in $builds) {
     if (-not (Test-Path -LiteralPath $b.Cache)) {
-        Write-Host "A copy of your cache for $($b.Name) at $($b.Cache) (once)"
-        Write-Progress -Id 1 -Activity 'A/B' -Status "copying your cache for $($b.Name) (once)" -PercentComplete -1
-        & robocopy $userCache $b.Cache /E /MT:8 /NFL /NDL /NJH /NJS /NP | Out-Null
+        $seed = Get-Seed $b.Cache
+        Write-Host "A copy of $seed for $($b.Name) at $($b.Cache) (once)"
+        Write-Progress -Id 1 -Activity 'A/B' -Status "copying a cache for $($b.Name) (once)" -PercentComplete -1
+        & robocopy $seed $b.Cache /E /MT:8 /NFL /NDL /NJH /NJS /NP | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "copying the cache failed ($LASTEXITCODE)" }
     }
 }

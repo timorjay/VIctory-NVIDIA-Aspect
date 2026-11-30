@@ -169,7 +169,8 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $runArgs = @('run', $Exe, '--execute')
 if (-not $SeriesX) { $runArgs += @('--console', 'series-s') }
-if ($Warm) { $runArgs = @('warm', '--used') }
+# (Every logical core: no title runs beside it. The default, two thirds, left 6 of 16 idle.)
+if ($Warm) { $runArgs = @('warm', '--used', '--jobs', "$([Environment]::ProcessorCount)") }
 # The runtime falls back to RUST_LOG when VICTORY_LOG is unset: one left in this window (say RUST_LOG=debug for
 # another tool) would log every file and request of the title and slow the run. Set the level with
 # -More @{VICTORY_LOG='...'}; RUST_LOG is given back to this window afterwards.
