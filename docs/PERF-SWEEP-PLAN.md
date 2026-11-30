@@ -219,6 +219,135 @@ against the title before any port:
 - **Ported and measured next:** the title patches #24 and #72 (`88b5b5f`), R1 (`0564fa4`, a layer on the builder route,
   not a separate one: compared with `BVH_MISS=0` on both sides). P8 waits for the scene where the floor grain shows.
 
+## 8. Toward 30 fps: every idea of the analysis (2026-11-30)
+
+The target is 30 fps, which is also the ceiling: the title asks for a 33.3 ms interval and caps itself there. From
+about 21.7 fps that is about 13 ms a frame. Three studies (descriptors and binding; memory coherence and submission;
+threads and the frame's critical path) gave the ideas below. Every one is tried, the small ones too: they may add up.
+Savings are the studies' estimates until measured.
+
+What reaches the frame (from past measurements): work on the recording threads reaches it at about 4-5 %
+(`TABLE_COPY_ONE`: 49 CPU-ms for 2.6 ms of frame), busy work on the submitting thread at about 27 % (`PAD_US`), and
+the one drain a frame in full (the card idles behind it).
+
+| # | Idea | Estimate, ms of frame | Risk | Status |
+|---|---|---|---|---|
+| T1 | The drain: constants behind another list's copy at its place read on the card (`VICTORY_PLACED_SHARED`) | 2-5 | stale constants | **measured worse, off**: the settle went (0.9 -> 0.0 a frame) but the frame +6.64 +- 0.67 ms (278 copies a frame behind barriers); with one copy a list (`7c9b869`, 96 made, 182 reused) still +1.94 +- 0.40 |
+| T3 | The title's masks spread over the cores (`VICTORY_TITLE_AFFINITY=spread`): its recorders share 2.5 cores as asked | 1-4 | low | **kept**, launcher default (`3584df3`): +0.5 fps (-0.2 to 1.1), lowest 5 % +0.8, p95 -1.3 ms, every pair faster |
+| D1 | Table constant buffers read through the raw twin, shown on the host copy (16-byte alignment, as the console's): no fill, no scratch copy, no view made | 1.5-4 | medium: constants read at run time | to build; changes the shader cache key |
+| D2 | One view cache across frames and threads, by the record's entry index and generation, with an invalidation flag on each host copy (`VIEW_STAMPS` was per thread, 4,096 entries, and thrashed) | 1.5-3 | medium: a stale view | first read `VIEW_STAMPS`' counters |
+| M3 | One asking of the write watch and one refresh for consecutive submissions (380 askings, 77 joins, 455 hash passes a frame) | 1-1.5 | low-medium | to build |
+| T5 | List resets off the recording threads, on the reaper once their last flight landed (7.9 ms a frame of resets) | 1-1.5 | low | to build; count resets that hit `pristine` |
+| M2 | Find the title's writes to cached non-coherent memory by its own cache flushes instead of guards (faults 7.2 ms, protection changes 6.8, guard spins about 8 ms of CPU a frame) | 1-4 | high: a write without a flush | first count faults by memory class, scan the title for its flush loops; a verify mode |
+| M4 | Fence signals set early where the title asked for no cache writeback (23 a frame behind landing) | 0-1.5 | stale read-backs | first log the signals' flags |
+| T4 | Helpers on lightly loaded processors (`VICTORY_HELPER_CPUS` as a list) | 0.3-1 | low | settings A/B |
+| D3 | View entries read without the lock, per thread by (index, generation) | 0.3-1 | low | to build |
+| M5 | Large GPU writes to cached non-coherent memory left on the card, as `WC_NO_BACK` does for write-combined | 0.3-1 | medium | first classify the compare passes by memory class |
+| T6 | The relay raised while the submitting thread waits on it, or the waiter lands flights itself | up to 0.5 | low | to build |
+| M6 | Whole 64-byte lines merged for cached non-coherent memory only | 0.1-0.3 | low | to build |
+| D4 | Content-keyed tables (#10) | after D1, D2 | low | after D1 and D2 |
+| T2 | The card's real busy time measured (timestamps per submission); then fewer cross-queue fences (29.6 copy-engine submissions a frame) and fewer, larger submissions | unknown | - | to measure; hardware GPU scheduling is a Windows setting for the user |
+| D5 | Rewrite: the descriptor lookup on the card (records read by the translated shader, a persistent heap indexed by entry) | 3-6 | high | only if D1 and D2 together save under about 3 ms; on a rewrite branch |
+
+Not worth doing (measured or argued): deeper frame pipelining (nothing throttles the title), more recording threads
+(the title fixes them), parallel submission before T1, cutting repeated root arguments (`BIND_DIRTY` +2.19 ms),
+mapping title memory into card memory (shaders must read video memory; no upload heaps on Windows 10 19044).
+
+## 9. Part 3: "VINA performance research: part 3" (2026-11-30)
+
+Twenty-nine scored items and fifteen picture fixes, from forks (another fork, edsuuu, El1xr and
+others), other console-on-PC projects and vendor documents. Items here that section 8 already holds are named with it.
+Checked against this tree on 30 Nov where marked.
+
+**Corrections to section 7.** Part 3's #24: the title's 32-bit graphics heap (185 MB) is placed in five parts whose
+protections come through `MEM_REPLACE_PLACEHOLDER`, which the census of memory classes did not see; two parts are GPU
+read-only (`0x1004`, `0x1404`). And it counts a delay on the recording threads as reaching the frame one for one,
+where section 8 took about 4-5 % from `TABLE_COPY_ONE`'s summed CPU time (49 CPU-ms over five threads is about 10 ms
+on each, for 2.6 ms of frame: nearer a quarter). To settle with a measured delay (`PAD_*` on a recording thread).
+
+**Step 0: settings and checks (no code).**
+
+| # | Item | Status |
+|---|---|---|
+| 11 | Memory Integrity | checked 30 Nov: virtualization-based security **running**, Memory Integrity (HVCI) **not** running. Turning VBS off is the user's call (a Windows setting) |
+| 28 | Hardware GPU scheduling and SMT, one run each | HAGS not set (the Windows default, off on Windows 10); the user's call; also T2 |
+| 1 | Thin lists (`VICTORY_THIN=1`, then `VICTORY_THIN_THREADS=6`), whole runs (toggling `ASYNC_SUBMIT` in a run ends the title). The launcher keeps 0 after whiteout on an AMD fork; three NVIDIA forks run it (edsuuu 25.3 -> 27.5 fps). Watch whiteout, noise on clothes (P3 fixes it), dynamic slots | to measure: launch A/B, before P3; highest-scored code item (6.4) |
+| P6 | `VICTORY_PICKED_WRITES=1` (torn, flashing skinned triangles) | to measure: in-run A/B and captures |
+| 19 | `VICTORY_FORWARD_PLACED` alone (-1.54, -1.11 ms in the split run) | to measure; may overlap T1 |
+| 10 | `VICTORY_CARD_AWAKE=0` (launcher sets 1; -0.9 +- 1.4 ms here before) | after #1 |
+
+**Step 1: small ports.**
+
+| # | Item | Status |
+|---|---|---|
+| P1 | BC7 from DirectStorage: the word after an entry's widths is pixel 0's index (73 % of the title's BC7 blocks differ from Microsoft's decoder) | **ported** (`bead87f`, UP f9de61c5); A/B with captures running |
+| P2 | The 25 face programs exempt from the shared-memory bound (`LDS_BOUNDS_EXEMPT`: only eyes and teeth of cutscene faces drawn) | **ported** (`030cf7e`, UP 9eb44fa6; the hashes are among this title's shaders); not seen yet (no cutscene in the test scene) |
+| P4 | A prelude never uploads a texture over another list's host write (`UPLOAD_GUARD`: a face in noise or black about one launch in three) | **ported** (`39f07ff`); A/B with captures running |
+| P3 | `VICTORY_THIN_BAKE`: the clothes-decoration pass translated at the title's call, in order | to port (UP 1586707f) with #1 |
+| 6 | No raw twins where no shader reads them | **done** (`0cf811a`): 0.0 fps (-0.4 to 0.3), lowest 5 % +0.9, p95 -2.1 ms (noise); kept as waste removed. Found 30 Nov: raw twins are off here (`raw_twins=false`, heaps of 1,000,000), yet `ListViews` passes a twin slot to `make_stamped` -> `make_twinned`, which makes a second view of every buffer view; the "raw twins made" line does not count these. To fix |
+| 7 | Small copies into the title's own memory not waited for (another fork `PLACED_TITLE` with `PLACED_UNDECLARED`): the same drain as T1, from the destination side | to compare with T1 (`PLACED_SHARED`); take the one that removes the settle with the least risk, or both |
+| 13 | The batched clamps' scratch shared between lists (`BATCH_SCRATCH_POOL`: card memory 3.6 GB rising -> 1.3 GB level) | to port |
+| P7 | Mesh loops closed by a plain jump leave through their own exit (`MESH_LOOP_EXITS`) | to port (UP 6bbb6bca) |
+| P8 (part 3) | Transparent surfaces' and particles' light held to 4 times the light around (`AMBIENT_ALPHA=4`: white specks indoors) | to port; by eye |
+| P10 | NaN scrub keeps infinities in image stores (`NAN_SCRUB_STORE_INF`: a black disc toward the sun over water) | to port |
+| P11 | Translator corrections: saturating float-to-int, SCC of `s_lshl{1..4}_add_u32`, `v_div_fixup_f32` zeros, a constant view with no description is null, global stores count as UAV writes | to port |
+| P12 | Partly mapped textures read again after a write (`PARTIAL_WRITTEN`), painted textures looked at every few frames (`PAINTED_EVERY`) | to port |
+| P13 | Reflections held to a multiple of the light around (`REFLECT_MOST=0.5`: oily white sheen on wooden floors indoors) | **this is our P8 floor**: compare with the per-pixel stand-in by eye |
+| 24 | GPU read-only parts of the 32-bit heap left out of shader writes (`GPU_READ_ONLY_NO_BACK`; 1,340 MB a frame declared written over them) | to port; corrects section 7 |
+| 25 | A null view copied from one made once (`NULL_COPY`: 24.6 -> 2.4 ns) | to port |
+| 23 | Upstream's coherence commits since part 2 (coalesced runs, parallel small runs, refresh without extra locks, one-pass asking, refused ranges not asked for 64 frames, SSE2 small copies, bounded fault spin) | to port if the submitting thread leads after #1; overlaps M3 |
+
+**Step 2: medium ports.**
+
+| # | Item | Status |
+|---|---|---|
+| 8 | A larger view cache shared across threads (El1xr: 65,536 a thread, 524k shared, lock-free hits; only about 1.2k of 12-13k views a frame new within two frames) | = D2; after #6 |
+| 9 | Constants without a constant view a draw (UP `PORT_CBV` with `ROOT_SAME`, VN #3102 `CBV_ROOT`) | = D1; check dropped surfaces |
+| 12 | `ENTRY_ONCE`, `KEEP_BY_LIST`, `CLOSED_AHEAD` (lists reset and closed by the recycling thread), `AHEAD_SPLIT` | to port; `CLOSED_AHEAD` = T5 |
+| 16 | Fewer lock waits on the recording threads: retires in batches of 256 or a queue to each thread; slots in blocks of 1,024; the texture-queue lock | to port; differs from `DYN_BLOCKS` |
+| 14 | Submitting-thread ports measured on NVIDIA: `LIST_FRONTS`, `FRONTS_LEAN`, `SEND_TAKE_BESIDE`, `PORT_GUARD`, `COPY_SCOPED`, `PORT_DESCRIPTORS` | if that thread leads |
+| 20 | Biskwit's `SUBMIT_SPLIT`, `OFF_LINE`, `CARD_NEAR`, `PRESENT_OFF_LINE`, `PRELUDE_OFF_LINE`, `ONE_WALK`/`STALE_WALKED`, `FAULT_FAST` | if that thread leads |
+| 21 | Upstream's `HEAP_HOOKS` (a view-heap scan of about 25 ms a frame), `SETTLE_UNLOCKED`, `WAIT_SPIN=500` | to check which apply; `HEAP_HOOKS` first |
+| 15 | `SECTION_MB=16`, `REMAP_SPANS` | only where the world streams |
+| 22 | `TABLES_KEEP`, a lock-free view table, kept SRV bindings, immutable tables reused | low confidence (AMD only) |
+| 26 | Card-time savings with the same output (`MINMAX_NONZERO`, `MED3_CLAMP`, `ALIAS_CAST`) | once the card is the wall |
+| 27 | Pipelines with static samplers kept in the library, checked (`LIBRARY_STATIC_SAMPLERS`) | load and stutter |
+| P5 | Programs named in a list take the paired form (another fork names 44: black cap in sunlight, white blotches, dropped particles; decals 2.9 -> 0.03 ms of card) | to port; medium-high |
+| P9 | The title's sample mask honoured through a masked twin pipeline (plants and trees fading between levels) | to port; medium |
+| P14, P15 | Render-target room that follows use; idle list trimming | only if the log shows refusals or flashing trees |
+| 17 | PGO of the layer from a gameplay run | last, on the finished build |
+| 29 | Fewer `ExecuteCommandLists` calls and fences; `EnqueueMakeResident` | = T2; count first |
+
+**Step 3: large ports (rewrite branch where they change the design).** #3 bindless descriptors (= D5), #5 one raw
+view over title memory, #18 coherence by demand.
+
+**Outside the code (the user's).** #2 a Ryzen 7 9800X3D (every report above 30 fps is on a 3D V-Cache CPU); #4
+Windows 11 24H2 with Memory Integrity off (also enables upload heaps); #11 and #28 above. System notes from the
+doc: NVIDIA shader cache unlimited, a fixed page file of 32-48 GB, no second hidden `victory.exe`, streaming and
+overlay tools closed while measuring.
+
+**Not taken** (part 3's "Do not take"): picture trades (lower DLSS modes, light estimate off, shadow masks off,
+wave64 folding, fast-math and texture shortcuts, `TEXTURE_HASH_BACKOFF`, `CARD_COMPARE_EVERY`, `LAND_NOT`), unsafe
+switches (`FAULT_UNLOCKED`, `GROUP_SYNC=0`, `LATE_WAIT>=2`, `ALIAS_TARGETS`), and those slower here or elsewhere
+(`SEND_THREAD`, `COPYBACK_ELIDE`, `CARD_WINDOWS_MB`, `WIDE_HALF`, `D3D12_BACKGROUND=0`, frame generation, page guards).
+
+## 9.5. Part 3.5: the "architectural wall" claims (2026-11-30)
+
+A short check of two texts (29-30 Nov) that call the PC's split between system and video memory a wall for these
+ports and propose "single instance, zero duplication" memory. Verdict: **no radical memory change**. Their figures
+come from week-old builds (frames of 0.3-0.8 s); here the card is busy about 6 ms of 48, and the bus carries about
+20 MB a frame. Keeping title memory in one place on a discrete card was built and measured, and was slower each
+time: `VICTORY_IN_PLACE` (upstream PR #3102, RTX 5070 Ti, synthetic) 43.7 against 29.0 ms a submission, the card
+reading system memory at about 23 GB/s against 720 GB/s; PR #2734 (RTX 4090) a compute pass 19-67 ms against 1-6 ms;
+`PORT_CONSTANTS=1` (another fork) 290 ms a frame; lists recorded straight into D3D12 0.4-0.83 s a world frame.
+
+| Item | Status |
+|---|---|
+| Title memory used in place on the RTX 5070; a "zero duplication" memory rewrite; a move to unified-memory hardware or a Mac for fps | **not taken** (measured slower everywhere) |
+| Bindless descriptors (#3), one raw view over title memory (#5), coherence by demand (#18) | already in section 9 (step 3): the structural changes that aim at where the time goes |
+| Upstream PR #3102's discrete-card mode: an image of title memory kept in video memory, changes found on the card (-46 % to -50 % a submission, synthetic, RTX 5070 Ti; open, unmerged, no in-game figure) | **to watch**; it acts on the submitting thread, so it matters once thin lists (#1) move the wall there: look again after #1 |
+| Settle the bus question here: one run with the graphics slot at PCIe 4.0 x8 in the BIOS (if fps does not move, the bus is no limit) | the user's (a BIOS setting): with the system settings, after the code list |
+
 ## 5. Log
 
 | Date | What happened |
@@ -244,3 +373,8 @@ against the title before any port:
 | 2026-11-30 | Settings at launch (three pairs each): `FILE_BUFFERED=1` with `LAND_THREADS=6`, `UNDER_THREADS=8`: world -7.9 s (-10.7 to -5.0), fps 0.0; `FILE_BUFFERED` alone: world at 43-45 s against 51-67 s, so the launcher sets it (`4942c44`), the thread counts not. `CARD_STEPS=1`: +0.4 fps (-2.0 to 2.8), the launcher keeps 2. P13 and P20 not needed (no grey textures or vanishing faces seen). **Both lists done.** Open: the watch tests' race, the cold builder crash, `WC_NO_BACK`'s lime cars (no far traffic in the test scene). For the user: P8, P11, P18, R1, #24, #72. Next: a profile-led analysis of the whole codebase |
 | 2026-11-30 | The user's decisions: P8 to build, P11 dropped for now, P18 skipped, R1 to compare with the builder already in (frame time and picture), #24 and #72 to try. Order: the codebase profile (running), then the title patches and R1 in parallel worktrees, P8 here |
 | 2026-11-30 | The codebase analysis (section 7): the frame is set by the CPU; the title's root signatures declare every table volatile, so the table work stays; aligned constant views in tables are 1.5 % (reverted). Title patches and R1 merged off; launch A/Bs running: `TITLE_SUBMIT_MERGE`, the streaming patches, R1 against the builder |
+| 2026-11-30 | Launch A/Bs, 3 pairs, warm: #24 `TITLE_SUBMIT_MERGE` +0.8 fps (-2.8 to 4.4), #72 (ring 32, job caps 2, pump retire) -0.6 fps (-4.7 to 3.5): no gain, both stay off. R1 against the builder with rays traced (`BVH_MISS=0`, `-RayTracing`): -0.3 fps (-3.6 to 3.0), the same speed; the builder alone left a dark brown smear over the house wall for a whole run in one run of four (region mean 47 against 70), R1 in none. R1 kept (off by default). P8 seen in both: the interior floor through the window reflects grainy sky blue (rays that miss indoors get the sky) |
+| 2026-11-30 | Section 8 written: every idea of the three studies toward 30 fps. T1 (`PLACED_SHARED`) and T3 (`TITLE_AFFINITY=spread`) built and measuring |
+| 2026-11-30 | Part 3 triaged into section 9. Checked here: #6 is real (twins off, a second view made of every buffer view in lists' tables); #11 VBS running, HVCI not; HAGS not set. #7 targets the same drain as T1. P13 is the P8 floor. Section 7's "no GPU-read-only memory" corrected by #24 |
+| 2026-11-30 | Part 3.5 triaged into section 9.5: no memory rewrite (in-place title memory measured slower on discrete cards); PR #3102's discrete-card mode to watch after #1; a PCIe x8 run joins the deferred system settings |
+| 2026-11-30 | `PLACED_SHARED` off (worse twice: +6.64, then +1.94 ms with one copy a list). Spread kept in the launcher. #6 done (no fps change). P1 (BC7 indices), P2 (face programs' shared memory), P4 (upload guard) ported; A/B with captures running |
