@@ -384,6 +384,10 @@ Also in, off by default:
   `VICTORY_TABLE_COPY_ONE` (on since the first batch of the performance sweep: a fresh table's descriptors in one
   call, -1.8 to -2.6 ms of frame here). `RAM-WORK`'s `VICTORY_POOL_FULLEST` is off here (`=1` turns it on): at
   its defaults the branch held 287 MB more at the start. Measured here: [cpu-switches.md](cpu-switches.md) section 14.
+- The sweep's part 2 (2026-11-30): `VICTORY_DIRECT_MEMO` on (`=0` off); the launcher sets
+  `VICTORY_FILE_BUFFERED=1` (loading through Windows' file cache, about 8 s sooner to the world here) and
+  `VICTORY_AMBIENT_SPECULAR=1`; picture fixes on as listed in CHANGES.md. Measured: [cpu-switches.md](cpu-switches.md)
+  section 16.
 - The sweep's batches 2 to 5 (2026-11-30): `VICTORY_CARD_DIRTY_SHARED` on, picture fixes `VICTORY_RECHECK_HOT`,
   `VICTORY_RECHECK_PARTLY`, `VICTORY_STALE_FOOTPRINT`, `VICTORY_SMALL_WHEN_FULL`, `VICTORY_SHRINK_UNREAD`,
   `VICTORY_XG_TAIL_SURFACE` on (each `=0` turns it off); the rest off. The ray-tracing structure builder:

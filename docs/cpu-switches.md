@@ -377,7 +377,7 @@ The same PC and method as section 14 (900 s runs). Switches marked "umbrella" ar
 | `VICTORY_FORWARD_PLACED` | off | yes, umbrella | #1786 | -1.54 +- 1.83, -1.11 +- 1.43 |
 | `VICTORY_CBV_ONCE` | off | yes | #1848 | **+4.70 +- 2.07** (taken out of the umbrella) |
 | `VICTORY_SWEEP_LOW` (the three above) | off | yes | | +0.11 +- 1.07, -0.93 +- 1.00 |
-| `VICTORY_FILE_BUFFERED` | off | no (at open) | #941 | load time; not measured |
+| `VICTORY_FILE_BUFFERED` | **launcher** | no (at open) | #941 | world at 43-45 s against 51-67 s, fps the same (section 16) |
 | `VICTORY_RECHECK_HOT` (P7) | **on** | yes | cxchhh | -0.45 +- 1.19, +1.27 +- 1.00 |
 | `VICTORY_RECHECK_PARTLY` (P10) | **on** | yes | nightmarecatt e3b717c7 | +0.20 +- 1.09, +0.72 +- 0.99 |
 | `VICTORY_STALE_FOOTPRINT` (P12) | **on** | | nightmarecatt e308469a | picture fix |
@@ -390,6 +390,22 @@ The same PC and method as section 14 (900 s runs). Switches marked "umbrella" ar
 
 CPU-WORK-2's 16 switches for the title's threads (four a run): none helped; `GUARD_OPEN_KB` +3.47 +- 1.48;
 `MAP_SAME_SKIP` acts on nothing here (no view kept). `RELEASE_BESIDE` +0.74, `FENCE_WAIT_EXACT` +0.29.
+
+## 16. The sweep's part 2 (2026-11-30)
+
+| Switch | Default | A/B | Measured here (ms of frame, 900 s runs) |
+|---|---|---|---|
+| `VICTORY_DIRECT_MEMO` | **on** | yes | -0.80/-1.11, +0.14/-1.76, -0.56/-2.45 (hitches out / all phases); CPU -22, -27 |
+| `VICTORY_XMA_VOICE_BITS` | off | yes, umbrella | -2.24/-1.74 (as a slow bit), then -0.02/-0.50 |
+| `VICTORY_WRITTEN_UNGUARDED` | off | yes, umbrella | +0.01/-0.35 |
+| `VICTORY_UNDER_PARTS` | off | yes, umbrella | +0.58/+0.02 |
+| `VICTORY_PLACED_SNAPSHOT` with `VICTORY_PLACED_ORDER` | off | yes | -0.35/-1.70, -0.39/-1.01; order -0.59/-0.63, -1.06/-0.13 |
+| `VICTORY_SWEEP_LOW` (seven items) | off | yes | -1.38/-2.35, -1.11/-0.71 |
+| `VICTORY_FILE_BUFFERED=1` | **launcher** (`4942c44`) | no (at open) | launch A/B, three pairs each: world -7.9 s (-10.7 to -5.0) with the two below; alone 43-45 s against 51-67 s; fps 0.0 |
+| `VICTORY_LAND_THREADS=6`, `VICTORY_UNDER_THREADS=8` | counted, 6 | no | nothing beyond `FILE_BUFFERED` |
+| `VICTORY_CARD_STEPS=1` | launcher 2 | no | +0.4 fps (-2.0 to 2.8): no difference |
+| Part 2 as a whole (`7ce7137` against `003098b`) | | | median -1.4 fps (-4.7 to 1.9), lowest 5 % +0.7 (0.4 to 1.0), p95 -3.8 ms |
+| Picture and correctness fixes (see CHANGES.md) | on | | |
 
 ## Not done, or partial
 

@@ -8,6 +8,55 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## Performance sweep, part 2: the second list (2026-11-30)
+
+The second scored list (Broadside-RT, RAZDA4A XEN, TaynanGT, ViceTux, upstream picture fixes;
+[docs/PERF-SWEEP-PLAN.md](docs/PERF-SWEEP-PLAN.md) section 6). It was ported by four workers in parallel worktrees and
+merged as groups A to D (`fa07285`, `806e505`, `0a69d91`, `62d3745`). The PC and method are as in the first list.
+
+Part 2 as a whole against the end of the first list (`scripts/ab.ps1`, `7ce7137` against `003098b`, three 300 s
+pairs): median fps -1.4 (-4.7 to 1.9: no clear difference), lowest 5 % +0.7 fps (0.4 to 1.0), p95 frame -3.8 ms;
+no warning in one build only, and the frames at matching times show the same picture.
+
+**On by default**
+
+| Commit | Change | Measured here / why |
+|---|---|---|
+| `003098b` | `VICTORY_DIRECT_MEMO` (#22): direct table entries left as the list had them while nothing they depend on changed (RAZDA4A-XEN PR #10, 6d62e1f5) | -1.11, -1.76, -2.45 ms of frame (all phases), CPU -22 and -27 ms a frame |
+| `b2f3634` | Reflections, P1 + P2: rays that find nothing take the light estimate along the reflected direction, not the sky. Fixes glass, the phone, eyes and floors mirroring the sky indoors (upstream 2db59d48, 9f6fb779, 88e34a4c, a45bea7d). `VICTORY_AMBIENT_SPECULAR` (set by the launcher), `_ALPHA` on, `_BOUND` (P17) off | Picture fix |
+| `3b765ab`, `f164b44` | Dark rooms, P9: a floor under the light estimate (`VICTORY_AMBIENT_FLOOR`, 0.1, ViceTux 4e724959's launcher value) and a mean that settles by the clock (`VICTORY_AMBIENT_SETTLE=4000,0`, TaynanGT) | Picture fix; 0.1, not the research's 0.35, until judged by eye |
+| `841d395` | P5 `VICTORY_AHEAD_REQUEUE`: failed or empty uploads ahead are made due again, not left grey (RAZDA4A 75333d7b's queue part) | Fault path only |
+| `72c44eb` | P6: the console's formats 189 and 190 laid out (191 not: its size cannot be justified) | |
+| `25d554b` | P14 `VICTORY_TILED_CLAMP_KEPT`: `ResourceMinLODClamp` kept when a tiled view's first level moves (RAZDA4A 25476f32) | Exact by the D3D12 spec |
+| `d7ab815` | P15 `VICTORY_SRGB_CAST`: an sRGB or linear view keeps its format where the card casts fully typed (TaynanGT, Marvisak #331) | |
+| `88b6be3` | #17 `VICTORY_PLACED_CANONICAL`: view words 12-15 left out of placed views' shapes (RAZDA4A 5e19c4a3) | Exact (the host reads none of them) |
+| `332b07c`, `a6d250e` | P16: `v_fmac_f32`'s accumulator modifiers; wave64 `ds_bpermute_b32` within each half (TaynanGT) | Correctness |
+| `234d31f` | P10 `VICTORY_WATER_TILE_SLOTS`: the water light's tile lists one slot a lane on 32-lane hosts (TaynanGT) | Dark blocks on water |
+| `eac4fcd` | P3 `VICTORY_LDS_LOOP_ATOMICS`: looped LDS atomics get a fence, not a meeting (upstream 64d4931b, foxhound 9f8838b) | White boxes after cuts |
+| `18c32fd` | R3 `VICTORY_PLACE_TAKEN`: a placed page keeps the stamp it was taken with (Broadside) | A real bug; the builder only |
+| `b82d52b` | P7: freed physical page numbers given again past the title's 21 bits (RAZDA4A 06c48b53) | Long sessions |
+| `460cfac` | #29 `VICTORY_DSTORAGE_STAGING_ALL`: the staging cap counts zlib output and bounce buffers (RAZDA4A PR #33) | Correctness |
+| `80d3330` | #28: XMA's eight-byte peeks | Tested equal |
+
+**In, off:**
+- Under the umbrella `VICTORY_SWEEP_LOW`: `VICTORY_WRITTEN_UNGUARDED` (#32), `VICTORY_UNDER_PARTS` (#19) and
+  `VICTORY_XMA_VOICE_BITS` (#28). With the first list's three, the umbrella measured about -1.4 +- 0.7 ms of frame;
+  split, only `DIRECT_MEMO` held.
+- `VICTORY_MEMORY_LAND_SENT` (R2).
+
+**Settings:**
+- `VICTORY_FILE_BUFFERED=1` (the first list's #941) is set by the launcher (`4942c44`): the world comes up at 43-45 s
+  instead of 51-67 s, fps unchanged. `VICTORY_LAND_THREADS=6` and `VICTORY_UNDER_THREADS=8` with it added nothing.
+- `VICTORY_CARD_STEPS=1` (#2) against the launcher's 2: +0.4 fps (-2.0 to 2.8), no difference; the launcher keeps 2.
+- `VICTORY_PLACED_SNAPSHOT` (#3): -0.35/-1.70 and -0.39/-1.01 ms. Left off; check the picture first.
+- `VICTORY_PLACED_ORDER`: -0.59, -1.06 ms. Left off.
+
+**Not taken or do not apply:** see the plan. Upload heaps (#15, #25) are missing on Windows 10 19044; #1 has no pool
+here; the memory-by-address items serve the builder only.
+
+**Decisions for the user:** HDR output (P18), DLSS Ray Reconstruction (P11), a per-pixel miss stand-in (P8, new
+work), and Broadside's native ray tracing against the nightmarecatt route already in (R1).
+
 ## Performance sweep, batches 2 to 5: the rest of the first list (2026-11-30)
 
 The rest of the first scored list ([docs/PERF-SWEEP-PLAN.md](docs/PERF-SWEEP-PLAN.md) sections 4 and "Batch 5"). RTX
