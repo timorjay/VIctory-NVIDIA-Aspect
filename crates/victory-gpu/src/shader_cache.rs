@@ -143,6 +143,9 @@ fn build() -> [u8; 32] {
             // TaynanGT (fxceless cd935520): the water light's tile lists,
             // one slot a lane, on 32-lane hosts.
             "VICTORY_WATER_TILE_SLOTS",
+            // foxhound 85b56b99 (part 4's P2): the water's tiled light.
+            "VICTORY_WATER_ALL_WRITE",
+            "VICTORY_WATER_LOCAL_PLAIN",
             // trustno1-coder/VIctory-NVIDIA 64d4931b (foxhound 9f8838b): LDS atomics in loops
             // get a fence, not a meeting of the host waves.
             "VICTORY_LDS_LOOP_ATOMICS",

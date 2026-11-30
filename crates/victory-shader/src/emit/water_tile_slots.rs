@@ -58,6 +58,12 @@ const BACK: Append = Append {
     kept: &[0x740..0x748, 0x74c..0x754, 0x75c..0x760, 0x770..0x774],
 };
 
+/// The class test at 0x6a0, `v_cmpx_eq_u32 exec, 0, v10` (the lanes whose tile has no lamp
+/// take the front list), and what [`local_plain`] makes it, `v_cmpx_eq_u32 exec, v10, v10`.
+const CLASS: usize = 0x6a0;
+const CLASS_WAS: u32 = 0x7DA4_1480;
+const CLASS_ALL: u32 = 0x7DA4_150A;
+
 /// `VICTORY_WATER_TILE_SLOTS`: on unless `=0`.
 pub(super) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -75,13 +81,43 @@ fn known(native: &NativeProgram) -> bool {
     native.stage == HwStage::Cs && native.wave64 && native.code.len() == BYTES && fnv(&native.code) == CODE
 }
 
-/// Rewrites the two appends of the known program; any other program is left as it is.
-/// Returns whether it changed the program.
+/// `VICTORY_WATER_LOCAL_PLAIN=1`: the tiles with lamps go to the front list too, lit by
+/// `_Tiled` as any other water tile, without the lamps' glow in the water's volume (a small
+/// difference from the console). For a host where `_Tiled_LocalLights`, which lights the back
+/// list, does not end: its lanes loop until the translation's round limit stops the program,
+/// so those tiles keep no light and the one dispatch costs 8.5 ms of the card (foxhound's boat
+/// scene on an RTX 4070 SUPER; replayed, the dark block gone, 55.6 -> 45.9 ms of card time a
+/// frame). Off by default here until that program is seen looping on this translation.
+/// From readmet3xt-lab/foxhound 85b56b99 (part 4's P2).
+fn local_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATER_LOCAL_PLAIN").is_some_and(|v| v == "1"))
+}
+
+/// Rewrites the known program as its switches ask ([`on`]: the two appends; [`local_plain`]:
+/// the class test, so every tile takes the front list and the back list's append runs for no
+/// lane); any other program is left as it is. Returns whether it changed the program.
 pub(super) fn rewrite(native: &mut NativeProgram) -> bool {
     if !known(native) {
         return false;
     }
-    appends_one_a_lane(&mut native.code);
+    let mut changed = false;
+    if on() {
+        appends_one_a_lane(&mut native.code);
+        changed = true;
+    }
+    if local_plain() {
+        changed |= class_all(&mut native.code);
+    }
+    changed
+}
+
+/// The class test made true for every lane, if it holds the word expected there.
+fn class_all(code: &mut [u8]) -> bool {
+    if code.get(CLASS..CLASS + 4) != Some(&CLASS_WAS.to_le_bytes()[..]) {
+        return false;
+    }
+    code[CLASS..CLASS + 4].copy_from_slice(&CLASS_ALL.to_le_bytes());
     true
 }
 
@@ -169,5 +205,20 @@ mod tests {
         assert_eq!(&code[..0x6a8], &before[..0x6a8]);
         assert_eq!(&code[0x704..0x70c], &before[0x704..0x70c]);
         assert_eq!(&code[0x774..], &before[0x774..]);
+    }
+
+    /// The class test becomes true for every lane (both compares on v10) only where it holds
+    /// the word as built.
+    #[test]
+    fn the_class_test_takes_every_lane_only_as_built() {
+        let mut code = vec![0u8; BYTES];
+        code[CLASS..CLASS + 4].copy_from_slice(&CLASS_WAS.to_le_bytes());
+        assert!(class_all(&mut code));
+        assert_eq!(code[CLASS..CLASS + 4], CLASS_ALL.to_le_bytes());
+        assert!(!class_all(&mut code), "not twice");
+        // VOPC: src0 in the low nine bits (0x80 the constant 0, 0x10a v10), vsrc1 above.
+        assert_eq!(CLASS_WAS & 0x1ff, 0x80);
+        assert_eq!(CLASS_ALL & 0x1ff, 0x10a);
+        assert_eq!(CLASS_WAS >> 9, CLASS_ALL >> 9);
     }
 }

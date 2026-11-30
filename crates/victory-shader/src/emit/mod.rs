@@ -114,6 +114,7 @@ mod waterfall_tests;
 mod wave64_tests;
 mod wave;
 mod water_tile_slots;
+mod water_light_writers;
 // stellarr-studio/kelvaroq patch 0052 (VICTORY_WAVE64_PAIRED).
 #[cfg(test)]
 mod paired_tests;
@@ -606,15 +607,20 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 /// The program of container `c` as this host runs it: the console program, but for the
-/// one known wave64 program whose tile lists a host of 32-lane waves fills with each lane
-/// taking its own slot (`water_tile_slots`, `VICTORY_WATER_TILE_SLOTS`, on by default).
+/// known wave64 water programs on a host of 32-lane waves: the tile lists filled with each
+/// lane taking its own slot (`water_tile_slots`, `VICTORY_WATER_TILE_SLOTS`, on by default;
+/// `VICTORY_WATER_LOCAL_PLAIN`, off), and the tiled light's column stored by every lane
+/// (`water_light_writers`, `VICTORY_WATER_ALL_WRITE`, on by default).
 /// Returns whether it changed `native`. Translation at run time and `victory shaders` both
 /// take programs through it.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
-        && water_tile_slots::rewrite(native)
+    if lower::host_max_wave() != 32 {
+        return false;
+    }
+    if c.digest == water_tile_slots::CONTAINER {
+        return water_tile_slots::rewrite(native);
+    }
+    water_light_writers::rewrite(&c.digest, native)
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
