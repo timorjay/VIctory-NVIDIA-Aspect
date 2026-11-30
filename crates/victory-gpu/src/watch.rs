@@ -409,6 +409,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         tally(14, 1);
         return None;
     }
+    // Refused to this thread lately, and nothing given over it since
+    // (`VICTORY_REFUSED_KEEP`).
+    if refused::stands(first, last) {
+        return None;
+    }
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
@@ -445,6 +450,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             }
         }
         if failed {
+            refused::refused(first, last);
             return None;
         }
         if let Some(stamp) = stamp {
@@ -474,6 +480,14 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 }
 
 mod hot;
+
+mod refused;
+
+/// For the frame line: [`refused`]'s counts.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn refused_line(frames: f64) {
+    refused::line(frames);
+}
 
 const _: () = assert!(hot::PIECE == EARLY_PIECE);
 
@@ -3665,6 +3679,8 @@ fn forget_placeholders(list: &mut BTreeMap<usize, usize>, at: usize, len: usize)
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    // Refusals of ranges it lies over are asked again (`VICTORY_REFUSED_KEEP`).
+    refused::given(at, len);
     if len != 0 && PLACEHOLDERS.read().unwrap_or_else(|e| e.into_inner()).range(..at.saturating_add(len)).next_back().is_some_and(|(_, &e)| e > at) {
         forget_placeholders(&mut PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner()), at, len);
     }
