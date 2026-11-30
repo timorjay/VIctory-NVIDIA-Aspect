@@ -40,6 +40,8 @@ pub fn take_slow_translations() -> Vec<(String, f64, u32)> {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    // The index of precompiled programs beside it (device method 0x218).
+    crate::pipeline::precompiled::use_precompiled(dir.with_file_name("precompiled"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -235,6 +237,9 @@ pub(crate) fn translation() -> [u8; 32] {
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    // Its compute programs go into the index of device method 0x218's
+    // pipelines too (`crate::pipeline::precompiled`), translated or not.
+    crate::pipeline::precompiled::record(container);
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
     host_shader(container)?;
