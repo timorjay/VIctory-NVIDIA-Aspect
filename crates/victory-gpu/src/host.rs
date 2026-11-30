@@ -5670,6 +5670,15 @@ impl Host {
         }
         // The lists recorded by the send thread (`card_rec`), or here.
         let handed = card_rec::handed(self);
+        // (`VICTORY_SEND_TAKE_BESIDE`: the CPU's copies of the take are waited
+        // for before the list is closed; a list the send thread records is
+        // closed after this submission is gone, when a later one may write the
+        // CPU sides again: waited for here then.)
+        if let Some(own) = &own
+            && handed.is_some()
+        {
+            own.settle();
+        }
         let synced: Vec<Arc<crate::shadow::Shadow>> = dirty.iter().map(|(shadow, _)| shadow.clone()).collect();
         let mut sends = None;
         let mut sends_later = None;
