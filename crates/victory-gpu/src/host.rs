@@ -5015,9 +5015,13 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 /// `CbvOffCard`).
 ///
 /// Ported from trustno1-coder/VIctory-NVIDIA#1848 (101Leafy, 311cbba7,
-/// GPL-3.0), which gave no numbers of its own.
+/// GPL-3.0), which gave no numbers of its own. Measured here (RTX 5070,
+/// Series S 1080p, 900 s in-run A/B with three other switches): frame
+/// +4.70 +- 2.07 ms (or +7.28 +- 1.43 with every phase), preparing shorter:
+/// the shared fills taken off the card cost the frame more than they save.
+/// So it is not in `VICTORY_SWEEP_LOW`, only on when asked for itself.
 fn cbv_once() -> bool {
-    crate::asked!("VICTORY_CBV_ONCE") || crate::switch::sweep_low()
+    crate::asked!("VICTORY_CBV_ONCE")
 }
 
 /// See [`HostList::defer_gpu_write`].
