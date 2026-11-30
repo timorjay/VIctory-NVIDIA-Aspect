@@ -130,7 +130,7 @@ if (kind <= 1) {
     uint was;
     budget.InterlockedMax(4, g.x, was);
     budget.InterlockedAdd(8, min(g.x, 1u << 24), was);
-    g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+    g = uint3(min(g.x, 65535u), max(min(g.yz, 1u), min(g.x, 1u).xx));
     cost = g.x * g.y * g.z * 128u;
     groups = g;
 }
