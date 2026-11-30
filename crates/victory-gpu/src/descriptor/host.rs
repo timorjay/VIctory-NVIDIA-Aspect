@@ -1908,6 +1908,12 @@ fn raw_twins() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEWS").is_none_or(|v| v != "0"))
 }
 
+/// Whether view heaps hold raw twins on this host ([`probe_view_limit`]:
+/// [`raw_twins`] asked and a heap of 2^22 views made). Off on NVIDIA, whose
+/// heaps hold 2^20: no shader reads a twin then, and lists' views make none
+/// ([`HostHeap::make_listed`]).
+static TWINS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -1942,6 +1948,7 @@ pub(crate) fn probe_view_limit() {
         if twins {
             victory_shader::emit::set_raw_views(RAW_TWINS);
         }
+        TWINS_ON.store(twins, std::sync::atomic::Ordering::Relaxed);
         // (The twins lie past the null slot.)
         let views = if twins {
             RAW_TWINS
@@ -3669,8 +3676,10 @@ impl HostHeap {
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
                 }
-                let twin = twinned(&view);
-                let (kept, _copied) = make_stamped(&view, words, views.slot(at), views.slot(at + 1))?;
+                // (No twin where heaps hold none: it was made for every
+                // buffer view and never read, part 3's #6.)
+                let twin = twinned(&view) && TWINS_ON.load(std::sync::atomic::Ordering::Relaxed);
+                let (kept, _copied) = make_stamped(&view, words, views.slot(at), twin.then(|| views.slot(at + 1)))?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -8079,7 +8088,12 @@ fn copy_one(to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) 
 /// [`ListViews`]); with [`view_stamps`], copied from the view this thread
 /// kept of the record while its stamp holds, else made and kept. Whether it
 /// was copied so.
-fn make_stamped(view: &View, words: [u32; 3], at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, bool)> {
+fn make_stamped(
+    view: &View,
+    words: [u32; 3],
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, bool)> {
     if !view_stamps() {
         // Switched off: what was kept goes.
         STAMPED_VIEWS.with(|cell| {
@@ -8087,7 +8101,7 @@ fn make_stamped(view: &View, words: [u32; 3], at: D3D12_CPU_DESCRIPTOR_HANDLE, t
                 cell.borrow_mut().take();
             }
         });
-        return make_twinned(view, at, Some(twin)).map(|kept| (kept, false));
+        return make_twinned(view, at, twin).map(|kept| (kept, false));
     }
     STAMPED_VIEWS.with(|cell| {
         let mut cell = cell.borrow_mut();
@@ -8095,7 +8109,7 @@ fn make_stamped(view: &View, words: [u32; 3], at: D3D12_CPU_DESCRIPTOR_HANDLE, t
             *cell = StampedViews::new();
         }
         let Some(views) = cell.as_mut() else {
-            return make_twinned(view, at, Some(twin)).map(|kept| (kept, false));
+            return make_twinned(view, at, twin).map(|kept| (kept, false));
         };
         #[cfg(feature = "diagnostics")]
         let had = views.cache.len() as i64;
@@ -8109,7 +8123,7 @@ fn make_stamped(view: &View, words: [u32; 3], at: D3D12_CPU_DESCRIPTOR_HANDLE, t
         STAMPED[stamped::counted(looked.as_ref().map(|_| ()).map_err(|&m| m), held)].add(1);
         if let Ok((place, twinned, kept)) = looked {
             copy_one(at, views.slot(2 * place));
-            if twinned {
+            if twinned && let Some(twin) = twin {
                 copy_one(twin, views.slot(2 * place + 1));
             }
             #[cfg(feature = "diagnostics")]
@@ -8119,18 +8133,18 @@ fn make_stamped(view: &View, words: [u32; 3], at: D3D12_CPU_DESCRIPTOR_HANDLE, t
         MADE_ON.set(None);
         NOT_EXACT.set(false);
         let before = stamp_before(view);
-        let kept = make_twinned(view, at, Some(twin));
+        let kept = make_twinned(view, at, twin);
         let stamp = match before {
             Some(Stamp::Buffer { moved, .. }) => MADE_ON.take().map(|(found, home)| Stamp::Buffer { moved, found, home }),
             other => other,
         };
         let stamp = stamp.filter(|_| !NOT_EXACT.get());
         if let Some(made) = &kept {
-            let twinned = twinned(view);
+            let twinned = twinned(view) && twin.is_some();
             let place = stamp.map(|stamp| views.cache.store(words, stamp, (twinned, made.clone()), frame));
             if let Some(Some(place)) = place {
                 copy_one(views.slot(2 * place), at);
-                if twinned {
+                if twinned && let Some(twin) = twin {
                     copy_one(views.slot(2 * place + 1), twin);
                 }
             }
