@@ -484,6 +484,42 @@ object), pipeline refusals 14 -> 9 (P5's emitters).
 | 13 | First-time pipeline hitches: the pre-pass over scenes not yet seen (`VICTORY_PIPELINE_BOOK` in play) | hitches |
 | 14 | PGO; the rewrite-branch candidates; system settings (VBS, HAGS, SMT, PCIe x8) | last |
 
+## 12. The whole list, as of 2026-12-01 (supersedes section 11's order)
+
+Status words: **built** (merged on `main`, off unless said), **measuring**, **branch** (an agent's branch, not merged),
+**queued** (a run is written for it), **to do**. Nothing is dropped unless proven to cost picture or performance; items
+that need the player at the PC are last.
+
+**Done since section 11** (pushed to `efc7255` unless said): `GPU_READ_ONLY_NO_BACK` on (+1.2 fps); `CARD_TOUCHED_LIST`
+on (-1.23 ms); `COPY_SCOPED` on (-0.51 ms); `WATCH_RESERVATION` on; mimalloc in the launcher; `GUARDED_DESCRIPTORS`
+(black glass); `ds_sub` (rain particles); `NAN_SCRUB=3` (black sun); `WAVE64_PAIRED=1` (refused pipelines 7 -> 1, +1.1
+fps); `AMBIENT_ALPHA=4`; `PAINTED_EVERY`; `TEXTURE_TURN_MAX=64`; the overlay in every test run; the window title.
+Measured and left off: `ONE_JOIN` (+1.09 ms), `HEAP_SYNC_FIRST`, `WATCH_HOT`, `LATE_WAIT_LISTS=512` (-0.3 fps, n.s.),
+`ROOM_REAL`/`ROOM_BY_BLOCKS`/`AMBIENT_TYPICAL_BOUND`/`WAITING_AGAIN` (no frame cost; they wait for a picture check).
+**Thin lists parked** (1 Dec): at the heap's most dynamic slots (499,999, the launcher's default) 600-1,100 tables a
+frame still refused, the picture washed white with white blocks, +1.0 fps n.s.
+
+**Order from here:**
+
+| # | Item | Status |
+|---|---|---|
+| 1 | Constant-buffer tables kept in place (`VICTORY_CBV_IN_PLACE`): 34,000 of 51,000 tables a frame are made afresh only for a constant buffer view (256-byte rule; 91 % of them 16-aligned), `State::tables` 37 % of the recording threads | branch `bindless-cbv` |
+| 2 | In-run groups of the 23 ports merged 1 Dec (coherence: `REFUSED_KEEP`, `TAKE_LEAN`, `COPY_RUNS_WIDE`, `TEXTURE_ASK_SCRATCH`, `KEEP_BY_LIST`, `LIST_BLOCKS`; submit: `ASK_FIRST`, `ASK_HIGHEST`, `PRELUDE_OFF_LINE`, `ONE_WALK`, `LIST_FRONTS`; misc: `SETTLE_UNLOCKED`, `LAND_WAIT_SPIN`, `SHAPE_NUMBERS`, `SEND_TAKE_BESIDE`, `DEAD_COPIES`, `CLAMP_NO_UAV`, `TEXTURE_START_HOT`; send line: `SUBMIT_SPLIT`, `OFF_LINE`, `PRESENT_OFF_LINE` with `SEND_THREAD`) | measuring (chain 15) |
+| 3 | Launch A/Bs: `HEAP_HOOKS` (smoke 24.5 fps, 350 ms CPU), `GUARD_REST=500`, `HASH_WIDE`, `JOIN_PARTS` 4 vs 8, `SUBMIT_FRAMES` 3 | queued |
+| 4 | Part 5's ports: precompiled compute pipelines (device slot 0x218, 13 calls a 90 s run), `LOCK_SPREAD`, `TABLED_BITS`, `RELAY_EACH`; the RT-off program list check | branch `port-part5` |
+| 5 | The submitting thread's helper join: 17 % of it waits in `refresh_front` (host.rs:7136) for the copies' helpers | to do |
+| 6 | Wall items: the heap mirror's `SyncedHeaps` wait (4.8 %; `HEAP_HOOKS` and `SUBMIT_SPLIT` aim at it), `safe_copy`, M2 | to do |
+| 7 | D1, D3, T5 (resets off the recording threads), #16, T4, T6, M4-M6, D2 (one view cache across frames and threads), D4; A4 (`PLACED_CACHE` misses, `PLACED_SHARDS`), A5 | to do |
+| 8 | Memory: `DEAD_COPIES` measured (in #2); the placed-texture records never freed (2-5 MB/min); write-combined buffers committed but barely used | built / to do |
+| 9 | Ghosting: `PAIRED_FOR` with another fork's four temporal resolves (0ffd3b911e35e7d0, 71883e40620a567a, 3c9d23fa83d63d43, 4031c6c05fa7ec48) | queued |
+| 10 | Hitches: the pipeline book in play, then `victory warm`; the 10 s pipeline wait | to do |
+| 11 | VRAM: `ROOM_REAL`/`ROOM_BY_BLOCKS` in a heavy scene; `SMALL_WHEN_FULL`; repo-watch items XMem one view per page (Marvisak #2425), VIctory-Lite merge stripes | to do |
+| 12 | Bindless beyond constant buffers (D5: shaders read one persistent heap), if #1 pays | to do |
+| 13 | PGO; the rewrite-branch candidates | later |
+| 14 | Docs (CHANGES, settings, cpu-switches) for everything merged 1 Dec; push what is measured | with each batch |
+| 15 | System settings: VBS, HAGS, SMT, PCIe x8 | after the code list |
+| 16 | **The player's checks**: indoor reflections (`AMBIENT_REFLECT` vs `REFLECT_MOST`); blinkers with `WAITING_AGAIN`, `LAZY_TEXTURES=0`; hair edges with `EARLY_DEPTH`; the phone call's voice and audio by ear; `AMBIENT_ALPHA=4` indoors; the overlay at 50 %; the black-glass fix in play; flicker with `AMBIENT_TYPICAL_BOUND` | last |
+
 ## 5. Log
 
 | Date | What happened |
@@ -520,3 +556,4 @@ object), pipeline refusals 14 -> 9 (P5's emitters).
 | 2026-11-30 | Merged main (translator fixes on) against `0ea02f6`: +0.1 fps (-0.3 to 0.5), captures alike. In-run: `GPU_READ_ONLY_NO_BACK` -1.50 +- 0.54 ms (to a launch A/B), `NULL_COPY` -0.50 +- 0.55 (noise, off), `BATCH_SPARES` +0.85 +- 0.55 (worse, off). Built and committed: the test runtime (`79db605`, gpu 624/0, shader 322/0), the fingerprint (`60a5228`), part 4's P1-P5 and #3, part 3's P5 (`PAIRED_FOR`), P11, P12, Leila's L4 and legacy multiply-add. Found: 14 compute pipelines refused by the driver every run since 27 Nov (64-lane waves kept), among them both water light programs |
 | 2026-11-30 | Part 4's addendum triaged (10.1): A1 `INDEX_HEAP_SPANS` to port next, A2 confirms #3 (in-run next), A3 `COPY_SCOPED` after A1, A4 after a `PLACED_CACHE` miss count. P1 against the build before it: -0.1 fps (-0.5 to 0.2), no warning of one build only |
 | 2026-11-30 | Played session from a new game (section 11): 33 ms a frame + 3.7 us a draw; the wall is the submitting thread inside `queue::execute`; video memory near full. Order revised (section 11); mimalloc on (`1a60ceb`); A1 merged; `card_dirty` walks only touched copies (`bdfc82b`); `GPU_READ_ONLY_NO_BACK` on (+1.2 fps, `60e6bb2`). Caches cleaned (163 GB) |
+| 2026-12-01 | Section 12: the whole list. Thin lists parked (picture, n.s.); constant-buffer tables in place next (34,000 of 51,000 tables a frame made afresh for a CBV). 23 ports merged and built, smoke runs clean; tested commits pushed to `efc7255` |
