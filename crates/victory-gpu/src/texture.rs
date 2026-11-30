@@ -65,6 +65,11 @@ pub(crate) struct Staging {
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
     holds: Arc<crate::resource::Holds>,
+    /// A placed 2D texture of several levels whose views follow the levels
+    /// mapped (`crate::resource::show_mapped`), and the first level found
+    /// all mapped at the last detiling (`u32::MAX`: none, or not asked).
+    follow_mapped_mips: bool,
+    mapped_mip: std::sync::atomic::AtomicU32,
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
@@ -1794,14 +1799,42 @@ impl Staging {
     }
 
     /// The host copy holds what the staging buffer was filled from
-    /// ([`unchanged`]).
+    /// ([`unchanged`]); with `VICTORY_SHOW_MAPPED`, from which level on it
+    /// holds the title's bytes ([`mapped_mip_next`]).
     fn note_held(&self) {
         let hash = {
             let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             // ([`skip_hash`]: detiled since, from bytes not hashed.)
             if last.unhashed { None } else { last.hash }
         };
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        *self.holds.content.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        // `VICTORY_SHOW_MAPPED`: the first level this upload found mapped;
+        // once it has run, the texture's views start there.
+        let mip = self.mapped_mip.load(std::sync::atomic::Ordering::Relaxed);
+        if !self.follow_mapped_mips || mip == u32::MAX {
+            return;
+        }
+        let changed = self.holds.submitted_mip.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |previous| mapped_mip_next(previous, mip, self.first),
+        );
+        if changed.is_ok() {
+            crate::descriptor::host::mapped_mip_uploaded(self.memory as u64, self.holds.clone(), mip);
+        }
+    }
+
+    /// With `follow_mapped_mips`: notes the first level (from `first` on,
+    /// to the tail) all of whose memory and the smaller levels' is mapped
+    /// now, for [`Staging::note_held`] (`u32::MAX`: none). Asked by level: a
+    /// count of mapped bytes over the whole span can count pages past a hole.
+    fn note_mapped_mip(&self) {
+        if !self.follow_mapped_mips {
+            return;
+        }
+        let last = self.layout.first_tail_mip.max(self.first).min(self.mips - 1);
+        let first = (self.first..=last).find(|&mip| committed(self.memory, self.layout.bytes_from(mip) as usize));
+        self.mapped_mip.store(first.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Leave to read the first `size` bytes of the texture's memory in
@@ -2336,6 +2369,7 @@ impl Staging {
         self.fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         self.detiled_at.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
+        self.note_mapped_mip();
         if let Some(card) = &self.card {
             // SAFETY: the staging memory's mapping, of `card.raw` bytes,
             // written only here, under `last`'s lock.
@@ -2634,7 +2668,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+    let Some((from, held)) = *copy.holds.content.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
@@ -2925,6 +2959,19 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
+/// With `VICTORY_SHOW_MAPPED`: the first level the views of a texture start
+/// at after an upload from level `first` that found level `mip` on mapped,
+/// when the last upload said `previous`; `None`: as it is. An upload of the
+/// less detailed levels alone (all of them there) cannot uncover a more
+/// detailed one shown already; a partial one can still raise the level
+/// (nightmarecatt/VIctory-NVIDIA 4a029b0b).
+fn mapped_mip_next(previous: u32, mip: u32, first: u32) -> Option<u32> {
+    if mip == first && first > previous {
+        return None;
+    }
+    (mip != previous).then_some(mip)
+}
+
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
@@ -3027,6 +3074,15 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let staged = card.as_ref().map_or(total, |card| card.raw);
     let room = StagingMemory::new(staged, wb_staging())?;
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
+    // Views that follow the levels mapped (`VICTORY_SHOW_MAPPED`): of a
+    // placed 2D texture of one layer and several levels the title fills.
+    let follow_mapped_mips = crate::resource::show_mapped()
+        && !on_demand
+        && crate::resource::placed_filled(resource)
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count == 1
+        && layout.slices == 1
+        && mips > 1;
     let s = Arc::new(Staging {
         room: Mutex::new(Some(Arc::new(room))),
         #[cfg(feature = "diagnostics")]
@@ -3041,6 +3097,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         read,
         serial: copy.serial,
         holds: copy.holds.clone(),
+        follow_mapped_mips,
+        mapped_mip: std::sync::atomic::AtomicU32::new(u32::MAX),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: staged,
         memory,
@@ -3161,6 +3219,29 @@ mod partial_tests {
         let reads = page_reads(&pages, 2 * PAGE + 100, 8 * PAGE, 0x1000);
         let (p, r) = (PAGE, 0x1000);
         assert_eq!(reads, [(p - 100 - r, 2 * p - 100 + r), (2 * p - 100 + r, 3 * p - 100 + r), (7 * p - 100 - r, 8 * p)]);
+    }
+}
+
+#[cfg(test)]
+mod mapped_mip_tests {
+    use super::mapped_mip_next;
+
+    /// `VICTORY_SHOW_MAPPED` (nightmarecatt/VIctory-NVIDIA 4a029b0b): the
+    /// level views start at moves with what each upload found mapped.
+    #[test]
+    fn views_follow_the_levels_an_upload_found_mapped() {
+        // All mapped from the start: views as the title's (nothing to say).
+        assert_eq!(mapped_mip_next(0, 0, 0), None);
+        // Levels 0 to 4 unmapped: from 5 on.
+        assert_eq!(mapped_mip_next(0, 5, 0), Some(5));
+        // More arrives: from 3, then all of it.
+        assert_eq!(mapped_mip_next(5, 3, 0), Some(3));
+        assert_eq!(mapped_mip_next(3, 0, 0), Some(0));
+        // An upload of levels 2 on alone, all there, uncovers nothing below.
+        assert_eq!(mapped_mip_next(0, 2, 2), None);
+        // But one of them in part raises the level.
+        assert_eq!(mapped_mip_next(0, 4, 2), Some(4));
+        assert_eq!(mapped_mip_next(4, 4, 2), None, "the same again");
     }
 }
 

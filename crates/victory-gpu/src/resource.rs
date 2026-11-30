@@ -1184,10 +1184,42 @@ pub(crate) struct HostTexture {
     flags: u32,
 }
 
-/// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// What a host copy was filled with last, shared by its staging buffers.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+#[derive(Default)]
+pub(crate) struct Holds {
+    /// The first level of it and the hash of the title memory it was read
+    /// from.
+    pub(crate) content: std::sync::Mutex<Option<(u32, crate::texture::Digest)>>,
+    /// With [`show_mapped`]: the first level all of whose memory was mapped
+    /// at the latest upload submitted (the title's level; 0: none said).
+    pub(crate) submitted_mip: std::sync::atomic::AtomicU32,
+    /// And at the latest one that has run: the level its views start at
+    /// at least (`descriptor::host` `make_twinned`).
+    pub(crate) visible_mip: std::sync::atomic::AtomicU32,
+}
+
+/// Whether views of a texture the title places and fills start at the
+/// first level whose memory was all mapped when its upload ran
+/// (`VICTORY_SHOW_MAPPED=1`; off by default, as in the source). The title
+/// streams a texture's larger levels out by unmapping them and keeps its
+/// view starting at level 0: a level without memory uploads zeros, a black
+/// object. Each upload notes the first level it found mapped (`texture.rs`
+/// `Staging::note_held`); once it has run, the slots that show the texture
+/// are made again from that level, and from larger ones as they arrive and
+/// are uploaded. Ported from nightmarecatt/VIctory-NVIDIA 2b78e81d and
+/// 4a029b0b (a fork of trustno1-coder/VIctory-NVIDIA).
+#[cfg(windows)]
+pub(crate) fn show_mapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SHOW_MAPPED").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_SHOW_MAPPED: views of streamed textures start at their first level with memory");
+        }
+        on
+    })
+}
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1234,6 +1266,19 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// For want of the card's room its host copy is made from this level on
+    /// ([`make_small`], [`shrink`]; 0: none): the texture shows its small
+    /// levels, not a stand-in or another texture, until [`grow_small`] lets
+    /// it have the levels its views ask for.
+    small: std::sync::atomic::AtomicU32,
+    /// Made small by [`shrink`] (not for want of room when it was new): it
+    /// grows only once read again ([`wake_small`]).
+    shrunk: std::sync::atomic::AtomicBool,
+    /// Read again since: in [`WOKEN`], due to grow first.
+    woken: std::sync::atomic::AtomicBool,
+    /// Not shrunk again before this (`crate::host::now_ms`): it grew back
+    /// lately.
+    keep_until: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1368,6 +1413,15 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
+    // A copy made small (for want of room, or shrunk) keeps its small levels
+    // until `grow_small` lets it have more: replaced here, it was made small
+    // again at once, and again at the next view of it, each old copy held for
+    // a second before it went (cxchhh runs lt1 and lt2: 18 GB of
+    // the card's 11 in use within a minute).
+    if r.host.small.load(Relaxed) != 0 {
+        r.host.wanted.fetch_min(first, Relaxed);
+        return;
+    }
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
@@ -1378,6 +1432,548 @@ pub(crate) fn want_level(this: This, first: u32) {
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+}
+
+// Small levels on a full card: ported from cxchhh with and the shrink and grow parts of (GPL-3.0); its runs lt1
+// to lt12. Not its Streamline parts, nor its frame generation reserve, nor
+// VICTORY_POOL_FULLEST (off here) and the walk's sparsest blocks first.
+
+/// Whether a new texture the title fills is made from its small levels when
+/// the card has no room ([`make_small`]) instead of waiting for room
+/// (`VICTORY_SMALL_WHEN_FULL=0`: it waits, as before). Waiting, a slot of it
+/// showed the neutral texture (black surfaces, indoors above all) or went on
+/// showing the texture it showed before (wrong textures, white and green
+/// faces): the card stays full in play (the source's run lc1: over the line
+/// from the second minute on, 109,242 slots shown neutral and 167,450 kept
+/// on another texture by then). A texture streamer shows a texture from its
+/// small levels until the large ones are in; so does this. It acts only
+/// while the card has no room (`room`).
+#[cfg(windows)]
+pub(crate) fn small_when_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMALL_WHEN_FULL").is_none_or(|v| v != "0") && held_only())
+}
+
+/// The most bytes of the console layout a host copy made for want of room
+/// may take (`VICTORY_SMALL_COPY_KB`, 256 KiB by default: a 256x256 texture
+/// of a byte a texel and its smaller levels).
+#[cfg(windows)]
+fn small_copy_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_COPY_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).max(16) << 10
+    })
+}
+
+/// The level a small host copy of a texture described by `desc` begins at:
+/// the first level whose levels from it on take at most `most` bytes of the
+/// console layout, as the host can have it as level 0 ([`base_level`]); 0:
+/// the texture cannot be cut so (one level, not 2D, an XOR layout ...).
+#[cfg(windows)]
+fn small_base(desc: &ResourceDesc, most: u64) -> u32 {
+    let levels = u32::from(desc.mip_levels);
+    if levels <= 1 {
+        return 0;
+    }
+    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+        return 0;
+    };
+    let layout = &t.planes[0].layout;
+    let first = (1..levels).find(|&level| layout.bytes_from(read_from(layout, level)) <= most).unwrap_or(levels - 1);
+    base_level(desc, first)
+}
+
+/// Textures made small for want of room ([`make_small`]), oldest first, for
+/// [`grow_small`].
+#[cfg(windows)]
+static SMALL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: textures made small for want of room; those grown to
+/// their levels again; those gone before they grew; those small whole.
+#[cfg(windows)]
+pub(crate) static SMALL_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Since the start, why a texture waiting for room was not made small: the
+/// switch off; not a texture the title fills; not placed; an alias; it has a
+/// host copy (shown from it); refused; no smaller level the host can begin
+/// at; then, counted by the pass (`draw.rs`): the pass's count reached, the
+/// card past 97 % with the blocks' free part, the slot's view neither a
+/// shader view of a texture nor a view of a texture placed in the title's
+/// heap.
+#[cfg(windows)]
+pub(crate) static SMALL_WHY: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// Textures made small for want of room and not grown yet.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn small_waiting() -> usize {
+    SMALL.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// The table of title textures if it is free now ([`textures`] waits): for
+/// the walks below, which skip a turn rather than wait for the sweep.
+#[cfg(windows)]
+fn textures_now() -> Option<std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>>> {
+    match TEXTURES.try_lock() {
+        Ok(all) => Some(all),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The card has no room for new textures (`room`): title texture `this`,
+/// which has no host copy yet, gets one of its small levels only
+/// ([`small_base`]), and is grown when there is room ([`grow_small`]).
+/// False if it cannot be (not a placed 2D texture the title fills with
+/// several levels, the switch is off): it waits for room as before.
+#[cfg(windows)]
+pub(crate) fn make_small(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let why = |reason: usize| {
+        SMALL_WHY[reason].fetch_add(1, Relaxed);
+        false
+    };
+    if this.is_null() || !small_when_full() {
+        return why(0);
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || !fills(&r.desc) {
+        return why(1);
+    }
+    if !r.host.placed.load(Relaxed) {
+        return why(2);
+    }
+    if alias_of(this).is_some() {
+        return why(3);
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // It has a host copy already (a slot written with another view of it, or
+    // a new record of the same view): shown from that copy, which takes no
+    // more of the card. Held instead, the slot showed the neutral texture
+    // while the card was full (the source's run lt6: 31,402 such refusals,
+    // black models indoors). A copy without all its levels is marked small,
+    // so that its views do not replace it (`want_level`) before there is
+    // room.
+    if let Some((host, _)) = made.as_ref() {
+        SMALL_WHY[4].fetch_add(1, Relaxed);
+        if host.base > 0 && r.host.small.load(Relaxed) == 0 {
+            r.host.small.store(host.base, Relaxed);
+            drop(made);
+            SMALL.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
+            SMALL_COUNTS[0].fetch_add(1, Relaxed);
+        }
+        return true;
+    }
+    if r.host.refused.load(Relaxed) {
+        return why(5);
+    }
+    if r.host.small.load(Relaxed) != 0 {
+        return true;
+    }
+    let base = small_base(&r.desc, small_copy_most());
+    if base == 0 {
+        // No smaller level to begin at (one level, a layout not cut so),
+        // but small whole: all of it, as cheap as a small copy (the source's
+        // run lt6: 267,009 such refusals, each slot neutral while the card
+        // was full).
+        if footprint(&r.desc).is_some_and(|f| f.size <= small_copy_most()) {
+            SMALL_COUNTS[3].fetch_add(1, Relaxed);
+            return true;
+        }
+        return why(6);
+    }
+    r.host.small.store(base, Relaxed);
+    r.host.shrunk.store(false, Relaxed);
+    drop(made);
+    SMALL.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
+    SMALL_COUNTS[0].fetch_add(1, Relaxed);
+    true
+}
+
+/// With room again: textures made small ([`make_small`]) and those read
+/// again after a [`shrink`] ([`wake_small`], first) get the levels their
+/// views ask for, the oldest first, up to `most` bytes of their whole
+/// console layouts this call. A host copy made small is replaced (as by
+/// [`want_level`]: made and uploaded at the next texture pass, its slots
+/// showing the small one until then); one not made yet just loses the
+/// mark. Returns how many grew.
+#[cfg(windows)]
+pub(crate) fn grow_small(most: u64) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let woken = std::mem::take(&mut *WOKEN.lock().unwrap_or_else(|e| e.into_inner()));
+    let list = std::mem::take(&mut *SMALL.lock().unwrap_or_else(|e| e.into_inner()));
+    if woken.is_empty() && list.is_empty() {
+        return 0;
+    }
+    let (mut keep_woken, mut keep) = (Vec::new(), Vec::new());
+    let mut grew = 0;
+    let mut bytes = 0u64;
+    {
+        let Some(all) = textures_now() else {
+            WOKEN.lock().unwrap_or_else(|e| e.into_inner()).extend(woken);
+            SMALL.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
+            return 0;
+        };
+        let now = crate::host::now_ms();
+        for (at, was_woken) in woken.into_iter().map(|at| (at, true)).chain(list.into_iter().map(|at| (at, false))) {
+            if !all.contains(&at) {
+                SMALL_COUNTS[2].fetch_add(1, Relaxed);
+                continue;
+            }
+            // SAFETY: in the table, under its lock: a texture leaves it
+            // before it is freed.
+            let r = unsafe { &*(at as *const Resource) };
+            if r.host.small.load(Relaxed) == 0 {
+                r.host.woken.store(false, Relaxed);
+                continue;
+            }
+            let back = if was_woken { &mut keep_woken } else { &mut keep };
+            if bytes >= most {
+                back.push(at);
+                continue;
+            }
+            let mut made = match r.host.made.try_lock() {
+                Ok(made) => made,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    back.push(at);
+                    continue;
+                }
+            };
+            r.host.small.store(0, Relaxed);
+            r.host.woken.store(false, Relaxed);
+            if r.host.shrunk.swap(false, Relaxed) {
+                r.host.keep_until.store(now + KEEP_GROWN_MS, Relaxed);
+                SHRINK_COUNTS[2].fetch_add(1, Relaxed);
+            } else {
+                SMALL_COUNTS[1].fetch_add(1, Relaxed);
+            }
+            // (A copy that holds the levels its views asked for, as one made
+            // small for having a copy already may: kept, not made again.)
+            let asked = r.host.wanted.load(Relaxed);
+            if made
+                .as_ref()
+                .is_some_and(|(host, _)| host.base > 0 && (asked == u32::MAX || host.base > base_level(&r.desc, asked)))
+            {
+                crate::texture::unstage(at as This);
+                r.host.grown.store(true, Relaxed);
+                if let Some(old) = made.take() {
+                    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+                }
+                drop(made);
+                // Its slots are due at the next pass, which makes the copy
+                // with the levels their views show; until its upload has run
+                // they show the small one.
+                remade_due(r);
+            }
+            bytes += footprint(&r.desc).map_or(0, |f| f.size);
+            grew += 1;
+        }
+    }
+    WOKEN.lock().unwrap_or_else(|e| e.into_inner()).extend(keep_woken);
+    SMALL.lock().unwrap_or_else(|e| e.into_inner()).extend(keep);
+    grew
+}
+
+/// The slots of title texture `r`, whose host copy was taken out to be made
+/// again with other levels, are due at the next texture pass (as if its
+/// memory had been mapped again: `descriptor::host::remapped`).
+#[cfg(windows)]
+fn remade_due(r: &Resource) {
+    // Its first byte alone: the slots of views that begin there. The title
+    // packs other textures where its larger levels would be, and a range of
+    // its whole size made theirs due as well.
+    crate::descriptor::host::remapped(r.data() as usize, 1);
+}
+
+/// Whether a card over its line makes the title's textures not read lately
+/// small again ([`shrink`]: their small levels stay and show, their large
+/// ones' memory goes) instead of leaving them all their levels
+/// (`VICTORY_SHRINK_UNREAD=0`: as before). Read here is a read through a
+/// draw's table (the slots' table stamps, `HostHeap::slots_showing`): this
+/// tree has no read feedback. Only past the sweep's line (`let_go_idle`'s
+/// bytes that must go), and with [`small_when_full`].
+#[cfg(windows)]
+pub(crate) fn shrink_unread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHRINK_UNREAD").is_none_or(|v| v != "0") && small_when_full())
+}
+
+/// Whether textures never known read are made small too
+/// (`VICTORY_SHRINK_NEVER_READ=1`; off by default, after cxchhh): here those shown by slots shaders pick by index, or by slots
+/// no draw's table showed lately, once nothing asked for their host copy
+/// for [`SHRINK_NEVER_READ_MS`]. Their reads are not seen, so they never
+/// grow back: in the source the far trees' stand-ins (alpha tested) were
+/// made small for good, their smallest levels passed no alpha test, and the
+/// far trees went over a third of the picture (its runs lt10, lt11).
+#[cfg(windows)]
+fn shrink_never_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHRINK_NEVER_READ").is_some_and(|v| v == "1"))
+}
+
+/// A texture read before and not since this long (ms) may be made small.
+#[cfg(windows)]
+const SHRINK_AFTER_MS: u64 = 6000;
+
+/// A texture never known read may be made small ([`shrink_never_read`])
+/// once nothing asked for its host copy for this long (ms).
+#[cfg(windows)]
+const SHRINK_NEVER_READ_MS: u64 = 10_000;
+
+/// Bytes of host copies a walk gives up at most by making textures small.
+#[cfg(windows)]
+const SHRINK_PER_WALK: u64 = 64 << 20;
+
+/// No walk makes textures small while the copies taken out before and not
+/// let go yet come to this many bytes.
+#[cfg(windows)]
+const SHRINK_PENDING_MOST: u64 = 128 << 20;
+
+/// A texture that grew back after a shrink is not shrunk again for this long
+/// (ms): one read every some seconds is not made small and grown over and
+/// over.
+#[cfg(windows)]
+const KEEP_GROWN_MS: u64 = 60_000;
+
+/// Textures shrunk ([`shrink`]) and read again since ([`wake_small`]): grown
+/// first by [`grow_small`].
+#[cfg(windows)]
+static WOKEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: textures made small as not read lately ([`shrink`]), the
+/// bytes of the host copies they gave up, and those grown again after a read.
+#[cfg(windows)]
+pub(crate) static SHRINK_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The bytes of host copies taken out and not let go yet (replaced by ones
+/// with other levels): the card still holds them, and a shrink counts them as
+/// freed already.
+#[cfg(windows)]
+pub(crate) fn replaced_bytes() -> u64 {
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, (host, _))| host.bytes).sum()
+}
+
+/// What [`shrink_walk`] decides of a texture by its slots' reads: whether a
+/// draw's table showed one of its slots since the cutoff (`seen`), and
+/// whether one of them is a slot whose reads are not seen (`unseen`: picked
+/// by index, dynamic, or not shown by a table lately); and whether it is
+/// small now and may be shrunk by its age (`idle`) or by the longer one
+/// (`idle_long`). `Some(true)`: shrink it; `Some(false)`: wake it; `None`:
+/// neither.
+fn shrink_rule(small: bool, seen: bool, unseen: bool, idle: bool, idle_long: bool, never_read: bool) -> Option<bool> {
+    if small {
+        return seen.then_some(false);
+    }
+    if seen {
+        return None;
+    }
+    if unseen {
+        return (never_read && idle_long).then_some(true);
+    }
+    idle.then_some(true)
+}
+
+/// The walk over the title's textures past the sweep's line
+/// ([`shrink_unread`]): of `need` bytes that must still go, textures read
+/// through a draw's table before and not for [`SHRINK_AFTER_MS`] are made
+/// small, the longest unused first, at most [`SHRINK_PER_WALK`] a walk and
+/// none while [`SHRINK_PENDING_MOST`] of replaced copies wait; small ones
+/// read again are due to grow first ([`wake_small`]). Called by the sweep
+/// with the table of textures let go; once a second at most.
+#[cfg(windows)]
+fn shrink_walk(need: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !shrink_unread() {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (Frame, time) points, one a second at most: the frames of the cutoffs.
+    static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    static PUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = crate::host::now_ms();
+    let frame = crate::frame::current();
+    if now_ms >= PUT.load(Relaxed) + 1000 {
+        PUT.store(now_ms, Relaxed);
+        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        ring.push_back((frame, now_ms));
+        while ring.len() > 32 {
+            ring.pop_front();
+        }
+    }
+    if now_ms < LAST.load(Relaxed) + 1000 {
+        return;
+    }
+    // (Any small texture that may be woken: by the counts, without a lock.)
+    // Waking is of use only while they may grow (`grow_small`: with room, or
+    // into the blocks' free part under `VICTORY_GROW_PERCENT`).
+    let small_any = (SMALL_COUNTS[0].load(Relaxed) > SMALL_COUNTS[1].load(Relaxed) + SMALL_COUNTS[2].load(Relaxed)
+        || SHRINK_COUNTS[0].load(Relaxed) > SHRINK_COUNTS[2].load(Relaxed))
+        && (room_lately() || grow_room(crate::host::host().and_then(|h| h.video_memory())));
+    if need == 0 && !small_any {
+        return;
+    }
+    let (cutoff, lately) = {
+        let ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        (frame_at(&ring, now_ms.saturating_sub(SHRINK_AFTER_MS)), frame_at(&ring, now_ms.saturating_sub(2000)))
+    };
+    let pending = if need > 0 { replaced_bytes() } else { 0 };
+    let need = if pending >= SHRINK_PENDING_MOST { 0 } else { need.saturating_sub(pending).min(SHRINK_PER_WALK) };
+    if need == 0 && !small_any {
+        return;
+    }
+    LAST.store(now_ms, Relaxed);
+    let (Some(cutoff), Some(lately)) = (cutoff, lately) else {
+        return;
+    };
+    let Some(all) = textures_now() else { return };
+    // The textures with a host copy that may be shrunk or woken, by their
+    // host texture.
+    let mut raws = std::collections::HashMap::new();
+    let mut copies: Vec<(usize, usize, u64, u64, bool)> = Vec::new();
+    for &at in all.iter() {
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock held here.
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let small = r.host.small.load(Relaxed) != 0;
+        if !small && (need == 0 || now_ms < r.host.keep_until.load(Relaxed)) {
+            continue;
+        }
+        let used = r.host.used.load(Relaxed);
+        if used == 0 {
+            continue;
+        }
+        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Some((host, twin)) = made.as_ref() else { continue };
+        if !small && (twin.is_some() || std::sync::Arc::strong_count(host) != 1 || small_base(&r.desc, small_copy_most()) <= host.base) {
+            continue;
+        }
+        let raw = windows::core::Interface::as_raw(&host.texture) as usize;
+        raws.insert(raw, at);
+        copies.push((at, raw, used, host.bytes, small));
+    }
+    if copies.is_empty() {
+        return;
+    }
+    // Read lately (since `lately`, for waking) and since the cutoff (for
+    // shrinking): two looks at the slots' stamps.
+    let reads = crate::descriptor::texture_reads(&raws, frame, cutoff);
+    let woke = crate::descriptor::texture_reads(&raws, frame, lately);
+    let mut candidates = Vec::new();
+    for (at, raw, used, bytes, small) in copies {
+        // (A texture no slot shows is the sweep's.)
+        let Some(&(unseen, seen)) = reads.get(&raw) else { continue };
+        let seen = if small { woke.get(&raw).is_some_and(|w| w.1) } else { seen };
+        let idle = crate::host::long_ago(used, SHRINK_AFTER_MS, 4);
+        let idle_long = crate::host::long_ago(used, SHRINK_NEVER_READ_MS, 4);
+        match shrink_rule(small, seen, unseen, idle, idle_long, shrink_never_read()) {
+            Some(false) => wake_small(at),
+            Some(true) => candidates.push((used & 0xffff_ffff, at, bytes)),
+            None => {}
+        }
+    }
+    // The longest unused first.
+    candidates.sort_unstable();
+    let mut freed = 0u64;
+    for (_, at, _) in candidates {
+        if freed >= need {
+            break;
+        }
+        freed += shrink(at);
+    }
+    drop(all);
+}
+
+/// Makes title texture `at` small ([`shrink_walk`] said it may be; the
+/// table of textures held): its host copy is taken out (let go as replaced
+/// copies are, once no list may still name it), and its slots are due at
+/// the next pass, which makes a copy of its small levels and shows it once
+/// uploaded (until then they show the whole one). Returns the bytes given
+/// up, 0 if it may not be after all.
+#[cfg(windows)]
+fn shrink(at: usize) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: in the table, held by the caller.
+    let r = unsafe { &*(at as *const Resource) };
+    let mut made = match r.host.made.try_lock() {
+        Ok(made) => made,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 0,
+    };
+    let base = small_base(&r.desc, small_copy_most());
+    let Some(bytes) = made.as_ref().and_then(|(host, twin)| {
+        (base > host.base && twin.is_none() && std::sync::Arc::strong_count(host) == 1).then_some(host.bytes)
+    }) else {
+        return 0;
+    };
+    if r.host.small.load(Relaxed) != 0 {
+        return 0;
+    }
+    r.host.small.store(base, Relaxed);
+    r.host.shrunk.store(true, Relaxed);
+    crate::texture::unstage(at as This);
+    if let Some(old) = made.take() {
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+    drop(made);
+    remade_due(r);
+    SHRINK_COUNTS[0].fetch_add(1, Relaxed);
+    SHRINK_COUNTS[1].fetch_add(bytes, Relaxed);
+    bytes
+}
+
+/// A slot of small title texture `at` was read lately ([`shrink_walk`]): it
+/// is due to grow first ([`grow_small`]). The table of textures is held.
+#[cfg(windows)]
+fn wake_small(at: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: in the table, held by the caller.
+    let r = unsafe { &*(at as *const Resource) };
+    if r.host.small.load(Relaxed) == 0 || r.host.woken.swap(true, Relaxed) {
+        return;
+    }
+    WOKEN.lock().unwrap_or_else(|e| e.into_inner()).push(at);
+}
+
+/// Whether the card may still take small copies ([`make_small`]) while it has
+/// no room for whole ones: what is in use, less the free part of the texture
+/// blocks (a small copy is cut from those first: `crate::pool`), under 97
+/// hundredths of its budget (past the budget the system moves the card's
+/// memory into the PC's). The source's run lt3: counted without the blocks'
+/// free part, the card stood at 99 % with 1.7 GB free in them, and not one
+/// small copy was made.
+#[cfg(windows)]
+pub(crate) fn small_room(memory: Option<[u64; 4]>) -> bool {
+    match memory {
+        Some([budget, used, ..]) => small_room_rule(budget, used, crate::pool::texture_room()),
+        None => true,
+    }
+}
+
+/// [`small_room`]'s rule.
+fn small_room_rule(budget: u64, used: u64, blocks_free: u64) -> bool {
+    used.saturating_sub(blocks_free) < budget / 100 * 97
+}
+
+/// Whether copies made small may grow into the free part of the texture
+/// blocks with the card short of room: only while what the system counts in
+/// use is under `VICTORY_GROW_PERCENT` (92, 50 to 100) hundredths of the
+/// budget. In the source, grown there whatever the card's use, they held the
+/// memory shrinking gave back to the blocks and the card stood 4 to 12 %
+/// past its budget (its runs lt8 and pa1).
+#[cfg(windows)]
+pub(crate) fn grow_room(memory: Option<[u64; 4]>) -> bool {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let percent = *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_GROW_PERCENT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(92).clamp(50, 100)
+    });
+    match memory {
+        Some([budget, used, ..]) => used < budget / 100 * percent,
+        None => false,
     }
 }
 
@@ -1558,6 +2154,16 @@ fn fills(desc: &ResourceDesc) -> bool {
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// Whether `this` is a texture the title places in memory and fills itself
+/// ([`fills`], [`PLACED_TEXTURES`]).
+#[cfg(windows)]
+pub(crate) fn placed_filled(this: This) -> bool {
+    !this.is_null() && {
+        let r = resource(this);
+        r.host.placed.load(std::sync::atomic::Ordering::Relaxed) && fills(&r.desc)
+    }
+}
+
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
@@ -1645,6 +2251,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
             }
+            // Made small for want of room ([`make_small`], [`shrink`]): from
+            // that level on (a level the host can have as level 0, as `base`
+            // is). 0 unless the card was past its line.
+            base = base.max(r.host.small.load(Relaxed));
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -2373,6 +2983,10 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     // `VICTORY_SLOT_EVICT=1`; without it, nothing.
     slot_evict(memory, idle_ms, IDLE_FRAMES);
+    // Past the line, what must still go after the sweep: textures not read
+    // lately are made small (`VICTORY_SHRINK_UNREAD`); small ones read again
+    // are due to grow.
+    shrink_walk(if most != u64::MAX { most.saturating_sub(bytes) } else { 0 });
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -3245,6 +3859,10 @@ fn hand_out_resource(
             no_alias: std::sync::atomic::AtomicU64::new(0),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            small: std::sync::atomic::AtomicU32::new(0),
+            shrunk: std::sync::atomic::AtomicBool::new(false),
+            woken: std::sync::atomic::AtomicBool::new(false),
+            keep_until: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3637,7 +4255,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    *made_copy(resource)?.holds.content.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the filler words of a placed resource's description (1 and 13)
@@ -4112,6 +4730,54 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    /// A texture made for want of room keeps the small levels only: a
+    /// 2048x2048 BC7 chain (a byte a texel) within 256 KiB starts at a
+    /// 256x256 level or smaller, never at level 0, and is one the host can
+    /// have as level 0; a texture of one level is not cut
+    /// (cxchhh).
+    #[cfg(windows)]
+    #[test]
+    fn a_small_copy_keeps_only_the_small_levels() {
+        const BC7: u32 = 98;
+        let desc = texture(2048, 2048, BC7, 12);
+        let base = small_base(&desc, 256 << 10);
+        assert!((3..12).contains(&base), "base {base}");
+        assert_eq!(base, base_level(&desc, base), "a level the host can begin at");
+        let layout = &texture_layout(&desc).expect("a console layout").planes[0].layout;
+        assert!(layout.bytes_from(read_from(layout, base)) <= 256 << 10);
+        assert!(small_base(&desc, 64 << 10) >= base, "less room, smaller copy");
+        assert_eq!(small_base(&texture(2048, 2048, BC7, 1), 256 << 10), 0);
+    }
+
+    /// Small copies are made while the card, less the blocks' free part, is
+    /// under 97 % of its budget.
+    #[test]
+    fn small_copies_stop_at_97_percent_without_the_free_blocks() {
+        let gb = 1u64 << 30;
+        assert!(small_room_rule(10 * gb, 9 * gb, 0));
+        assert!(!small_room_rule(10 * gb, 10 * gb, 0));
+        // (The source's run lt3: 99 % with 1.7 GB free in the blocks.)
+        assert!(small_room_rule(100 * gb, 99 * gb, 3 * gb));
+        assert!(!small_room_rule(100 * gb, 99 * gb, 2 * gb), "97 % is past");
+    }
+
+    /// What the walk does by a texture's reads: a small one read lately
+    /// wakes; one read before and not since its age shrinks; one whose
+    /// reads are not seen only with `VICTORY_SHRINK_NEVER_READ=1` and the
+    /// longer age (cxchhh: far trees).
+    #[test]
+    fn the_shrink_walk_shrinks_what_was_read_before_and_wakes_what_is_read() {
+        // small, seen, unseen, idle, idle_long, never_read
+        assert_eq!(shrink_rule(true, true, false, true, true, false), Some(false));
+        assert_eq!(shrink_rule(true, false, false, true, true, false), None);
+        assert_eq!(shrink_rule(false, false, false, true, false, false), Some(true));
+        assert_eq!(shrink_rule(false, false, false, false, false, false), None, "used lately");
+        assert_eq!(shrink_rule(false, true, false, true, true, true), None, "read lately");
+        assert_eq!(shrink_rule(false, false, true, true, true, false), None, "never read: left alone");
+        assert_eq!(shrink_rule(false, false, true, true, true, true), Some(true));
+        assert_eq!(shrink_rule(false, false, true, true, false, true), None, "not yet the longer age");
     }
 
     fn heap(size: u64) -> This {

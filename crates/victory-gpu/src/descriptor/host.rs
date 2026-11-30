@@ -164,7 +164,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: Box<[Mutex<Option<SlotResource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Taken)>,
@@ -306,11 +306,33 @@ pub(crate) fn levels_changed(start: u64) {
 /// [`levels_changed`] once the submissions begun so far (that of the list
 /// whose step calls this among them) have run.
 pub(crate) fn levels_changed_after(start: u64) {
-    let after = crate::host::submissions().0;
-    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
+    reshow_after(start, None);
 }
 
-static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// With `VICTORY_SHOW_MAPPED` (`crate::resource::show_mapped`): an upload of
+/// the placed texture at `start` found its levels from `mip` on mapped.
+/// Once the submissions begun so far have run, its views start there
+/// (`holds.visible_mip`), and its slots are made again ([`levels_changed`]).
+/// From nightmarecatt/VIctory-NVIDIA 4a029b0b.
+pub(crate) fn mapped_mip_uploaded(start: u64, holds: std::sync::Arc<crate::resource::Holds>, mip: u32) {
+    reshow_after(start, Some((holds, mip)));
+}
+
+fn reshow_after(start: u64, mapped_mip: Option<(std::sync::Arc<crate::resource::Holds>, u32)>) {
+    let after = crate::host::submissions().0;
+    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push(Reshow { after, start, mapped_mip });
+}
+
+/// A change of the levels a placed texture's views show, due once
+/// submission `after` has run ([`levels_changed_after`],
+/// [`mapped_mip_uploaded`]).
+struct Reshow {
+    after: u64,
+    start: u64,
+    mapped_mip: Option<(std::sync::Arc<crate::resource::Holds>, u32)>,
+}
+
+static RESHOWN_AFTER: Mutex<Vec<Reshow>> = Mutex::new(Vec::new());
 
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
@@ -642,6 +664,8 @@ pub(crate) enum Rule {
     /// bytes (or the older within its own). No two textures share the
     /// block of their smallest levels. A view that only reaches into the
     /// address range of an older texture's larger levels says nothing.
+    /// With [`stale_by_footprint`] (on) the head is bounded by each one's
+    /// full footprint: two views that share no byte never clash.
     #[default]
     Start,
     /// Whenever their spans at full size overlap (the rule until run
@@ -659,6 +683,42 @@ pub(crate) enum Rule {
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
+
+/// Whether [`Rule::Start`]'s head is bounded by the texture's full
+/// footprint (`VICTORY_STALE_FOOTPRINT=0`: the plain 4 KiB distance, as
+/// before). Small linear textures are shorter than the head, and the title
+/// packs several of them under one block or into one 4 KiB page: each one
+/// written took its neighbours, which share no byte with it, for older
+/// views of the same memory and made their slots stale. Bounded, a view
+/// clashes only with an older one that it overlaps and that starts within
+/// its head, or into whose head it starts. Views that overlap are judged
+/// as before. Ported from nightmarecatt/VIctory-NVIDIA e308469a (a fork of
+/// trustno1-coder/VIctory-NVIDIA).
+fn stale_by_footprint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STALE_FOOTPRINT").is_none_or(|v| v != "0"))
+}
+
+/// Under [`Rule::Start`], the starts of `by_start` (start to end, slots)
+/// a view of `[start, end)` clashes with: those within [`HEAD`] of its
+/// start; with `footprint` ([`stale_by_footprint`]) only those that begin
+/// before its end and end after its start.
+fn head_clashes(
+    by_start: &std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
+    start: u64,
+    end: u64,
+    footprint: bool,
+) -> Vec<u64> {
+    let from = start.saturating_sub(HEAD - 1);
+    if !footprint {
+        return by_start.range(from..start.saturating_add(HEAD)).map(|(at, _)| *at).collect();
+    }
+    let until = end.min(start.saturating_add(HEAD));
+    if until <= from {
+        return Vec::new();
+    }
+    by_start.range(from..until).filter_map(|(&at, &(old_end, _))| (old_end > start).then_some(at)).collect()
+}
 
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
@@ -699,11 +759,7 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start => head_clashes(&self.by_start, start, end, stale_by_footprint()),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -1024,6 +1080,28 @@ struct Waiting {
     checked: (u64, u64, u64, u8, u64),
 }
 
+impl Waiting {
+    /// What [`TextureQueue::recheck`] noted of it, with the bytes of its
+    /// memory mapped then (0: uploaded whole), if it waits for such a look.
+    fn checked(&self) -> Option<Checked> {
+        let (at, len, print, looks, uploaded) = self.checked;
+        (print != 0).then_some((at, len, print, looks, uploaded, self.mapped))
+    }
+}
+
+/// Whether a texture uploaded while partly mapped is looked at again by
+/// fingerprint and mapped bytes, as one uploaded whole is
+/// (`VICTORY_RECHECK_PARTLY=1`; off by default, and `VICTORY_AB` can flip
+/// it). Without it such a slot is looked at only for more of its memory
+/// mapped: a title that fills or rewrites the part that is there (the
+/// smaller levels of a texture streaming in) with no descriptor write kept
+/// the host copy of the first upload. Ported from
+/// nightmarecatt/VIctory-NVIDIA e3b717c7 (a fork of
+/// trustno1-coder/VIctory-NVIDIA).
+pub(crate) fn recheck_partly() -> bool {
+    crate::asked!("VICTORY_RECHECK_PARTLY")
+}
+
 /// Whether due texture slots are served in turns, a slot looked at before
 /// and one never looked at ([`TextureQueue::due`]; on unless
 /// `VICTORY_FAIR_DUE=0`).
@@ -1215,7 +1293,7 @@ impl TextureQueue {
                 if w.looks > 0 || w.mapped > 0 {
                     // (Only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped.)
-                    due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
+                    due.again.push((w.written, index, w.write, w.checked()));
                 } else {
                     due.fresh.push((w.written, index, w.write));
                 }
@@ -1225,10 +1303,11 @@ impl TextureQueue {
     }
 }
 
-/// What [`TextureQueue::recheck`] noted of a slot uploaded whole: where its
+/// What [`TextureQueue::recheck`] noted of an uploaded slot: where its
 /// memory is (address, bytes), its fingerprint, the looks that found it
-/// unchanged, the frame of the upload.
-pub(crate) type Checked = (u64, u64, u64, u8, u64);
+/// unchanged, the frame of the upload, and the bytes of its memory mapped
+/// then (0: uploaded whole; else [`recheck_partly`]).
+pub(crate) type Checked = (u64, u64, u64, u8, u64, u64);
 
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
 /// (frame written, slot, write number) of those looked at before, with what
@@ -1291,9 +1370,9 @@ pub(crate) enum Told {
     /// Up to date ([`HostHeap::texture_slot_done`]): due again from frame
     /// `.0` with `.1` bytes of its memory there, or not until written.
     Done(Option<(u64, u64)>),
-    /// Uploaded whole, looked at again ([`HostHeap::texture_slot_recheck`]):
-    /// from frame, memory (address, bytes), fingerprint, looks, upload frame.
-    Recheck(u64, (u64, u64), u64, u8, u64),
+    /// Uploaded, looked at again ([`HostHeap::texture_slot_recheck`]): from
+    /// frame, and what is looked at ([`Checked`]).
+    Recheck(u64, Checked),
     /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
     Later(u64, u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
@@ -1328,7 +1407,7 @@ impl TextureQueue {
         match what {
             Told::Done(Some((frame, mapped))) => self.partly(index, write, frame, mapped),
             Told::Done(None) => self.done(index, write),
-            Told::Recheck(due, at, print, looks, uploaded) => self.recheck(index, write, due, at, print, looks, uploaded),
+            Told::Recheck(due, checked) => self.recheck(index, write, due, checked),
             Told::Later(frame, most) => self.later(index, write, frame, most),
             Told::Held(due) => self.hold(index, write, due),
         }
@@ -1391,25 +1470,30 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            // (A look noted before is not of this upload.)
+            if recheck_partly() {
+                w.checked = (0, 0, 0, 0, 0);
+            }
         }
     }
 
-    /// Slot `index` was uploaded whole from memory `at` (address, bytes)
-    /// with fingerprint `print`: looked at again from frame `due`, for a
-    /// title that fills a texture's memory after it wrote the view (the
-    /// `looks`-th such look; `uploaded` is the upload's frame).
-    #[allow(clippy::too_many_arguments)]
-    fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
+    /// Slot `index` was uploaded from memory `at` (address, bytes) with
+    /// fingerprint `print` (`checked`): looked at again from frame `due`,
+    /// for a title that fills a texture's memory after it wrote the view
+    /// (the `looks`-th such look; `uploaded` is the upload's frame; `mapped`
+    /// the bytes of its memory there then, 0 for all of it).
+    fn recheck(&mut self, index: u32, write: u64, due: u64, checked: Checked) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
-            w.checked = (at.0, at.1, print, looks, uploaded);
+            let (at, len, print, looks, uploaded, mapped) = checked;
+            (w.due, w.looks, w.mapped) = (due, 1, mapped);
+            w.checked = (at, len, print, looks, uploaded);
         }
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+    fn checked(&self, index: u32) -> Option<Checked> {
+        self.slots.get(&index).and_then(Waiting::checked)
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -2431,24 +2515,14 @@ impl HostHeap {
         }
     }
 
-    /// Title slot `index` was uploaded whole: see [`TextureQueue::recheck`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn texture_slot_recheck(
-        &self,
-        index: u32,
-        write: u64,
-        due: u64,
-        at: (u64, u64),
-        print: u64,
-        looks: u8,
-        uploaded: u64,
-    ) {
+    /// Title slot `index` was uploaded: see [`TextureQueue::recheck`].
+    pub(crate) fn texture_slot_recheck(&self, index: u32, write: u64, due: u64, checked: Checked) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures.recheck(index, write, due, at, print, looks, uploaded);
+        textures.recheck(index, write, due, checked);
     }
 
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<Checked> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
     }
 
@@ -2679,11 +2753,16 @@ impl HostHeap {
             if !after.is_empty() {
                 let finished = crate::host::submissions().1;
                 let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
-                after.retain(|&(at, start)| {
-                    if at <= finished {
-                        now.push(start);
+                after.retain(|change| {
+                    if change.after <= finished {
+                        // (`VICTORY_SHOW_MAPPED`: the levels that upload
+                        // found mapped are there now.)
+                        if let Some((holds, mip)) = &change.mapped_mip {
+                            holds.visible_mip.store(*mip, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        now.push(change.start);
                     }
-                    at > finished
+                    change.after > finished
                 });
             }
         }
@@ -3138,7 +3217,7 @@ impl HostHeap {
                 // (A lock to a slot: see `kept`.)
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                    windows::core::Interface::as_raw(r.as_ref()?.resource()) as usize
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
@@ -3658,22 +3737,38 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_slot(index, resource.map(SlotResource::Resource));
+    }
+
+    /// [`HostHeap::keep`] with what the slot holds as it is: a resource, or
+    /// a buffer view's binding ([`bound_buffer_refresh`]). A binding is
+    /// replaced even by one of the same resource: its range may be another
+    /// (nightmarecatt/VIctory-NVIDIA ebb41c4d, 2571564f).
+    fn keep_slot(&self, index: u32, resource: Option<SlotResource>) {
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let new_raw = resource.as_ref().map(|new| new.resource().as_raw());
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            let same = match (slot.as_ref(), resource.as_ref()) {
+                (None, None) => true,
+                (Some(SlotResource::Resource(old)), Some(SlotResource::Resource(new))) => old.as_raw() == new.as_raw(),
+                _ => false,
+            };
+            if same {
                 return;
             }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        // this slot (not retired when the slot still views it).
+        if let Some(old) = old
+            && Some(old.resource().as_raw()) != new_raw
+        {
+            crate::host::retire_resource(old.into_resource());
         }
     }
 
@@ -3683,28 +3778,50 @@ impl HostHeap {
     /// and each took and dropped a reference to the same resources as the
     /// others (an atomic on a line they all write).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let new_raw = resource.map(Interface::as_raw);
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to take or retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            // The same again: nothing to take or retire. (A buffer binding
+            // is replaced even by its own resource: its title range no
+            // longer says what the slot views.)
+            if same_plain(slot.as_ref(), resource) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource.cloned())
+            std::mem::replace(&mut *slot, resource.cloned().map(SlotResource::Resource))
         };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        if let Some(old) = old
+            && Some(old.resource().as_raw()) != new_raw
+        {
+            crate::host::retire_resource(old.into_resource());
         }
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(slot.as_ref()?.resource().clone())
+    }
+
+    /// The host copy and title range (address, bytes) title slot `index`
+    /// was made from as a buffer view, if it was so made
+    /// ([`bound_buffer_refresh`]) and still holds the record at `handle`.
+    pub(crate) fn bound_buffer(&self, index: u32, handle: u64) -> Option<BufferBinding> {
+        let _made = self.made.lock(index);
+        let key = record_key(handle);
+        if key == 0 || self.made.get(index) != Some(key) {
+            return None;
+        }
+        let slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref()? {
+            SlotResource::Buffer(binding) => Some((**binding).clone()),
+            SlotResource::Resource(_) => None,
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -4091,6 +4208,10 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            let bound = !later && !self.sampler && bound_buffer_refresh();
+            if bound {
+                BOUND.with(|b| b.borrow_mut().take());
+            }
             let kept = if later {
                 None
             } else {
@@ -4103,7 +4224,15 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            // A buffer view's copy and range, as it was made from them
+            // ([`bound_buffer_refresh`]); else the resource alone.
+            let binding = if bound { BOUND.with(|b| b.borrow_mut().take()) } else { None };
+            match binding {
+                Some(binding) if kept.as_ref().is_some_and(Option::is_some) => {
+                    self.keep_slot(index, Some(SlotResource::Buffer(Box::new(binding))));
+                }
+                _ => self.keep(index, kept.flatten()),
+            }
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -4499,6 +4628,74 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
 
+/// The host copy and the title range (address, bytes) a buffer view was
+/// made from ([`bound_buffer_refresh`]).
+pub(crate) type BufferBinding = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+/// What a slot holds alive ([`HostHeap::keep`]): the resource it views,
+/// or, for a buffer view with [`bound_buffer_refresh`], the copy and range
+/// it was made from (which hold the copy's buffer).
+enum SlotResource {
+    Resource(ID3D12Resource),
+    Buffer(Box<BufferBinding>),
+}
+
+impl SlotResource {
+    /// The host resource the slot views.
+    fn resource(&self) -> &ID3D12Resource {
+        match self {
+            Self::Resource(resource) => resource,
+            Self::Buffer(binding) => &binding.0.buffer,
+        }
+    }
+
+    /// [`SlotResource::resource`], taken.
+    fn into_resource(self) -> ID3D12Resource {
+        match self {
+            Self::Resource(resource) => resource,
+            Self::Buffer(binding) => binding.0.buffer.clone(),
+        }
+    }
+}
+
+/// Whether a slot that holds `slot` holds plain `new` already (a buffer
+/// binding never counts as the same: [`HostHeap::keep_ref`]).
+fn same_plain(slot: Option<&SlotResource>, new: Option<&ID3D12Resource>) -> bool {
+    use windows::core::Interface;
+    match (slot, new) {
+        (None, None) => true,
+        (Some(SlotResource::Resource(old)), Some(new)) => old.as_raw() == new.as_raw(),
+        _ => false,
+    }
+}
+
+/// Whether a title buffer slot keeps the copy and range it was made from,
+/// and the heap's buffer pass brings that very copy up to date
+/// (`VICTORY_BOUND_BUFFER_REFRESH=1`; off by default, as in the source).
+/// Without it the pass finds the copy again from the view
+/// ([`buffer_copy`]), which may be another one than the slot shows when
+/// the copies changed since the slot was made: the one shown then kept old
+/// bytes. Ported from nightmarecatt/VIctory-NVIDIA ebb41c4d and the slot
+/// part of 2571564f (a fork of trustno1-coder/VIctory-NVIDIA).
+pub(crate) fn bound_buffer_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BOUND_BUFFER_REFRESH"))
+}
+
+thread_local! {
+    /// The binding [`buffer_srv`] or [`buffer_uav`] made last on this
+    /// thread, for the slot being made ([`bound_buffer_refresh`]).
+    static BOUND: std::cell::RefCell<Option<BufferBinding>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A buffer view of title range `[start, start + bytes)` was made on copy
+/// `shadow`: noted for the slot being made, with [`bound_buffer_refresh`].
+fn note_bound(shadow: &std::sync::Arc<crate::shadow::Shadow>, start: u64, bytes: u64) {
+    if bound_buffer_refresh() {
+        BOUND.with(|b| *b.borrow_mut() = Some((shadow.clone(), start, bytes)));
+    }
+}
+
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
 /// its first dword and its dwords. Translated shaders read untyped buffers
@@ -4675,6 +4872,13 @@ fn buffer_srv(
 ) -> Option<Kept> {
     let (mut shadow, home) = srv_copies(address, len, &desc)?;
     let mut offset = shadow.offset(address);
+    // The title range it views ([`bound_buffer_refresh`]).
+    let bound = {
+        let unit = element_size(&desc);
+        // SAFETY: a buffer view's union member.
+        let own = unsafe { desc.Anonymous.Buffer };
+        (address + own.FirstElement * unit, u64::from(own.NumElements) * unit)
+    };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
@@ -4761,6 +4965,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    note_bound(&shadow, bound.0, bound.1);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -4781,6 +4986,8 @@ fn buffer_uav(
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
+    // The title range it views ([`bound_buffer_refresh`]).
+    let bound = (start, u64::from(own.NumElements) * unit);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -4873,6 +5080,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
+    note_bound(&shadow, bound.0, bound.1);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -5150,6 +5358,42 @@ fn make_twinned(
                         },
                     };
                     crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                }
+                // A streamed texture whose larger levels the title has
+                // unmapped (`VICTORY_SHOW_MAPPED=1`): shown from the first
+                // level an upload that has run found mapped, as above (the
+                // title's levels; `from_base` then shifts them to the copy's).
+                let first = if crate::resource::show_mapped() {
+                    copy.holds.visible_mip.load(std::sync::atomic::Ordering::Relaxed)
+                } else {
+                    0
+                };
+                if first > copy.base && copy.tiled.is_none() {
+                    // SAFETY: a live resource.
+                    let own = unsafe { texture.GetDesc() };
+                    let levels = u32::from(own.MipLevels) + copy.base;
+                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: own.Format,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: 5768,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MostDetailedMip: copy.base,
+                                MipLevels: u32::MAX,
+                                PlaneSlice: 0,
+                                ResourceMinLODClamp: 0.0,
+                            },
+                        },
+                    };
+                    crate::tiles::show_from(desc.get_or_insert(whole), first, levels);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 20 || n.is_power_of_two() {
+                            tracing::info!(first, levels, base = copy.base, shown = n + 1, "a streamed texture shown from its first level with memory");
+                        }
+                    }
                 }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
@@ -6570,7 +6814,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         }
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w31 = write(&q, 31);
-        q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2);
+        q.recheck(31, w31, 5, (0x2000, 4096, 9, 0, 2, 0));
         let w32 = write(&q, 32);
         q.later(32, w32, 2, 4);
         let w33 = write(&q, 33);
@@ -6585,6 +6829,29 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         }
         let (_, known) = q.due_and_census(u64::MAX).0.ordered(100);
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
+    }
+
+    /// A slot uploaded while partly mapped and looked at again
+    /// (`VICTORY_RECHECK_PARTLY`, nightmarecatt/VIctory-NVIDIA e3b717c7)
+    /// keeps the bytes that were mapped with its fingerprint; one uploaded
+    /// whole has none.
+    #[test]
+    fn a_partly_mapped_upload_is_looked_at_with_its_mapped_bytes() {
+        let mut q = TextureQueue::default();
+        for i in 0..2u32 {
+            q.written(40 + i, 1, 0, false);
+        }
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w40, w41) = (write(&q, 40), write(&q, 41));
+        q.recheck(40, w40, 6, (0x3000, 8192, 5, 0, 4, 4096));
+        q.recheck(41, w41, 6, (0x9000, 8192, 6, 0, 4, 0));
+        assert_eq!(q.checked(40), Some((0x3000, 8192, 5, 0, 4, 4096)));
+        assert_eq!(q.checked(41), Some((0x9000, 8192, 6, 0, 4, 0)));
+        assert_eq!(q.slots[&40].mapped, 4096);
+        // Still due at its frame, and handed out with what is known of it.
+        let (order, known) = q.due_and_census(u64::MAX).0.ordered(100);
+        let at = order.iter().position(|d| d.0 == 40).unwrap();
+        assert_eq!(known[at], Some((0x3000, 8192, 5, 0, 4, 4096)));
     }
 
     /// What the pass tells of several slots at once ends as told slot by
@@ -6606,7 +6873,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let what = [
             (0, Told::Done(None)),
             (1, Told::Done(Some((12, 4096)))),
-            (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10)),
+            (2, Told::Recheck(14, (0x1000, 8192, 7, 0, 10, 4096))),
             (3, Told::Later(10, 4)),
             (4, Told::Held(30)),
             (5, Told::Done(None)),
@@ -6616,7 +6883,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(told.is_empty());
         b.texture_slot_done(0, w(0), None);
         b.texture_slot_done(1, w(1), Some((12, 4096)));
-        b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10);
+        b.texture_slot_recheck(2, w(2), 14, (0x1000, 8192, 7, 0, 10, 4096));
         b.texture_slot_later(3, w(3), 10, 4);
         b.texture_slot_held(4, w(4), 30);
         b.texture_slot_done(5, 0, None);
@@ -6793,6 +7060,49 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// Separate small linear textures can share one 4 KiB page: bounded by
+    /// their footprints ([`stale_by_footprint`]), they keep their slots,
+    /// and a view that overlaps one of them still replaces it
+    /// (nightmarecatt/VIctory-NVIDIA e308469a).
+    #[test]
+    fn packed_linear_textures_keep_their_slots() {
+        let mut spans = Spans::default();
+        let at = 0x5_81b3_9400u64;
+        let first_end = at + 0x100;
+        let second = at + 0x600;
+        let second_end = second + 0x100;
+        assert!(spans.note(1, at, first_end, true).is_empty());
+        assert!(spans.note(2, second, second_end, true).is_empty());
+        assert!(spans.note(3, at, first_end, true).is_empty());
+        let mut first = spans.slots_in(at, first_end);
+        first.sort_unstable();
+        assert_eq!(first, [1, 3]);
+        assert_eq!(spans.slots_in(second, second_end), [2]);
+        assert_eq!(spans.note(4, second, second_end + 0x100, true), [2]);
+        let mut first = spans.slots_in(at, first_end);
+        first.sort_unstable();
+        assert_eq!(first, [1, 3]);
+    }
+
+    /// The head test bounded by footprints against the plain 4 KiB one.
+    #[test]
+    fn head_clashes_bounded_by_footprints() {
+        let mut by_start = std::collections::BTreeMap::new();
+        by_start.insert(0x1000u64, (0x1100u64, std::collections::BTreeSet::new()));
+        by_start.insert(0x1600u64, (0x1700u64, std::collections::BTreeSet::new()));
+        by_start.insert(0x8000u64, (0x10000u64, std::collections::BTreeSet::new()));
+        // Plain: everything within 4 KiB of the start.
+        assert_eq!(head_clashes(&by_start, 0x1600, 0x1700, false), [0x1000, 0x1600]);
+        // Bounded: only what it overlaps.
+        assert_eq!(head_clashes(&by_start, 0x1600, 0x1700, true), [0x1600]);
+        assert_eq!(head_clashes(&by_start, 0x1080, 0x1680, true), [0x1000, 0x1600]);
+        // A view 2 KiB into a large texture overlaps it, as before.
+        assert_eq!(head_clashes(&by_start, 0x8800, 0x9000, true), [0x8000]);
+        // One that ends where an older one starts does not reach it.
+        assert!(head_clashes(&by_start, 0x7f00, 0x8000, true).is_empty());
+        assert_eq!(head_clashes(&by_start, 0x7f00, 0x8000, false), [0x8000]);
     }
 
     /// A slot written with another texture leaves its old span; the same

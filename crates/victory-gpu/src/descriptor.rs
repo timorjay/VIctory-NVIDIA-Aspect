@@ -1713,6 +1713,36 @@ pub(crate) fn evictable_slots(
     )
 }
 
+/// For `crate::resource::shrink_walk` (`VICTORY_SHRINK_UNREAD`): of the
+/// host textures `raws` (keys: raw pointers) that some slot shows, whether
+/// one of their slots is one whose reads are not seen (picked by index, a
+/// dynamic one, or one no draw's table showed lately: as
+/// [`evictable_slots`] blocks), and whether a draw's table showed one of
+/// their slots after frame `cutoff`.
+#[cfg(windows)]
+pub(crate) fn texture_reads(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, (bool, bool)> {
+    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let mut reads: std::collections::HashMap<usize, (bool, bool)> = std::collections::HashMap::new();
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        for (_, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
+            let read = reads.entry(raw).or_default();
+            read.0 |= !ok;
+            read.1 |= lately;
+        }
+    }
+    reads
+}
+
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.

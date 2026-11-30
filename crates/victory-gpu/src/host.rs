@@ -9383,6 +9383,48 @@ fn split_line(frames: f64) {
     place::snapshot_line(frames);
     direct::frame_line(frames);
     memory_stack_line();
+    small_levels_line();
+}
+
+/// Textures made from their small levels for want of room
+/// (`VICTORY_SMALL_WHEN_FULL`) and made small as not read lately
+/// (`VICTORY_SHRINK_UNREAD`), since the start, for the frame-rate line;
+/// said only once one was (`crate::resource::make_small`).
+#[cfg(feature = "diagnostics")]
+fn small_levels_line() {
+    use crate::resource::{SHRINK_COUNTS, SMALL_COUNTS, SMALL_WHY};
+    let s = SMALL_COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let w = SMALL_WHY.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let k = SHRINK_COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    if s.iter().all(|&n| n == 0) && w.iter().all(|&n| n == 0) && k[0] == 0 {
+        return;
+    }
+    tracing::info!(
+        "textures made from their small levels for want of room (VICTORY_SMALL_WHEN_FULL), since the start: {}, grown to \
+         their levels since {}, gone before they grew {}, small whole {}; waiting to grow now {}; shown from the host copy \
+         they had {}; not made small: switch off {}, not filled by the title {}, not placed {}, an alias {}, refused {}, no \
+         smaller level {}, the pass's count reached {}, the card past 97 % {}, no texture view {}; made small as not read \
+         lately (VICTORY_SHRINK_UNREAD): {} giving up {} MB, grown back after a read {}; replaced copies not let go yet {} MB",
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        crate::resource::small_waiting(),
+        w[4],
+        w[0],
+        w[1],
+        w[2],
+        w[3],
+        w[5],
+        w[6],
+        w[7],
+        w[8],
+        w[9],
+        k[0],
+        k[1] >> 20,
+        k[2],
+        crate::resource::replaced_bytes() >> 20,
+    );
 }
 
 /// What the three memory switches gave back since the start, for the

@@ -181,9 +181,7 @@ impl Tells<'_> {
             let host = self.host;
             match what {
                 Told::Done(again) => host.texture_slot_done(index, write, again),
-                Told::Recheck(due, at, print, looks, uploaded) => {
-                    host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
-                }
+                Told::Recheck(due, checked) => host.texture_slot_recheck(index, write, due, checked),
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
             }
@@ -865,6 +863,118 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Textures a pass makes from their small levels for want of room at most
+/// (`crate::resource::make_small`; 256 KiB each at most by default).
+const SMALL_PER_PASS: u32 = 512;
+
+/// Bytes (whole console layouts) of textures made small that a pass with room
+/// lets grow to their levels at most (`crate::resource::grow_small`).
+const GROW_PER_PASS: u64 = 64 << 20;
+/// Free bytes of the texture pool kept when copies made small grow there with
+/// the card short of room (`grow_small`).
+const GROW_KEEP_FREE: u64 = 512 << 20;
+
+/// With the card past its line: whether the texture of slot `index`, which
+/// has no host copy made from its view, is made from its small levels
+/// (`crate::resource::make_small`, `VICTORY_SMALL_WHEN_FULL`), at most
+/// [`SMALL_PER_PASS`] a pass (`made`) and while the card is under 97 % of
+/// its budget with the texture blocks' free part (`resource::small_room`).
+/// A shader view of a texture object, or a view of a texture placed in the
+/// title's memory (what the title streams in, a face's skin among them: the
+/// source's run lt5 found all 1,010 textures that waited for room so). From
+/// cxchhh.
+fn make_small_for(heap: &crate::descriptor::Heap, index: u32, made: &mut u32, memory: Option<[u64; 4]>) -> bool {
+    use crate::resource::SMALL_WHY;
+    if !crate::resource::small_when_full() {
+        return false;
+    }
+    if *made >= SMALL_PER_PASS {
+        SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if !crate::resource::small_room(memory) {
+        SMALL_WHY[8].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let small = match heap.handle(index).and_then(crate::descriptor::view) {
+        Some(View::Shader(object, _)) => crate::resource::make_small(object as This),
+        Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at(address, &resource).is_some_and(crate::resource::make_small)
+        }
+        _ => {
+            SMALL_WHY[9].fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    };
+    *made += u32::from(small);
+    small
+}
+
+/// Frames after its last change for which a slot whose texture was found
+/// changed is looked at every frame ([`hot`]).
+const HOT_FRAMES: u64 = 300;
+
+/// Slots (by host heap and index) whose texture was found changed after
+/// its upload, with the frame of the last change: textures the title writes
+/// again and again from the CPU with nothing to tell of it. In
+/// cxchhh's run lk2 two textures of 55,552 bytes (slots 136 and
+/// 137) changed every 1 to 13 frames; the looks of [`RECHECK_FRAMES`] found
+/// most changes 13 frames late and the host showed the old texels meanwhile:
+/// flashes of wrong colour on far foliage and road signs. Such a texture is
+/// looked at every frame while it keeps changing, as an engine treats a
+/// texture the CPU writes as dynamic. `VICTORY_RECHECK_HOT=1` (off by
+/// default: a look a frame for each such slot; `VICTORY_AB` can flip it).
+/// Ported from cxchhh (its draw.rs part).
+static HOT: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32), u64>>> = std::sync::Mutex::new(None);
+
+/// Whether [`HOT`] is kept (`VICTORY_RECHECK_HOT=1`).
+fn hot_on() -> bool {
+    crate::asked!("VICTORY_RECHECK_HOT")
+}
+
+/// Slot `index` of heap `heap`'s texture was found changed in `frame`.
+fn hot_note(heap: usize, index: u32, frame: u64) {
+    if hot_on() {
+        HOT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((heap, index), frame);
+    }
+}
+
+/// Whether slot `index` of heap `heap`'s texture changed within
+/// [`HOT_FRAMES`] of `frame` (one that did not any more is forgotten).
+fn hot(heap: usize, index: u32, frame: u64) -> bool {
+    if !hot_on() {
+        return false;
+    }
+    let mut map = HOT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_mut() else { return false };
+    hot_rule(map, (heap, index), frame)
+}
+
+/// [`hot`]'s rule on `map`: changed within [`HOT_FRAMES`] of `frame`; a
+/// slot past that is taken out.
+fn hot_rule(map: &mut std::collections::HashMap<(usize, u32), u64>, key: (usize, u32), frame: u64) -> bool {
+    match map.get(&key) {
+        Some(&last) if frame.saturating_sub(last) <= HOT_FRAMES => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
+/// When a slot found unchanged by its look `looks` is looked at next, and
+/// the looks counted then: in the next frame while it is hot ([`hot`]),
+/// its looks not counted on; else at [`RECHECK_FRAMES`]'s next step
+/// (`None`: no more looks).
+fn next_look(hot: bool, looks: u8) -> (Option<u64>, u8) {
+    if hot {
+        return (Some(1), looks);
+    }
+    (RECHECK_FRAMES.get(usize::from(looks) + 1).copied(), looks + 1)
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -1041,15 +1151,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
+    let bound = crate::descriptor::host::bound_buffer_refresh();
     let look = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
+        let handle = heap.handle(index)?;
+        let view = host.mirror_for_pass(index, handle)?;
         // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        // view's range alone would find; with `VICTORY_BOUND_BUFFER_REFRESH=1`
+        // the very copy and range it was made from, while it holds them.
+        let bound = if bound { host.bound_buffer(index, handle) } else { None };
+        let (shadow, address, len) = match bound {
+            Some(bound) => bound,
+            None => crate::descriptor::host::buffer_copy(&view)?,
+        };
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -2482,10 +2599,24 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Textures made from their small levels this pass for want of room
+        // (`resource::make_small`), at most `SMALL_PER_PASS`.
+        let mut small_made = 0u32;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         if room {
             host.texture_slots_room(frame);
+            // And the textures made small for want of room get their levels,
+            // a part each pass (their copies are made at the next pass).
+            crate::resource::grow_small(GROW_PER_PASS);
+        } else if crate::resource::grow_room(memory)
+            && let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0)
+        {
+            // No room on the card, but blocks of the texture pool that are
+            // the card's already stand partly free (the source's run lt6:
+            // 1.5 GB of 4.5 GB, for minutes): copies grown there take no more
+            // of it. Only under `VICTORY_GROW_PERCENT` of the budget.
+            crate::resource::grow_small(free.min(GROW_PER_PASS));
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -2615,6 +2746,8 @@ impl State {
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
+        // This heap's slots in [`HOT`].
+        let heap_key = std::ptr::from_ref(host) as usize;
         let mut known = known.into_iter();
         for (index, write) in due {
             let knew = known.next();
@@ -2654,18 +2787,30 @@ impl State {
                 Some(knew) if host.texture_slot_write(index) == Some(write) => knew,
                 _ => host.texture_slot_checked(index),
             };
-            if let Some((at, len, print, looks, uploaded)) = checked {
-                if crate::texture::fingerprint(at, len) == print {
+            // (A slot uploaded partly mapped and looked at again,
+            // `VICTORY_RECHECK_PARTLY`, found changed: uploaded again with
+            // no more of its memory mapped.)
+            let mut changed_in_place = false;
+            if let Some((at, len, print, looks, uploaded, mapped)) = checked {
+                // Of one uploaded partly mapped: its mapping as it was too.
+                let same_mapping = mapped == 0 || crate::texture::mapped_bytes(at as *const u8, len as usize) == mapped;
+                if same_mapping && crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
-                        None => Told::Done(None),
+                    // A slot found changed lately is looked at every frame
+                    // (`VICTORY_RECHECK_HOT=1`, [`hot`]).
+                    let (wait, looks) = next_look(hot(heap_key, index, frame), looks);
+                    tells.tell(index, write, match wait {
+                        Some(wait) => Told::Recheck(frame + wait, (at, len, print, looks, uploaded, mapped)),
+                        // One partly mapped waits for more of it, as before.
+                        None => Told::Done((mapped != 0).then_some((frame + 1, mapped))),
                     });
                     continue;
                 }
+                changed_in_place = mapped != 0;
                 if recheck_soon() {
                     again_in = 1;
                 }
+                hot_note(heap_key, index, frame);
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
@@ -2705,7 +2850,7 @@ impl State {
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    if !changed_in_place && mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         tells.tell(index, write, Told::Later(frame, most));
                         continue;
@@ -2713,7 +2858,7 @@ impl State {
                     if !crate::texture::committed(address as *const u8, 1) {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
-                    partly = Some(mapped);
+                    partly = Some((address, len, mapped));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -2743,7 +2888,13 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // A new texture the title fills is made from its small
+                // levels instead of waiting (`VICTORY_SMALL_WHEN_FULL`,
+                // `resource::make_small`): its slot shows it, blurred, not
+                // the neutral texture or the texture it showed before; it
+                // grows when there is room.
+                let small = !has_its_texture && make_small_for(heap, index, &mut small_made, memory);
+                if !has_its_texture && !small {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2758,13 +2909,15 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if has_its_texture {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // A slot that shows the texture by an earlier view of it (one
@@ -2813,6 +2966,24 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // What the queue is told of an uploaded slot: looked at again by
+            // fingerprint, its whole span (`whole_span`) or, uploaded partly
+            // mapped with `VICTORY_RECHECK_PARTLY=1`, what was mapped of it
+            // with those bytes; else `again`, as before.
+            let recheck = |again: Option<(u64, u64)>, whole_span: Option<(u64, u64)>| {
+                let (span, mapped) = match partly {
+                    Some((at, len, mapped)) if crate::descriptor::host::recheck_partly() => (Some((at, len)), mapped),
+                    Some(_) => (None, 0),
+                    None => (whole_span, 0),
+                };
+                match span.filter(|_| heap_recheck()) {
+                    Some((at, len)) => {
+                        let print = crate::texture::fingerprint(at, len);
+                        Told::Recheck(frame + again_in, (at, len, print, 0, frame, mapped))
+                    }
+                    None => Told::Done(again),
+                }
+            };
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -2827,16 +2998,9 @@ impl State {
                 } else {
                     at_once();
                 }
-                let again = partly.map(|mapped| (frame + 1, mapped));
+                let again = partly.map(|(_, _, mapped)| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                let what = match memory {
-                    Some((at, len)) => {
-                        let print = crate::texture::fingerprint(at, len);
-                        Told::Recheck(frame + again_in, (at, len), print, 0, frame)
-                    }
-                    None => Told::Done(again),
-                };
-                tells.tell(index, write, what);
+                tells.tell(index, write, recheck(again, memory));
                 continue;
             }
             // The first upload of a texture no list has used: on a queue of
@@ -2906,7 +3070,7 @@ impl State {
             // more of it is mapped; a texture object at an address the
             // title mapped: again in 120 frames, as before).
             let again = match partly {
-                Some(mapped) => Some((frame + 1, mapped)),
+                Some((_, _, mapped)) => Some((frame + 1, mapped)),
                 None => (!whole).then_some((frame + 120, 0)),
             };
             if again.is_some() {
@@ -2940,15 +3104,9 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            let what = match memory {
-                // Whole and uploaded: looked at again (see above).
-                Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
-                    Told::Recheck(frame + again_in, (at, len), print, 0, frame)
-                }
-                None => Told::Done(again),
-            };
-            tells.tell(index, write, what);
+            // Uploaded whole (or partly, `VICTORY_RECHECK_PARTLY`): looked at
+            // again (see above).
+            tells.tell(index, write, recheck(again, memory));
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
@@ -5215,5 +5373,33 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod hot_tests {
+    use super::{HOT_FRAMES, RECHECK_FRAMES, hot_rule, next_look};
+
+    /// A slot found changed is hot for [`HOT_FRAMES`] after its last change,
+    /// then forgotten (`VICTORY_RECHECK_HOT`, cxchhh).
+    #[test]
+    fn a_changed_slot_is_hot_for_a_while() {
+        let mut map = std::collections::HashMap::new();
+        assert!(!hot_rule(&mut map, (1, 136), 10));
+        map.insert((1, 136), 10);
+        assert!(hot_rule(&mut map, (1, 136), 10));
+        assert!(hot_rule(&mut map, (1, 136), 10 + HOT_FRAMES));
+        assert!(!hot_rule(&mut map, (2, 136), 20), "another heap's slot");
+        assert!(!hot_rule(&mut map, (1, 136), 11 + HOT_FRAMES));
+        assert!(map.is_empty(), "forgotten once cold");
+    }
+
+    /// Hot: the next frame, the looks not counted; cold: the steps as before.
+    #[test]
+    fn the_next_look_of_a_hot_slot_is_the_next_frame() {
+        assert_eq!(next_look(true, 2), (Some(1), 2));
+        assert_eq!(next_look(false, 0), (Some(RECHECK_FRAMES[1]), 1));
+        assert_eq!(next_look(false, 3), (Some(RECHECK_FRAMES[4]), 4));
+        assert_eq!(next_look(false, 4), (None, 5));
     }
 }
