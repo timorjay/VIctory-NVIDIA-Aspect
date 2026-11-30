@@ -130,7 +130,7 @@ Take these only where a checkpoint shows their thread or the card limits the fra
 | Item | What | Why it waits | Status |
 |---|---|---|---|
 | R1-R4 | The ray-tracing structure builder on NVIDIA (nightmarecatt) | About 10 fps outdoors: an opt-in quality mode, not a default | **in, opt-in** (`47a28c3`): inert without `VICTORY_BVH_BUILDER=1`. The builder runs here only with `VICTORY_FIRSTLANE_OWN=1` too (without it 3 of its 53 programs do not translate: a first-lane read where not every lane runs); then 19.0 fps against about 21.4, no crash, captures right. One crash in the first, cold, builder-on run (before the world, a write to 0 in the title; the builder was not running yet) did not come back in five runs |
-| #24, #72 | Title patches (submission merge; streaming ring and caps) | They rewrite the title's code in memory at fixed offsets of build 1.0.2.1: confirm the build, decide on a patch framework | **decision for the user**, not started |
+| #24, #72 | Title patches (submission merge; streaming ring and caps) | They rewrite the title's code in memory at fixed offsets of build 1.0.2.1: confirm the build, decide on a patch framework | **Decided 2026-11-30: to try** (the user has build 1.0.2.1); kept if they measure a gain. Source: ReTerryDavis/ReVIctory at `ed2a9f1` (`crates/victory-loader`, `submit_merge.rs`, `stream_limits.rs`; `docs/title-patch-candidates.md`) |
 | #75 | Fat LTO, one codegen unit | Build time; measure once | **not taken**: pairs 1-3 -0.1, +1.0, -0.5 fps (pair 4 disturbed by builds); no gain for much longer builds. Branch and its caches deleted |
 | P5 | Reflection stand-in without rays | A stand-in: by eye, with the user | decision |
 | P13 | Empty vehicle palettes fall back to palette 0 | Only if lime cars show here | n/a until seen |
@@ -179,7 +179,7 @@ against `main` at `bb33b71` (evidence in the session's scratchpad, `doc2-src/tri
 | Already here | #3 (`PLACED_SNAPSHOT`, `PLACED_ORDER` exist), #7 (`MAP_SAME_SKIP`, `MAP_BATCH`: nothing to act on here), #8 (`SAMPLER_ORDER`, probably), #16 in part (`FORWARD_PLACED`), #30 (`FILE_BUFFERED`), P19 (`STALE_FOOTPRINT`) |
 | Settings to A/B | #2 `CARD_STEPS=1` (launcher: 2), #3 `PLACED_SNAPSHOT=1` with `PLACED_ORDER` (only the snapshot alone was measured, +0.73), P13 `RELOOK_MS` (20,000; only if grey textures stay), P20 `TEXTURE_AWAY_MS` (3,000; only if faces vanish) |
 | Do not apply here | #1 (no upload pool here), #4, #13, #18, #20, #21 (memory by address serves only the builder), #9 (declined before), #12, #23 (designs), #14 (acts at 20 GiB or less), #15, #25 (no GPU upload heaps on Windows 10 19044), #24 (warm cache), #26, #27, #35 (little streaming), #31 (card time), #34 (Wine), P12 (the title falls back to method 0x1f0, which exists here), P21 (no target aliasing), 6f179dd1 of P16 (no NaN guard on typed stores) |
-| Decisions for the user | P8 (a per-pixel miss stand-in: new work), P11 (DLSS Ray Reconstruction: no Streamline here), P18 (HDR10 output), R1 (Broadside's native ray tracing against the nightmarecatt route already in) |
+| Decisions for the user | **Decided 2026-11-30:** P8 (a per-pixel miss stand-in: new work) **to build**: the floor grain shows indoors in the test scene. P11 (DLSS Ray Reconstruction) **dropped for now**: ghosting and smearing would cost picture; keep in mind. P18 (HDR10 output) **skipped**: no HDR display. R1 (Broadside's native ray tracing) **to compare** with the nightmarecatt builder already in, on frame time and picture; dropped if the picture is the same and it is slower |
 | Large, later | #10 (content-keyed tables, aims at `State::tables`, 42 % of the recording threads), #11, P4 (pipelines from pieces), P22, #16's card-step redirect |
 
 Port groups (no shared files between groups):
@@ -191,6 +191,33 @@ Port groups (no shared files between groups):
 | C: translator | P16 (TaynanGT), P10, P3 (upstream 64d4931b, shader part), #5 optional | **merged** (`0a69d91`): v_fmac modifiers and wave64 bpermute (no switch), `WATER_TILE_SLOTS` and `LDS_LOOP_ATOMICS` on, in the cache key; #5 not taken (warm-up only) |
 | D: HLE, guards, builder | P7 (RAZDA4A 06c48b53), #32 (77d7fd44), R3 (Broadside `PLACE_TAKEN`: a real bug here, `hold` inserts `taken: 0`), R2 (`MEMORY_LAND_SENT`) | **merged** (`62d3745`): `PLACE_TAKEN` on (builder only), `MEMORY_LAND_SENT` off, P7's page-number reuse (past the limit only), `DSTORAGE_STAGING_ALL` on; `WRITTEN_UNGUARDED`, `UNDER_PARTS`, `XMA_VOICE_BITS` off, in the umbrella |
 | Small, low | #19 (`UNDER_PARTS`), #28 (XMA table), #29 (DirectStorage cap), #33 (micro-tile offsets): with the groups where their files fall, under the umbrella | #19, #28 in group D; #29 on; #33 does not apply (no micro-tile path here) |
+
+## 7. The codebase analysis (2026-11-30)
+
+A profile of the build after both lists (60 s, Series S 1080p, warm cache; `VICTORY_PROFILE`), then each idea checked
+against the title before any port:
+
+- **Where the frame goes.** About 48 ms a frame, the card busy about 6 ms of it: the CPU sets the frame. The five
+  recording threads are about 62 % busy; of their samples, `State::bind` 49 % (`State::tables` 40 %, of it
+  `HostHeap::make_listed` 19 %, a third of that in the driver's view creation), the title's own code 13 %, waits the
+  rest. The submitting thread is 88 % in `queue::execute`: memory coherence (`shadow::wide_each`, `Spread`,
+  `Shadow::update`, the write watch) about 40 %, the driver about 20 %, waits on its helpers and locks about 30 %.
+  About 22,000 views a frame are made through the driver for lists' tables, none twice in a frame.
+- **Root signatures** (`ff14474`): all 40 kinds the title makes are version 1.1, and every one of their table ranges is
+  `DESCRIPTORS_VOLATILE`; many set the heap-directly-indexed flags. The title promises nothing static about its
+  descriptors: tables built once per list, or limited to the slots tables reach, do not apply. The per-draw and
+  at-submission work is what the title's declarations require.
+- **Tables holding constant views** are made afresh per draw because the host wants 256-byte constant buffers and
+  the title packs its constants at 16. Showing aligned ones from the title's slots was built and counted: 252 a frame
+  aligned against 16,115 that are not. Not kept (reverted).
+- **Memory classes.** The title's memory: CPU-only (`0x4`), cached GPU-noncoherent (`0x2004`, about 4 GB), coherent
+  (`0x22004`, about 2.5 GB) and write-combined (`0x2404`, about 2.2 GB); no GPU-read-only memory, so nothing to cut
+  there. Skipping the write watch on CPU-only memory saves little: those ranges are never asked.
+- **DirectStorage workers** use about 0.1 of a core in play: nothing to move off the frame's cores.
+- **Load time:** the archive reads through the file cache (`4942c44`) cut about 8 s; reading the archives ahead in
+  large requests is left for a cold-cache measurement.
+- **Ported and measured next:** the title patches #24 and #72 (`88b5b5f`), R1 (`0564fa4`, a layer on the builder route,
+  not a separate one: compared with `BVH_MISS=0` on both sides). P8 waits for the scene where the floor grain shows.
 
 ## 5. Log
 
@@ -215,3 +242,5 @@ Port groups (no shared files between groups):
 | 2026-11-30 | After part 2's merges (cold caches warmed): the umbrella with seven items -1.38/-2.35 and -1.11/-0.71 ms of frame (about -1.4 +- 0.7), `PLACED_SNAPSHOT` -0.35/-1.70 and -0.39/-1.01, `PLACED_ORDER` -0.59/-0.63 and -1.06/-0.13. `DIRECT_MEMO` acts: 52,993 of about 55,900 direct entries a frame left as the list had them. No crash or device loss. Splitting the umbrella next |
 | 2026-11-30 | The umbrella split (900 s): `DIRECT_MEMO` -0.80/-1.11, +0.14/-1.76, -0.56/-2.45 ms of frame, CPU -22 and -27 ms a frame: on by default (`003098b`). `XMA_VOICE_BITS` -2.24/-1.74 then -0.02/-0.50, `WRITTEN_UNGUARDED` +0.01/-0.35, `UNDER_PARTS` +0.58/+0.02: off. Launch A/B of part 2 as a whole (`7ce7137` against `003098b`, three 300 s pairs): median fps -1.4 (-4.7 to 1.9, no clear difference; one new run at 19.7), lowest 5 % +0.7 (0.4 to 1.0), p95 frame -3.8 ms (-8.1 to 0.4); no warnings either build alone, frames at matching times the same picture (the largest differences are cutscene shots a moment apart). The settings at launch measured next |
 | 2026-11-30 | Settings at launch (three pairs each): `FILE_BUFFERED=1` with `LAND_THREADS=6`, `UNDER_THREADS=8`: world -7.9 s (-10.7 to -5.0), fps 0.0; `FILE_BUFFERED` alone: world at 43-45 s against 51-67 s, so the launcher sets it (`4942c44`), the thread counts not. `CARD_STEPS=1`: +0.4 fps (-2.0 to 2.8), the launcher keeps 2. P13 and P20 not needed (no grey textures or vanishing faces seen). **Both lists done.** Open: the watch tests' race, the cold builder crash, `WC_NO_BACK`'s lime cars (no far traffic in the test scene). For the user: P8, P11, P18, R1, #24, #72. Next: a profile-led analysis of the whole codebase |
+| 2026-11-30 | The user's decisions: P8 to build, P11 dropped for now, P18 skipped, R1 to compare with the builder already in (frame time and picture), #24 and #72 to try. Order: the codebase profile (running), then the title patches and R1 in parallel worktrees, P8 here |
+| 2026-11-30 | The codebase analysis (section 7): the frame is set by the CPU; the title's root signatures declare every table volatile, so the table work stays; aligned constant views in tables are 1.5 % (reverted). Title patches and R1 merged off; launch A/Bs running: `TITLE_SUBMIT_MERGE`, the streaming patches, R1 against the builder |
