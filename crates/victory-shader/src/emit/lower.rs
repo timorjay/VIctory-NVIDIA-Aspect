@@ -96,6 +96,9 @@ pub(crate) struct Lowered {
     /// Whether a loop stopped at the limit leaves the program ([`Lower::abort_block`]).
     #[cfg(test)]
     pub aborts: bool,
+    /// Image store channels scrubbed with their infinity kept ([`Lower::scrub_nan_stored`]).
+    #[cfg(test)]
+    pub stores_keeping_infinity: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -138,6 +141,10 @@ pub(crate) fn nan_scrub() -> bool {
 /// made it, 3 as 1 but an infinity made the largest value every float
 /// target format holds, with its sign, instead of 0 ([`Lower::scrub_nan`]).
 fn nan_scrub_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_NAN_SCRUB.get() {
+        return mode;
+    }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var_os("VICTORY_NAN_SCRUB") {
         Some(v) if v == "1" => 1,
@@ -145,6 +152,36 @@ fn nan_scrub_mode() -> u8 {
         Some(v) if v == "3" => 3,
         _ => 0,
     })
+}
+
+thread_local! {
+    /// A test's [`nan_scrub_mode`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// A test's [`nan_scrub_stores_keep_infinity`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB_STORE_INF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the floats an image store writes keep an infinity, as on the console, while
+/// `VICTORY_NAN_SCRUB` still makes NaN 0 there (`Lower::scrub_nan_stored`). On by default;
+/// `VICTORY_NAN_SCRUB_STORE_INF=0`: an infinity there is scrubbed as a colour's is (0, or
+/// ±64512 with mode 3), as before. The colours a pixel program writes are as before.
+///
+/// Why (voidopcode/vilocity 767369a, another fork): the water's plain
+/// transmission volumetrics (6871d6e4b3ac9a10, a10179ab7eda0dc3) store an infinity for "no
+/// surface along this ray". Scrubbed, toward the sun it was a surface close by (or 65 km off
+/// held at a large value), the light crossed that volume and none was left: a black disc where
+/// the sun is. Read once; part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does). A test's own with `TEST_NAN_SCRUB_STORE_INF`.
+// shortcut: an infinity an image store writes into a buffer the title blends into later
+// passes (bloom, exposure) is kept too; the scrub's 11/26 note (`Lower::scrub_nan`) saw the
+// whole picture go white from such an infinity in a colour. Switch it off if that returns.
+fn nan_scrub_stores_keep_infinity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB_STORE_INF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_STORE_INF").is_none_or(|v| v != "0"))
 }
 
 fn counted_in_threads(parts: &Parts) -> bool {
@@ -447,6 +484,9 @@ struct Lower<'a> {
     /// The meetings [`Self::lds_looped`] made fences.
     #[cfg(test)]
     meetings_looped: u32,
+    /// Image store channels [`Self::scrub_nan_stored`] scrubbed keeping an infinity.
+    #[cfg(test)]
+    stores_keeping_infinity: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -2225,6 +2265,8 @@ impl<'a> Lower<'a> {
             lds_looped: if split_lds { lds_looped } else { HashSet::new() },
             #[cfg(test)]
             meetings_looped: 0,
+            #[cfg(test)]
+            stores_keeping_infinity: 0,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -3025,6 +3067,8 @@ impl<'a> Lower<'a> {
             exit_caps: self.exit_caps.len(),
             #[cfg(test)]
             aborts: self.abort.is_some(),
+            #[cfg(test)]
+            stores_keeping_infinity: self.stores_keeping_infinity,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -11823,7 +11867,8 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            // LOCAL: `VICTORY_NAN_SCRUB=1` (see `scrub_nan`). With `2`, a
+            // LOCAL: `VICTORY_NAN_SCRUB=1` (see `scrub_nan`, and
+            // `scrub_nan_stored`: an infinity stays one). With `2`, a
             // channel no float operation made is stored as it is: integer
             // data (packed R9G9B9E5 or RGBA8 in an R32_UINT image, IDs) can
             // have a NaN's bits, and 1 makes such a word 0.
@@ -11831,7 +11876,7 @@ impl<'a> Lower<'a> {
                 if nan_scrub_mode() == 2 && !float {
                     continue;
                 }
-                *v = self.scrub_nan(*v);
+                *v = self.scrub_nan_stored(*v);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -13059,6 +13104,23 @@ impl<'a> Lower<'a> {
             return self.s.m.select(c, nan, zero, finite);
         }
         self.s.m.select(c, bad, zero, f)
+    }
+
+    /// [`Self::scrub_nan`] of a float an image store writes: NaN is 0, an
+    /// infinity stays one, as on the console ([`nan_scrub_stores_keep_infinity`];
+    /// off: as a colour, with every mode's infinity rule).
+    fn scrub_nan_stored(&mut self, f: V) -> V {
+        if !nan_scrub() || !nan_scrub_stores_keep_infinity() {
+            return self.scrub_nan(f);
+        }
+        #[cfg(test)]
+        {
+            self.stores_keeping_infinity += 1;
+        }
+        let c = self.cur;
+        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, nan, zero, f)
     }
 
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {

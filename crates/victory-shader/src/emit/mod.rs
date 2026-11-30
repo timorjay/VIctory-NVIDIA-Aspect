@@ -1747,6 +1747,122 @@ mod tests {
         assert!(lower(unmarked).is_err());
     }
 
+    /// With `VICTORY_NAN_SCRUB` on, the floats an image store writes keep an
+    /// infinity and only NaN becomes 0 (`VICTORY_NAN_SCRUB_STORE_INF`, on by
+    /// default; voidopcode/vilocity 767369a): the water's volumetrics store
+    /// one for "no surface along this ray". Off, they are scrubbed as a
+    /// colour is, as before. The colour the program exports is scrubbed as
+    /// before either way, and with the scrub off nothing changes. dxil.dll,
+    /// where there is one, takes each.
+    #[test]
+    fn image_stores_keep_their_infinities_under_the_nan_scrub() {
+        let words = [
+            0xBE82_0300u32, // s_mov_b32 s2, s0
+            0xBE83_0380,    // s_mov_b32 s3, 0
+            0xF40C_0201,    // s_load_dwordx8 s[8:15], s[2:3], 0
+            0xFA00_0000,
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xF000_3F88, // image_load v[2:5], v[0:1], s[8:15] dmask:0xf 2D glc dlc
+            0x0002_0200,
+            0x0604_04F2, // v_add_f32 v2, 1.0, v2
+            0xF020_3F08, // image_store v[2:5], v[0:1], s[8:15] dmask:0xf 2D glc
+            0x0002_0200,
+            0xF800_180F, // exp mrt0 v2, v2, v2, v2 done vm
+            0x0202_0202,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![crate::native::UsedResource {
+                kind: crate::native::ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        let mut translate = |mode: u8, keep: bool| {
+            let before = (
+                lower::TEST_NAN_SCRUB.replace(Some(mode)),
+                lower::TEST_NAN_SCRUB_STORE_INF.replace(Some(keep)),
+            );
+            let l = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![target.clone()],
+                prims: vec![],
+                mesh_stride: 0,
+            });
+            lower::TEST_NAN_SCRUB.set(before.0);
+            lower::TEST_NAN_SCRUB_STORE_INF.set(before.1);
+            let l = l.unwrap_or_else(|e| panic!("mode {mode}, keep {keep}: {e}"));
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut l.dxil.clone())
+                    .unwrap_or_else(|e| panic!("mode {mode}, keep {keep}: {e}"));
+            }
+            (l.stores_keeping_infinity, l.dxil)
+        };
+        // Every channel the store writes (mode 2: those a float operation made).
+        for (mode, kept) in [(1, 4), (2, 1), (3, 4)] {
+            let (n, on) = translate(mode, true);
+            assert_eq!(n, kept, "mode {mode}");
+            let (n, off) = translate(mode, false);
+            assert_eq!(n, 0, "mode {mode}, off");
+            assert_ne!(on, off, "mode {mode}: the store's scrub differs");
+        }
+        let (n, on) = translate(0, true);
+        let (_, off) = translate(0, false);
+        assert_eq!(n, 0);
+        assert_eq!(on, off, "no scrub: nothing changes");
+    }
+
     #[test]
     fn immediate_sampler_slots_distinguish_comparison_uses() {
         let words = [

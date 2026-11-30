@@ -149,6 +149,9 @@ fn build() -> [u8; 32] {
             // trustno1-coder/VIctory-NVIDIA 6bbb6bca: mesh loops closed by a jump stop at the
             // limit through their own exit, not a `ret`.
             "VICTORY_MESH_LOOP_EXITS",
+            // voidopcode/vilocity 767369a (another fork): image stores
+            // keep their infinities under the NaN scrub.
+            "VICTORY_NAN_SCRUB_STORE_INF",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
