@@ -1240,6 +1240,16 @@ fn constant_of(i: u32, generation: u32) -> View {
 /// grew by some 1,900 a second (run heap2: shader views' word 3, the
 /// padding before the union, took 70,000 values in 500,000 shapes, word 9
 /// 23,000).
+///
+/// The view's words 12 to 15, past its address, are the console's own
+/// (its view's image format and memory type words and its level-of-detail
+/// hints, as crossducking/RAZDA4A-XEN 5e19c4a3 reads the console's
+/// `d3d12_xs.h`): no host view reads them (`descriptor::host` makes views
+/// from words 0-9 and the address, `crate::resource::first_mip` from word
+/// 4), so they are zeroed too, and views that differ only there share a
+/// shape (`VICTORY_PLACED_CANONICAL`, on unless `0`, read once;
+/// RAZDA4A's `canonical_placed`, by crossducking). The diagnostics line
+/// "placed view shapes" counts what each word takes.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
@@ -1253,11 +1263,22 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
         if !unordered {
             rest[3] = 0;
         }
+        if placed_canonical() {
+            rest[10..].fill(0);
+        }
     }
     (
         (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
+}
+
+/// Whether placed views' words 12 to 15 are left out of their shape
+/// ([`shape_of`]; `VICTORY_PLACED_CANONICAL`, on unless `0`, read once:
+/// the shapes are keys, so it is not switched while the title runs).
+fn placed_canonical() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_CANONICAL").is_none_or(|v| v != "0"))
 }
 
 /// How many of a view description's first ten words mean anything for a
@@ -2616,11 +2637,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        // (Its filler and padding words zero: what the shapes keep of them.)
+        // (Its filler, padding and console words 12-15 zero: what the
+        // shapes keep of them.)
         let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         desc[3] = 0;
+        desc[12..].fill(0);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2648,6 +2671,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         create_placed_srv(null, &stack_left, &padded, at);
         assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
         assert_eq!(shapes(), 1, "filler and padding are not part of a shape");
+        // Nor the console's words 12-15 (its level-of-detail hints, say;
+        // `VICTORY_PLACED_CANONICAL`, crossducking/RAZDA4A-XEN 5e19c4a3).
+        if placed_canonical() {
+            for n in 0..1_000u32 {
+                let mut hinted = desc;
+                hinted[12..].copy_from_slice(&[n & 0xff, n >> 8, (n as f32 * 0.013).to_bits(), n]);
+                create_placed_srv(null, &resource, &hinted, at);
+                assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            }
+            assert_eq!(shapes(), 1, "words 12-15 are not part of a shape");
+        }
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
         assert_eq!(view(at), Some(View::Placed(true, resource, desc)));

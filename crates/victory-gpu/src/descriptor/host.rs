@@ -556,6 +556,14 @@ fn holding_lost(heap: usize, index: u32, key: u64, why: &'static str) {
     }
 }
 
+/// Slots that waited for an upload ahead of the lists
+/// (`crate::texture::ahead`) that failed or found nothing to upload
+/// (`VICTORY_AHEAD_REQUEUE`): `(heap, slot, handle, record key)`, made due
+/// again by the next texture pass ([`HostHeap::texture_slots_remapped`]),
+/// where they showed the neutral texture until another write or look
+/// brought them back (from crossducking/RAZDA4A-XEN 75333d7b).
+static AHEAD_REQUEUE: Mutex<Vec<(usize, u32, u64, u64)>> = Mutex::new(Vec::new());
+
 /// Makes the slots whose new texture's upload has run
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
@@ -2487,7 +2495,8 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
+        let requeued = || !AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || requeued())
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2559,14 +2568,18 @@ impl HostHeap {
     /// texture streamed into the place of another of the same description
     /// is uploaded although no descriptor says so. Slots tables read are
     /// left to their draws. Returns how many slots it made due.
+    /// The slots of this heap whose upload ahead of the lists failed
+    /// ([`AHEAD_REQUEUE`]) are made due now, if the title's record is as
+    /// it was and no table read them lately (their draws upload them).
     /// shortcut: the ranges are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        let requeued = self.texture_slots_requeued(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
-            return 0;
+            return requeued;
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
@@ -2581,7 +2594,32 @@ impl HostHeap {
             textures.changed(slot, frame, frame + 1);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
-        slots.len()
+        slots.len() + requeued
+    }
+
+    /// [`HostHeap::texture_slots_remapped`]'s part for [`AHEAD_REQUEUE`];
+    /// how many slots it made due.
+    fn texture_slots_requeued(&self, frame: u64) -> usize {
+        let mine: Vec<(usize, u32, u64, u64)> = {
+            let mut pending = AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return 0;
+            }
+            let own = std::ptr::from_ref(self) as usize;
+            let (mine, rest) = pending.drain(..).partition(|&(heap, ..)| heap == own);
+            *pending = rest;
+            mine
+        };
+        let due: Vec<u32> = mine
+            .into_iter()
+            .filter(|&(_, index, handle, key)| key != 0 && record_key(handle) == key && !self.tabled_lately(index, frame))
+            .map(|(_, index, ..)| index)
+            .collect();
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &index in &due {
+            textures.changed(index, frame, frame);
+        }
+        due.len()
     }
 
     /// Makes the slots of the textures filled with less than was mapped
@@ -2920,6 +2958,8 @@ impl HostHeap {
             let flip = Flip { after: 0, heap, index, handle, key, late };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
+        // Failed, or nothing to upload (`VICTORY_AHEAD_REQUEUE`): due again.
+        job.on_fail(move || AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((heap, index, handle, key)));
     }
 
     /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
@@ -5085,14 +5125,59 @@ fn buffer_uav(
     Some(Some(shadow.buffer.clone()))
 }
 
+/// Whether the host lets a shader view of a typed texture name another
+/// format of its family (`D3D12_OPTIONS3.CastingFullyTypedFormatSupported`,
+/// D3D12's relaxed casting of fully typed formats: within a family, never
+/// between FLOAT and other types nor UNORM and SNORM), which [`fits`] uses
+/// for sRGB and linear twins only (`VICTORY_SRGB_CAST`, on unless `0`;
+/// TaynanGT, from Marvisak #331). Asked once.
+fn casts_typed() -> bool {
+    static CASTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CASTS.get_or_init(|| {
+        if !crate::toggled!("VICTORY_SRGB_CAST") {
+            return false;
+        }
+        let Some(host) = host() else { return false };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: the query writes its own structure of the given size.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        let casts = asked.is_ok() && options.CastingFullyTypedFormatSupported.as_bool();
+        if !casts {
+            tracing::warn!(
+                "the host does not cast typed formats: sRGB views of linear textures (and the reverse) read in the texture's own format"
+            );
+        }
+        casts
+    })
+}
+
+/// Whether a shader view of a typed texture of format `own` keeps its
+/// own `view` format instead of taking the texture's: only an sRGB or
+/// linear twin ([`crate::resource::srgb_twins`]) of a shader-resource view,
+/// where the host `casts` (sRGB formats have no unordered views; asked
+/// last, so other views never ask the host).
+fn keeps_twin(view: u32, own: u32, unordered: bool, casts: impl FnOnce() -> bool) -> bool {
+    !unordered && view != own && crate::resource::srgb_twins(view, own) && casts()
+}
+
 /// Whether the host can make a shader (or unordered access) view of
 /// `texture` in `format` (none: the texture's own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
-/// typed resource's. A view of a typed texture in another format of its
-/// family takes the texture's format.
-/// shortcut: such a view (sRGB of UNORM, say) reads without its
-/// conversion; cast with castable formats if colors come out wrong.
+/// typed resource's, but for the casts it allows. A view of a typed
+/// texture in another format of its family takes the texture's format,
+/// unless it is the texture's sRGB or linear twin and the host casts
+/// ([`casts_typed`], [`keeps_twin`]): then it reads with (or without) the
+/// sRGB curve as on the console, where it used to read without its
+/// conversion (TaynanGT, from Marvisak #331).
+/// shortcut: other casts within a family (UINT of UNORM, say) read as the
+/// texture's own format.
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -5153,6 +5238,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     if let Some(format) = format
         && !typeless
+        && !keeps_twin(view, own, unordered, casts_typed)
     {
         *format = d.Format;
     }
@@ -6080,6 +6166,23 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an sRGB or linear twin of a shader-resource view keeps its own
+    /// format, and only where the host casts; the host is asked only then.
+    #[test]
+    fn only_srgb_twins_keep_their_format_where_the_host_casts() {
+        let never = || -> bool { panic!("asked the host for a view that is no twin") };
+        // R8G8B8A8_UNORM_SRGB of R8G8B8A8_UNORM and the reverse; BC1's twins.
+        for (view, own) in [(29, 28), (28, 29), (91, 87), (93, 88), (72, 71), (98, 99)] {
+            assert!(keeps_twin(view, own, false, || true));
+            assert!(!keeps_twin(view, own, false, || false));
+            assert!(!keeps_twin(view, own, true, never));
+        }
+        // UINT of UNORM, the same format, SNORM of UNORM: the texture's own.
+        for (view, own) in [(30, 28), (28, 28), (31, 28), (90, 87)] {
+            assert!(!keeps_twin(view, own, false, never));
+        }
+    }
 
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.

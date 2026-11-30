@@ -948,6 +948,15 @@ pub struct Format {
 /// By DXGI format number. `None` for 96-bit, 1-bit, packed 4:2:2 and video
 /// formats.
 ///
+/// The console's own numbers past PC's list (crossducking/RAZDA4A-XEN
+/// b622a74f): 189 is R10G10B10_SNORM_A2_UNORM (4 bytes) and 190 R4G4_UNORM
+/// (1 byte), as DirectXTex names them (`XBOX_DXGI_FORMAT_*`); on the PC the
+/// same numbers are the sampler-feedback formats, so the host texture
+/// still needs a stand-in (`victory-gpu`'s `pc_format` passes them on).
+/// 191 is left out: RAZDA4A and upstream's notes read it as a 4-byte
+/// "R24G8_UNORM", but DXGI's (and DirectXTex's, Xbox included) 191 is
+/// A4B4G4R4_UNORM, 2 bytes; neither size is shown for the console.
+///
 /// shortcut: those formats have no layout here; add them when a title uses
 /// one.
 pub fn format(dxgi: u32) -> Option<Format> {
@@ -955,10 +964,10 @@ pub fn format(dxgi: u32) -> Option<Format> {
         1..=4 => (16, 1, false),
         9..=18 => (8, 1, false),
         19..=22 | 44..=47 => (4, 1, true),
-        23..=43 | 67 | 87..=93 | 116 | 117 => (4, 1, false),
+        23..=43 | 67 | 87..=93 | 116 | 117 | 189 => (4, 1, false),
         48..=59 | 85 | 86 | 115 => (2, 1, false),
         118..=120 => (2, 1, true),
-        60..=65 => (1, 1, false),
+        60..=65 | 190 => (1, 1, false),
         70..=72 | 79..=81 => (8, 4, false),
         73..=78 | 82..=84 | 94..=99 => (16, 4, false),
         _ => return None,
@@ -1062,6 +1071,17 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The console's 189 (R10G10B10_SNORM_A2_UNORM) and 190 (R4G4_UNORM)
+    /// have layouts; 191, whose size is in doubt, has none yet.
+    #[test]
+    fn console_formats_have_layouts() {
+        for (dxgi, bytes) in [(189, 4), (190, 1)] {
+            let f = format(dxgi).unwrap();
+            assert_eq!((f.bytes, f.block, f.stencil), (bytes, 1, false));
+        }
+        assert_eq!(format(191), None);
+    }
 
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
         Desc {
