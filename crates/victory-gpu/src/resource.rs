@@ -3639,6 +3639,11 @@ impl HostTexture {
         self.flags
     }
 
+    /// The bytes the host gives it (0 for a tiled one: counted by its tiles).
+    pub(crate) fn host_bytes(&self) -> u64 {
+        self.bytes
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
