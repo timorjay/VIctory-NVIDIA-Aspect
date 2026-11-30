@@ -48,6 +48,11 @@ $settings = @{
     # - Overbright views: without rays the light probes keep the sky's light indoors. The fog is bounded by 1.5 times
     #   the light around, and what the title left by 2 times the estimate (was 4; ambient.rs).
     VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_MOST = '2'
+    # - Eyes, skin, floors, glass and the phone mirroring the bright sky indoors: reflection rays that find nothing
+    #   take the estimate along the reflected direction instead of the sky's light (ambient.rs, Role::Miss; upstream
+    #   2db59d48). The transparent layer too (VICTORY_AMBIENT_SPECULAR_ALPHA, on). -More @{VICTORY_AMBIENT_SPECULAR='0'}
+    #   gives the title's sky back.
+    VICTORY_AMBIENT_SPECULAR = '1'
     # - Black blobs: a NaN a shader writes is made 0 before blur and the temporal upscaler spread it (emit/lower.rs).
     VICTORY_NAN_SCRUB = '1'
     # Wait for new shaders rather than skip their draws (a hitch the first time a place is seen). Each pipeline is

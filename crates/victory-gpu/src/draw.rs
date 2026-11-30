@@ -428,6 +428,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Direct table entries brought up to date in this list, and as of what
+    /// (`VICTORY_DIRECT_MEMO`, [`State::table_entry_memo`]).
+    direct_ready: std::collections::HashMap<(u64, ResourceType), DirectReady, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -496,6 +499,13 @@ static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::n
 #[cfg(feature = "diagnostics")]
 pub(crate) fn bind_line(frames: f64) {
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
+    let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
+    if kept + made > 0.0 {
+        tracing::info!(
+            "direct table entries per frame: {kept:.0} left as the list had them, {made:.0} brought up to date \
+             (VICTORY_DIRECT_MEMO)"
+        );
+    }
     if !bind_dirty() && !bind_scratch() && set + skipped + scratch == 0.0 {
         return;
     }
@@ -542,6 +552,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.direct_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1286,13 +1297,16 @@ impl State {
         // it did); everything else starts as made. A list is reset and fills
         // its maps again many times a second (list review RC-4).
         let mut fresh_tables = std::mem::take(&mut self.fresh_tables);
+        let mut direct_ready = std::mem::take(&mut self.direct_ready);
         let mut root_srv_slots = std::mem::take(&mut self.root_srv_slots);
         let mut root_uav_slots = std::mem::take(&mut self.root_uav_slots);
         fresh_tables.clear();
+        direct_ready.clear();
         root_srv_slots.clear();
         root_uav_slots.clear();
         *self = State::default();
         self.fresh_tables = fresh_tables;
+        self.direct_ready = direct_ready;
         self.root_srv_slots = root_srv_slots;
         self.root_uav_slots = root_uav_slots;
         self.pipeline = pipeline as usize;
@@ -3254,17 +3268,61 @@ impl State {
         }
     }
 
+    /// Which surfaces a dispatch of the reflections' miss program
+    /// (`CS_RayMiss`) is of: its first root constant
+    /// (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's);
+    /// `u32::MAX` if unknown.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
+    ///
+    /// For the miss program (`Role::Miss`) the rays' image and the depth are
+    /// searched for in its tables and in the frame's, the stencil plane of a
+    /// depth-stencil texture left out (trustno1-coder/VIctory-NVIDIA main
+    /// 829188e9; the depth made readable first, a45bea7d). The image and the
+    /// depth are only bound to views of their kind (3bf9ad49).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        // Which surfaces the miss program's rays are of (its first root
+        // constant): water's reflections are left as they are (the depth
+        // here is of what lies under it); the alpha layer's unless
+        // `VICTORY_AMBIENT_SPECULAR_ALPHA=0`.
+        if role == Role::Miss && !crate::ambient::reflections() {
+            return false;
+        }
+        let layer = match role {
+            Role::Miss => self.miss_layer(p),
+            _ => 0,
+        };
+        if role == Role::Miss
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || (crate::ambient::specular_alpha() && layer == crate::ambient::MISS_ALPHA))
+        {
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
             return false;
         };
+        // The title resources of the shader views found, by their handle: the
+        // depth the pass reads is made readable before it runs (it may still
+        // be in the depth-read state the title's draws left it in).
+        let found_views: std::cell::RefCell<Vec<(u64, usize)>> = std::cell::RefCell::default();
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -3272,7 +3330,13 @@ impl State {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
             };
-            let resource = match (kind, crate::descriptor::view(table + u64::from(offset) * 4)?) {
+            // A view of a texture the title placed in its memory is a placed
+            // record; its host texture is the one placed_texture names
+            // (upstream's run final-3: the miss program's depth and most of
+            // its textures).
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match (kind, view) {
                 (ResourceType::Srv, View::Shader(r, _))
                 | (ResourceType::Uav, View::Unordered(r, ..)) => r,
                 _ => return None,
@@ -3284,44 +3348,316 @@ impl State {
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            let handle = heap.gpu_handle((start + offset * 4) / 32);
+            if kind == ResourceType::Srv {
+                found_views.borrow_mut().push((handle.ptr, resource));
+            }
+            Some((desc, handle))
         };
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Miss => MISS_LIGHT,
         };
-        let Some((of, image)) = entry(ResourceType::Uav, at) else {
+        // Variants of the miss program bind the rays' image and the depth at
+        // other places of their tables than the one found first (upstream's
+        // run final-1: 416 of 472 dispatches had "other tables"): where the
+        // usual place has none, the first table entry of that kind that
+        // fits (a 2D R11G11B10 image; a 2D 32-bit depth twice its size).
+        // A depth-stencil texture's view of its stencil plane (formats
+        // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, or a 2D view of plane
+        // 1) is no depth: the estimate made of it puts every point far away
+        // with its normal to the camera (flat floors). Seen in upstream's
+        // capture haze2: after the _ReflectiveCaustics variant
+        // 34fb51b8a0312e82 the place (0,464) named a stencil plane.
+        // (The description's words are D3D12_SHADER_RESOURCE_VIEW_DESC's: its
+        // union starts at word 4, so a 2D view's plane is word 6.)
+        fn stencil_view(view: Option<View>) -> bool {
+            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            match view {
+                Some(View::Shader(_, Some(d))) => {
+                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+                }
+                _ => false,
+            }
+        }
+        let stencil_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            stencil_view(crate::descriptor::view(table + u64::from(offset) * 4))
+        };
+        let depth_like = |d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        | DXGI_FORMAT_R24G8_TYPELESS
+                        | DXGI_FORMAT_D24_UNORM_S8_UINT
+                )
+        };
+        // A 32-bit depth (with or without its stencil).
+        let depth_32 = |d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            matches!(
+                d.Format,
+                DXGI_FORMAT_R32_TYPELESS
+                    | DXGI_FORMAT_D32_FLOAT
+                    | DXGI_FORMAT_R32G8X24_TYPELESS
+                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            )
+        };
+        let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == kind && u.root == RootType::Table)
+                .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
+                .find(|(desc, _)| fits(desc))
+        };
+        let image = match role {
+            Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
+                scan(ResourceType::Uav, &|d| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                })
+            }),
+            _ => entry(ResourceType::Uav, at),
+        };
+        let usual_depth = |at: (u8, u32)| {
+            if stencil_at(at) {
+                static STENCIL: AtomicU64 = AtomicU64::new(0);
+                if STENCIL.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!(?role, ?at, "stand-in: the depth place names a stencil plane; another depth view of the tables is taken (counted once)");
+                }
+                None
+            } else {
+                entry(ResourceType::Srv, at)
+            }
+        };
+        // Twice the rays' image each way: the picture's size.
+        let twice = |d: &D3D12_RESOURCE_DESC, w: u64, h: u32| {
+            d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+        };
+        let depth = match role {
+            Role::Resolve => usual_depth(DEPTH).or_else(|| {
+                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
+            }),
+            Role::Miss => usual_depth(MISS_DEPTH)
+                .filter(|(d, _)| image.as_ref().is_some_and(|(i, _)| twice(d, i.Width, i.Height)))
+                .or_else(|| {
+                    // The picture's depth: twice the rays' image each way
+                    // (upstream's run final-4: a looser match took another
+                    // depth texture, which the size check then refused).
+                    let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                    scan(ResourceType::Srv, &|d| {
+                        depth_like(d) && depth_32(d) && half.is_some_and(|(w, h)| twice(d, w, h))
+                    })
+                })
+                .or_else(|| {
+                    // In the opening's cutscenes the miss program's own places
+                    // hold no depth of the picture (its usual place a 1x1
+                    // texture; upstream's run loops1: no stand-in for 80 s,
+                    // reflections of the bright sky in dark rooms and on
+                    // eyes). The picture's depth is still in the frame's
+                    // table, at a place this program does not read (capture
+                    // haze2: place 752 of table 0, the depth plane of the
+                    // depth-stencil target; place 448 its stencil plane).
+                    // So: every place of that table, the depth-stencil
+                    // target's depth plane first, then any 32-bit depth of
+                    // that size.
+                    use windows::Win32::Graphics::Dxgi::Common::{
+                        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                        DXGI_FORMAT_R32G8X24_TYPELESS,
+                    };
+                    let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+                    let Some(Root::Table(table)) = self.roots_ref(true).first() else {
+                        return None;
+                    };
+                    let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
+                        Some(m) => m.1,
+                        None => self.user_value(true, 0, RootType::Table, 0),
+                    };
+                    let mut plain = None;
+                    for offset in (0..1600u32).step_by(8) {
+                        let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+                            continue;
+                        };
+                        if stencil_view(Some(view.clone())) {
+                            continue;
+                        }
+                        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                        let View::Shader(resource, _) = view else {
+                            continue;
+                        };
+                        let Some(host) = crate::resource::host_resource(resource as This) else {
+                            continue;
+                        };
+                        // SAFETY: a live resource.
+                        let d = unsafe { host.GetDesc() };
+                        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !twice(&d, w, h) {
+                            continue;
+                        }
+                        let found = (d, heap.gpu_handle((start + offset * 4) / 32));
+                        match d.Format {
+                            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                                found_views.borrow_mut().push((found.1.ptr, resource));
+                                static WIDE: AtomicU64 = AtomicU64::new(0);
+                                if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
+                                    tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
+                                }
+                                return Some(found);
+                            }
+                            DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => {
+                                found_views.borrow_mut().push((found.1.ptr, resource));
+                                plain = Some(found);
+                            }
+                            _ => {}
+                        }
+                    }
+                    plain
+                }),
+            Role::Radiance | Role::Air => None,
+        };
+        // The rays' image alone, for a miss program whose tables hold no depth
+        // of the picture (`crate::ambient::without_depth`,
+        // `VICTORY_AMBIENT_SPECULAR_BOUND=1`).
+        let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
+            role == Role::Miss
+                && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && of.Format.0 == 26
+                && crate::ambient::without_depth(list, &Views {
+                    image,
+                    depth: None,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    depth_size: [of.Width as u32, of.Height],
+                })
+        };
+        let Some((of, image)) = image else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
             return false;
         };
         let depth = match role {
-            Role::Resolve => {
-                let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+            Role::Resolve | Role::Miss => match depth {
+                Some(found) => Some(found),
+                None => {
                     once!(?role, "no stand-in for the indirect light: missing depth SRV");
-                    return false;
-                };
-                if (seen.Width, seen.Height) != (of.Width, of.Height) {
-                    once!(?role, "no stand-in for the indirect light: depth dimensions differ");
+                    if role == Role::Miss {
+                        // With the image and no depth: the light around,
+                        // without a direction, if that is asked for.
+                        let bound = without_depth(&of, image);
+                        crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
+                        // Once per program: what its tables hold, so one
+                        // run names the place of the rays' image and of the
+                        // depth.
+                        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                        if seen.len() < 16 && !seen.contains(&p.name) {
+                            seen.push(p.name.clone());
+                            let held: Vec<String> = t
+                                .used
+                                .iter()
+                                .filter(|u| {
+                                    u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv)
+                                })
+                                .map(|u| {
+                                    let at = (u.slot, u.table_offset_dwords);
+                                    match entry(u.kind, at) {
+                                        Some((d, _)) => format!(
+                                            "{:?}{:?} {}x{} f{} dim{}{}",
+                                            u.kind,
+                                            at,
+                                            d.Width,
+                                            d.Height,
+                                            d.Format.0,
+                                            d.Dimension.0,
+                                            if stencil_at(at) { " stencil" } else { "" }
+                                        ),
+                                        None => format!("{:?}{:?} -", u.kind, at),
+                                    }
+                                })
+                                .collect();
+                            tracing::info!(program = %p.name, tables = %held.join("; "), "reflections stand-in: a miss program whose rays' image or depth was not found");
+                        }
+                        return bound;
+                    }
                     return false;
                 }
-                Some(depth)
-            }
+            },
             Role::Radiance | Role::Air => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        // The resolve's depth is of its image's size; the miss program's
+        // image is of half the picture's size, its depth (32-bit) of the
+        // whole.
+        let sizes = match (role, &depth) {
+            (Role::Miss, Some((seen, _))) => {
+                use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+                (depth_32(seen) || seen.Format == DXGI_FORMAT_R32_FLOAT)
+                    && seen.Width >= of.Width
+                    && seen.Height >= of.Height
+                    && seen.Width <= of.Width * 4
+            }
+            (_, Some((seen, _))) => (seen.Width, seen.Height) == (of.Width, of.Height),
+            (_, None) => true,
+        };
+        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            // The image is the rays', the depth found is not the picture's.
+            if without_depth(&of, image) {
+                crate::ambient::note_miss(MissNote::Bound);
+                return true;
+            }
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
             return false;
         }
-        crate::ambient::after(list, role, &Views {
+        // The depth the pass reads (Resolve and Miss; Radiance and Air read
+        // none): a shader resource, and still depth-read for the title's
+        // draws that test it (D3D12 debug layer message 538 otherwise). A
+        // texture that is no depth target takes the shader states only
+        // (upstream a45bea7d).
+        if let Some((seen, handle)) = &depth {
+            let depth_title = found_views.borrow().iter().find(|(h, _)| *h == handle.ptr).map(|&(_, r)| r);
+            if let Some(resource) = depth_title {
+                let state = if seen.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+                    DEPTH_READ | SHADER_RESOURCE
+                } else {
+                    SHADER_RESOURCE
+                };
+                crate::list::ensure_state(list, resource as This, state);
+            }
+        }
+        let depth_size = depth.as_ref().map_or([of.Width as u32, of.Height], |(seen, _)| [seen.Width as u32, seen.Height]);
+        let ran = crate::ambient::after(list, role, &Views {
             image,
-            depth,
+            depth: depth.map(|(_, handle)| handle),
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
-        })
+            depth_size,
+        });
+        if ran && role == Role::Miss {
+            crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        ran
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3728,7 +4064,7 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -3739,6 +4075,10 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // (Unordered access is never left out: each records the shader's writes.)
+        if u.kind != ResourceType::Uav && direct_memo() {
+            return self.table_entry_memo(list, u.kind, handle, host, index);
+        }
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
@@ -3747,6 +4087,68 @@ impl State {
             } else {
                 host.slot_tabled(index);
             }
+        }
+    }
+
+    /// [`State::table_entry`] with a memo per list (`VICTORY_DIRECT_MEMO`; off
+    /// by default): a direct entry whose record, the list's epoch
+    /// ([`HostList::epoch`]), the frame, the tested depth target and whether
+    /// the stage stores are all as when this list last brought it up to date
+    /// is left as it is, as a table the list made is ([`FreshTable::ready`]):
+    /// nothing in the list changed that bringing it up to date depends on.
+    /// From crossducking/RAZDA4A-XEN pull request 10, patch 6/6 (6d62e1f5,
+    /// RAZDA4A XEN): 95 % hits, list binding 171 -> 145 ms a frame across
+    /// list threads on an RX 9070 XT / 9950X3D, no frame-rate change there
+    /// (its submitting thread bound the frame). Here the recording threads
+    /// set the frame more often.
+    fn table_entry_memo(
+        &mut self,
+        list: &HostList,
+        kind: ResourceType,
+        handle: u64,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+    ) {
+        // SAFETY: a descriptor slot in title memory (its heap holds `handle`).
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let tested = TESTED_DEPTH.get();
+        let now = DirectReady {
+            epoch: list.epoch(),
+            frame: crate::frame::current(),
+            tested: tested.0,
+            stores: STORES.get(),
+            words,
+            depth: false,
+        };
+        let key = (handle, kind);
+        if let Some(known) = self.direct_ready.get(&key)
+            && known.same(&now)
+        {
+            DIRECT[0].add(1);
+            if known.depth {
+                TESTED_DEPTH.set((tested.0, true));
+            }
+            return;
+        }
+        DIRECT[1].add(1);
+        let Some(view) = host.mirror(index, handle, true) else {
+            self.direct_ready.remove(&key);
+            return;
+        };
+        TESTED_DEPTH.set((tested.0, false));
+        readable(list, kind, &view);
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+        // Up to date by this draw: not the texture pass's to make.
+        if crate::descriptor::host::is_texture_view(&view) {
+            host.texture_slot_tabled(index, true);
+        } else {
+            host.slot_tabled(index);
+        }
+        if self.direct_ready.len() < MOST_DIRECT_READY || self.direct_ready.contains_key(&key) {
+            // (The epoch as it is now: what this changed itself it need not
+            // do again.)
+            self.direct_ready.insert(key, DirectReady { epoch: list.epoch(), depth, ..now });
         }
     }
 
@@ -4725,6 +5127,19 @@ impl State {
         } else {
             self.drew(Some(p));
         }
+        // The stand-in for reflections after the program that gives rays
+        // that found nothing the sky (`crate::ambient`, `Role::Miss`; the
+        // title dispatches it indirectly; trustno1-coder/VIctory-NVIDIA
+        // 2db59d48).
+        if kind == DISPATCH
+            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::reflections()
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
@@ -4931,6 +5346,44 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Whether direct table entries are left as they are when nothing they
+/// depend on changed in the list (`VICTORY_DIRECT_MEMO=1`, or the sweep's
+/// umbrella `VICTORY_SWEEP_LOW`; off by default; in-run A/B by either name;
+/// [`State::table_entry_memo`]).
+fn direct_memo() -> bool {
+    crate::asked!("VICTORY_DIRECT_MEMO") || crate::switch::sweep_low()
+}
+
+/// The most direct entries a list remembers ([`State::direct_ready`]).
+const MOST_DIRECT_READY: usize = 8192;
+
+/// Direct table entries left as they were ([`State::table_entry_memo`]),
+/// and those brought up to date with the memo on, since the last frame line.
+static DIRECT: [crate::striped::Striped; 2] = [const { crate::striped::Striped::new() }; 2];
+
+/// A direct table entry as a list last brought it up to date
+/// ([`State::table_entry_memo`]): the list's epoch after, the frame, the
+/// tested depth target, whether the stage stores, the record; and whether
+/// the entry was of the tested depth target.
+#[derive(Clone, Copy)]
+struct DirectReady {
+    epoch: u64,
+    frame: u64,
+    tested: usize,
+    stores: bool,
+    words: [u32; 3],
+    depth: bool,
+}
+
+impl DirectReady {
+    /// Whether nothing the entry's bringing up to date depends on changed
+    /// from `self` to `now`.
+    fn same(&self, now: &DirectReady) -> bool {
+        (self.epoch, self.frame, self.tested, self.stores, self.words)
+            == (now.epoch, now.frame, now.tested, now.stores, now.words)
+    }
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -5336,6 +5789,23 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod direct_memo_tests {
+    use super::DirectReady;
+
+    /// (RAZDA4A-XEN 6d62e1f5's test.)
+    #[test]
+    fn a_direct_entry_is_the_same_only_if_all_it_depends_on_is() {
+        let was = DirectReady { epoch: 5, frame: 9, tested: 0, stores: true, words: [1, 2, 3], depth: true };
+        assert!(was.same(&DirectReady { depth: false, ..was }));
+        assert!(!was.same(&DirectReady { epoch: 6, ..was }));
+        assert!(!was.same(&DirectReady { frame: 10, ..was }));
+        assert!(!was.same(&DirectReady { tested: 0x1000, ..was }));
+        assert!(!was.same(&DirectReady { stores: false, ..was }));
+        assert!(!was.same(&DirectReady { words: [1, 2, 4], ..was }));
     }
 }
 
