@@ -4536,7 +4536,8 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
-            let hold = crate::descriptor::host::list_holds().then_some(list);
+            // (`VICTORY_KEEP_BY_LIST` holds as `VICTORY_LIST_HOLDS` does.)
+            let hold = (crate::descriptor::host::list_holds() || crate::descriptor::host::keep_by_list()).then_some(list);
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);

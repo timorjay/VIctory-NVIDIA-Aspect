@@ -3719,7 +3719,12 @@ impl HostHeap {
             match hold {
                 Some(list) => {
                     if let Some(kept) = &made.kept {
-                        list.keep(kept);
+                        // (`VICTORY_KEEP_BY_LIST`: asked of the list once.)
+                        if keep_by_list() {
+                            keep_by(list, kept);
+                        } else {
+                            list.keep(kept);
+                        }
                     }
                     self.keep(index, None);
                 }
@@ -8045,6 +8050,81 @@ pub(crate) fn list_views() -> bool {
 /// before that are only read by its own submission.
 pub(crate) fn list_holds() -> bool {
     crate::asked!("VICTORY_LIST_HOLDS")
+}
+
+/// Whether the host list recording a draw holds what its tables' listed
+/// views show, as with [`list_holds`] (which it implies), and the recording
+/// thread remembers which resources it had that list keep, so that each is
+/// asked of the list once (`VICTORY_KEEP_BY_LIST=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs; read once a
+/// table). With [`list_holds`] alone every slot asked the list
+/// ([`crate::host::HostList::keep`]: the lock of its deferred work and a
+/// look in its set), for the same few resources most of the time.
+///
+/// What a thread remembers is for one list and one epoch of it
+/// ([`crate::host::HostList::epoch`], a number of its own, taken anew at
+/// every reset and every change of the list's: never the same for two
+/// lists or two resets): a resource remembered under it is in the list's
+/// set until the list is reset, and the list keeps it till then. When the
+/// epoch moves the thread asks the list again, which keeps each resource
+/// once whatever the thread remembers.
+///
+/// From ReZOnGithub/VIctory-lap 1641cb6 (ReZ, 28 Nov; `VICTORY_KEEP_BY_LIST`,
+/// on there; GPL-3.0), measured in another fork (runs d65, by turns
+/// of 4 s on an RTX 4060 Ti + Ryzen 5 7600X: the frame -1.33 and -0.51 ms;
+/// `keep_ref` had been 5.4 % of the list threads' samples); part 3's #12.
+/// This tree had the list's half already ([`list_holds`], measured -0.53 and
+/// -0.34 +- 0.5 ms here): what is new is the thread's memory. Unlike
+/// VIctory-lap's, the slot is still emptied ([`HostHeap::keep`] of none) as
+/// with [`list_holds`]: what a dynamic slot keeps is read by others (levels
+/// on demand look for the slots that show a texture, `slots_showing`).
+pub(crate) fn keep_by_list() -> bool {
+    crate::asked!("VICTORY_KEEP_BY_LIST")
+}
+
+/// [`keep_by_list`]: `list` keeps `resource`, asked of the list only if this
+/// thread did not have it kept under the list's epoch already.
+fn keep_by(list: &crate::host::HostList, resource: &ID3D12Resource) {
+    thread_local! {
+        /// (The list's address, its epoch), and the resources this thread
+        /// had it keep under them, by address.
+        static SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+            std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    }
+    let key = (std::ptr::from_ref(list) as usize, list.epoch());
+    let raw = windows::core::Interface::as_raw(resource) as usize;
+    if SEEN.with_borrow_mut(|seen| first_kept(seen, key, raw)) {
+        list.keep(resource);
+    }
+}
+
+/// [`keep_by`]'s memory (`seen`: the list and epoch it is of, and the
+/// resources): whether `raw` is new under `key`, now remembered. What was
+/// remembered under another key is forgotten.
+fn first_kept(seen: &mut ((usize, u64), std::collections::HashSet<usize>), key: (usize, u64), raw: usize) -> bool {
+    if seen.0 != key {
+        seen.0 = key;
+        seen.1.clear();
+    }
+    seen.1.insert(raw)
+}
+
+#[cfg(test)]
+mod keep_by_list_tests {
+    use super::first_kept;
+
+    #[test]
+    fn a_resource_is_asked_of_its_list_once_an_epoch() {
+        let mut seen = ((0, 0), std::collections::HashSet::new());
+        assert!(first_kept(&mut seen, (0x1000, 7), 0xa0));
+        assert!(!first_kept(&mut seen, (0x1000, 7), 0xa0));
+        assert!(first_kept(&mut seen, (0x1000, 7), 0xb0));
+        // The epoch moved (a reset, or a change in the list): asked again.
+        assert!(first_kept(&mut seen, (0x1000, 8), 0xa0));
+        // Another list: asked again, and the first one's forgotten.
+        assert!(first_kept(&mut seen, (0x2000, 8), 0xa0));
+        assert!(first_kept(&mut seen, (0x1000, 8), 0xa0));
+    }
 }
 
 /// Whether a thread keeps the views it made for lists' tables from one
