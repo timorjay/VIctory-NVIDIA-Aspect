@@ -273,11 +273,17 @@ pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
 /// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
 /// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
 const DEPTH_STENCIL_EXPORT: u32 = 0b111;
+/// `DB_SHADER_CONTROL`'s KILL_ENABLE: the program may kill (discard) pixels.
+pub(crate) const KILL_ENABLE: u32 = 1 << 6;
+/// `DB_SHADER_CONTROL`'s MASK_EXPORT_ENABLE: the program writes its own coverage.
+pub(crate) const MASK_EXPORT_ENABLE: u32 = 1 << 8;
 
 #[cfg(test)]
 thread_local! {
     /// [`early_depth`] for the tests of one thread.
     static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`early_depth_coverage_late`] and [`early_depth_kill_late`] for the tests of one thread.
+    static EARLY_DEPTH_GUARDS_FOR_TESTS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a pixel program whose console code tests depth and stencil before it runs
@@ -289,18 +295,85 @@ thread_local! {
 /// the scene depth and motion vectors with the depth test off: glass behind a character's head
 /// took the head's place there (13.7% of the transparent texels in their capture lay behind
 /// the opaque depth), and the passes that pick their effect by each pixel's distance read
-/// those pixels at the glass's distance. Programs that write depth or stencil themselves keep
-/// the late test. From trustno1-coder/VIctory-NVIDIA 41b4a056. `VICTORY_EARLY_DEPTH=1` turns
-/// it on; off by default. Read once: part of the translation, so the shader cache keys on it
-/// (`victory-gpu`'s does). To compare in game: glass in front of and behind characters, hair
-/// edges, heat haze.
+/// those pixels at the glass's distance; in play, objects showed through characters' hair.
+/// Programs that write depth or stencil themselves keep the late test, and so, by default,
+/// do those the two guards name ([`early_depth_coverage_late`], [`early_depth_kill_late`]).
+/// From trustno1-coder/VIctory-NVIDIA 41b4a056 (which turns it on in its play defaults).
+/// On by default; `VICTORY_EARLY_DEPTH=0` gives every program the late test, as before. Read
+/// once: part of the translation, so the shader cache keys on it (`victory-gpu`'s does). To
+/// compare in game: glass in front of and behind characters, hair edges, heat haze.
 pub fn early_depth() -> bool {
     #[cfg(test)]
     if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program that writes its coverage (`DB_SHADER_CONTROL`'s
+/// [`MASK_EXPORT_ENABLE`], or `SV_Coverage` in its outputs) keeps the late test under
+/// [`early_depth`]. With the early test D3D12 writes the depth of every covered sample before
+/// the program runs, so the samples the program then drops from its coverage (alpha to
+/// coverage as hair, foliage and fences use it) would keep a depth and lose their colour.
+/// From trustno1-coder/VIctory-NVIDIA PR #2043 (NotADonky43, merge 1683d1699d), adapted there
+/// from fxceless/victory-fork#907 (6f358fc6); upstream applies it always. On by default;
+/// `VICTORY_EARLY_DEPTH_COVERAGE_LATE=0` gives these programs the early test too. Read once;
+/// the shader cache keys on it.
+pub fn early_depth_coverage_late() -> bool {
+    #[cfg(test)]
+    if let Some((coverage, _)) = EARLY_DEPTH_GUARDS_FOR_TESTS.with(std::cell::Cell::get) {
+        return coverage;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH_COVERAGE_LATE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program that may discard ([`KILL_ENABLE`]) and writes no unordered views
+/// keeps the late test under [`early_depth`]. With the early test D3D12 writes depth before
+/// the program runs, so a pixel the program then discards keeps its depth and loses its
+/// colour: the title fades models in with a dither as they come into view, and every model
+/// the camera turned to showed black holes for about half a second (what lay behind failed
+/// the depth test). The console tests before the program and writes after its kills; with no
+/// unordered views the late test differs from that in speed only. Glass, which writes its
+/// depth and motion with atomics, keeps the early test and with it the hair fix. From
+/// duckey-dev/VIctory-Duckey e762481474 (prison cell, scripted camera turns: frames with
+/// holes 3 of 77 with the early test for all, 0 of 89 with `VICTORY_EARLY_DEPTH=0` but the
+/// window fence through the hair, 0 of 91 with this rule and the hair over the window solid).
+/// On by default; `VICTORY_EARLY_DEPTH_KILL_LATE=0` gives these programs the early test too.
+/// Read once; the shader cache keys on it.
+pub fn early_depth_kill_late() -> bool {
+    #[cfg(test)]
+    if let Some((_, kill)) = EARLY_DEPTH_GUARDS_FOR_TESTS.with(std::cell::Cell::get) {
+        return kill;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH_KILL_LATE").is_none_or(|v| v != "0"))
+}
+
+/// The switches [`early_depth_of`] decides by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EarlyDepthRule {
+    /// [`early_depth`]
+    pub on: bool,
+    /// [`early_depth_coverage_late`]
+    pub coverage_late: bool,
+    /// [`early_depth_kill_late`]
+    pub kill_late: bool,
+}
+
+impl EarlyDepthRule {
+    /// The rule this run translates by.
+    pub(crate) fn now() -> Self {
+        Self { on: early_depth(), coverage_late: early_depth_coverage_late(), kill_late: early_depth_kill_late() }
+    }
+}
+
+/// The early depth rule this run translates by, one bit a switch ([`early_depth`],
+/// [`early_depth_coverage_late`], [`early_depth_kill_late`]), for the shader cache's key.
+pub fn early_depth_rule() -> u8 {
+    let r = EarlyDepthRule::now();
+    u8::from(r.on) | (u8::from(r.coverage_late) << 1) | (u8::from(r.kill_late) << 2)
 }
 
 /// What a pixel program gets of its console code's early depth test.
@@ -314,11 +387,22 @@ pub(crate) enum EarlyDepth {
     Off,
     /// The late test: the program writes depth or stencil, which the early test would not take.
     Exports,
+    /// The late test: the program writes its coverage ([`early_depth_coverage_late`]).
+    Coverage,
+    /// The late test: the program may discard and writes no unordered views
+    /// ([`early_depth_kill_late`]).
+    Discards,
 }
 
-/// [`EarlyDepth`] of a pixel program with `db_shader_control` and these outputs, with
-/// [`early_depth`] `on`. Pure, for testing.
-pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> EarlyDepth {
+/// [`EarlyDepth`] of a pixel program with `db_shader_control` and these outputs, which writes
+/// to unordered views or not (`writes_uavs`, `lower::writes_uavs`), under `rule`. Pure, for
+/// testing.
+pub(crate) fn early_depth_of(
+    db_shader_control: u32,
+    outputs: &[container::SigElement],
+    writes_uavs: bool,
+    rule: EarlyDepthRule,
+) -> EarlyDepth {
     if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
         EarlyDepth::NotAsked
     } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
@@ -326,20 +410,28 @@ pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigEl
         || outputs.iter().any(|o| (17..=20).contains(&o.kind))
     {
         EarlyDepth::Exports
-    } else if on {
-        EarlyDepth::Given
-    } else {
+    } else if !rule.on {
         EarlyDepth::Off
+    } else if rule.coverage_late
+        // (SV_Coverage)
+        && (db_shader_control & MASK_EXPORT_ENABLE != 0 || outputs.iter().any(|o| o.kind == 14))
+    {
+        EarlyDepth::Coverage
+    } else if rule.kill_late && db_shader_control & KILL_ENABLE != 0 && !writes_uavs {
+        EarlyDepth::Discards
+    } else {
+        EarlyDepth::Given
     }
 }
 
-static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Pixel programs translated since the start whose console code tests depth before them
 /// ([`early_depth`]): given D3D12's early test, left with the late one because the switch is
-/// off, left with it because they write depth or stencil. (Translations served from the
-/// shader cache are not counted.)
-pub fn early_depth_counts() -> [u64; 3] {
+/// off, because they write depth or stencil, because they write their coverage
+/// ([`early_depth_coverage_late`]), because they may discard and write no unordered views
+/// ([`early_depth_kill_late`]). (Translations served from the shader cache are not counted.)
+pub fn early_depth_counts() -> [u64; 5] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -1166,7 +1258,9 @@ fn emit_program(
     };
     // (as `lower` decides it, counted for a program that translates)
     let early = match &native.io {
-        crate::native::StageIo::Ps { db_shader_control, .. } => early_depth_of(*db_shader_control, &outputs, early_depth()),
+        crate::native::StageIo::Ps { db_shader_control, .. } => {
+            early_depth_of(*db_shader_control, &outputs, lower::writes_uavs(p), EarlyDepthRule::now())
+        }
         _ => EarlyDepth::NotAsked,
     };
     let l = lower::lower(&lower::Parts {
@@ -1185,6 +1279,8 @@ fn emit_program(
         EarlyDepth::Given => Some(0),
         EarlyDepth::Off => Some(1),
         EarlyDepth::Exports => Some(2),
+        EarlyDepth::Coverage => Some(3),
+        EarlyDepth::Discards => Some(4),
     };
     // (A masked twin, `with_pixel_mask`, is the same program once more: not counted again.)
     if let Some(n) = counted
@@ -1591,7 +1687,10 @@ mod tests {
 
     /// Which pixel programs keep the console's early depth test: those whose
     /// `DB_SHADER_CONTROL` asks for it and that write neither depth nor
-    /// stencil, with the switch on (trustno1-coder/VIctory-NVIDIA 41b4a056).
+    /// stencil, with the switch on (trustno1-coder/VIctory-NVIDIA 41b4a056),
+    /// less those the guards keep late: a coverage export (PR #2043) and a
+    /// program that may discard and writes no unordered views
+    /// (duckey-dev/VIctory-Duckey e762481474).
     #[test]
     fn early_depth_is_given_where_the_console_tests_before_the_program() {
         let el = |kind| SigElement {
@@ -1606,27 +1705,69 @@ mod tests {
             usage: 1,
             half: false,
         };
+        let rule = |on, coverage_late, kill_late| EarlyDepthRule { on, coverage_late, kill_late };
+        let all = rule(true, true, true);
+        let none = rule(true, false, false);
+        let off = rule(false, true, true);
         let target = [el(16)];
         // The title's transparent pass: early Z then late Z, kill, run for
-        // no-op colour writes, depth before the program.
+        // no-op colour writes, depth before the program; it writes its depth
+        // and motion with atomics (unordered views).
         let glass = 0x1450;
-        assert_eq!(early_depth_of(glass, &target, true), EarlyDepth::Given);
-        assert_eq!(early_depth_of(glass, &target, false), EarlyDepth::Off);
-        // Early Z then late Z alone is the hardware's choice, not the title's.
-        assert_eq!(early_depth_of(0x50, &target, true), EarlyDepth::NotAsked);
-        assert_eq!(early_depth_of(0, &target, true), EarlyDepth::NotAsked);
-        // A depth or stencil export keeps the late test.
-        assert_eq!(early_depth_of(glass | 1, &target, true), EarlyDepth::Exports);
-        assert_eq!(early_depth_of(glass | 4, &target, true), EarlyDepth::Exports);
-        for kind in 17..=20 {
-            assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true), EarlyDepth::Exports);
+        for r in [all, none] {
+            assert_eq!(early_depth_of(glass, &target, true, r), EarlyDepth::Given, "{r:?}");
         }
+        assert_eq!(early_depth_of(glass, &target, true, off), EarlyDepth::Off);
+        assert_eq!(early_depth_of(glass, &target, false, rule(false, false, false)), EarlyDepth::Off);
+        // Plain opaque: depth before the program, no kill, no views written.
+        let opaque = 0x1410;
+        assert_eq!(early_depth_of(opaque, &target, false, all), EarlyDepth::Given);
+        assert_eq!(early_depth_of(opaque, &target, false, off), EarlyDepth::Off);
+        // Early Z then late Z alone is the hardware's choice, not the title's.
+        assert_eq!(early_depth_of(0x50, &target, false, all), EarlyDepth::NotAsked);
+        assert_eq!(early_depth_of(0, &target, false, all), EarlyDepth::NotAsked);
+        // A depth or stencil export keeps the late test, whatever the switches.
+        for r in [all, none, off] {
+            for flag in [1, 2, 4] {
+                assert_eq!(early_depth_of(glass | flag, &target, true, r), EarlyDepth::Exports, "{flag} {r:?}");
+            }
+            for kind in 17..=20 {
+                assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true, r), EarlyDepth::Exports, "{kind} {r:?}");
+            }
+        }
+        // A coverage export (MASK_EXPORT_ENABLE or SV_Coverage) keeps the late
+        // test with its guard, also where it writes views; without the guard,
+        // the early test as before.
+        let coverage = [el(16), el(14)];
+        for (control, outputs) in [(opaque | MASK_EXPORT_ENABLE, &target[..]), (opaque, &coverage[..])] {
+            for uavs in [false, true] {
+                assert_eq!(early_depth_of(control, outputs, uavs, all), EarlyDepth::Coverage, "{control:#x}");
+                assert_eq!(early_depth_of(control, outputs, uavs, rule(true, true, false)), EarlyDepth::Coverage);
+                assert_eq!(early_depth_of(control, outputs, uavs, none), EarlyDepth::Given);
+                assert_eq!(early_depth_of(control, outputs, uavs, off), EarlyDepth::Off);
+            }
+        }
+        // A program that may discard and writes no unordered views (the
+        // dither fade-in) keeps the late test with its guard; one that writes
+        // views (glass) keeps the early one; without the guard, early as before.
+        let dither = opaque | KILL_ENABLE;
+        assert_eq!(dither, glass);
+        assert_eq!(early_depth_of(dither, &target, false, all), EarlyDepth::Discards);
+        assert_eq!(early_depth_of(dither, &target, false, rule(true, false, true)), EarlyDepth::Discards);
+        assert_eq!(early_depth_of(dither, &target, true, all), EarlyDepth::Given);
+        assert_eq!(early_depth_of(dither, &target, false, none), EarlyDepth::Given);
+        assert_eq!(early_depth_of(dither, &target, false, off), EarlyDepth::Off);
+        // A coverage export that may discard counts as a coverage export.
+        assert_eq!(early_depth_of(dither | MASK_EXPORT_ENABLE, &target, false, all), EarlyDepth::Coverage);
     }
 
     /// A pixel program whose console code tests depth before it declares
     /// D3D12's early depth-stencil test (ShaderFlags bit 3) with
     /// `VICTORY_EARLY_DEPTH` on, and not with it off nor where the console
-    /// tests after it; dxil.dll, where there is one, takes the declaration.
+    /// tests after it; with the guards on, not for a program that may discard
+    /// and writes no unordered views nor for a coverage export (whose
+    /// translation is then the one the switch off gives); dxil.dll, where
+    /// there is one, takes the declaration.
     #[test]
     fn the_consoles_early_depth_test_is_declared_with_the_switch() {
         let translate = |db_shader_control: u32, on: bool| {
@@ -1689,20 +1830,44 @@ mod tests {
             EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
             (lowered.early_depth, out.dxil, before, after)
         };
-        let (given, dxil, before, after) = translate(0x1450, true);
+        // (This program writes no unordered views.)
+        let guarded = |db_shader_control: u32, on: bool, guards: Option<(bool, bool)>| {
+            EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(guards));
+            let out = translate(db_shader_control, on);
+            EARLY_DEPTH_GUARDS_FOR_TESTS.with(|c| c.set(None));
+            out
+        };
+        let both = Some((true, true));
+        // Plain opaque: depth before the program, early Z then late Z, no kill.
+        let (given, dxil, before, after) = guarded(0x1410, true, both);
         assert!(given, "asked for and switched on: declared");
         assert!(after[0] > before[0], "counted as given");
-        let (off, _, before, after) = translate(0x1450, false);
+        // With kill: the late test for its discards (the dither fade-in).
+        let (discards, _, before, after) = guarded(0x1450, true, both);
+        assert!(!discards, "may discard, writes no unordered views: the late test");
+        assert!(after[4] > before[4], "counted as left late for its discards");
+        let (kill_early, _, _, _) = guarded(0x1450, true, Some((true, false)));
+        assert!(kill_early, "VICTORY_EARLY_DEPTH_KILL_LATE=0: the early test, as before");
+        // A coverage export: the late test, and the translation the switch off gives.
+        let (coverage, mask_dxil, before, after) = guarded(0x1510, true, both);
+        assert!(!coverage, "a coverage export keeps the late test");
+        assert!(after[3] > before[3], "counted as left late for its coverage");
+        let (_, off_dxil, _, _) = guarded(0x1510, false, both);
+        assert_eq!(mask_dxil, off_dxil, "a coverage export's translation changed with the switch");
+        let (coverage_early, _, _, _) = guarded(0x1510, true, Some((false, true)));
+        assert!(coverage_early, "VICTORY_EARLY_DEPTH_COVERAGE_LATE=0: the early test, as before");
+        let (off, _, before, after) = guarded(0x1450, false, both);
         assert!(!off, "switched off: the late test, as before");
         assert!(after[1] > before[1], "counted as left late");
-        let (late, _, _, _) = translate(0, true);
+        let (late, _, _, _) = guarded(0, true, both);
         assert!(!late, "the console tests after the program: the late test");
         #[cfg(windows)]
         if let Some(path) = super::validator::Validator::default_path() {
             let mut v = super::validator::Validator::load(Some(&path)).unwrap();
             v.validate(&mut dxil.clone()).unwrap();
+            v.validate(&mut mask_dxil.clone()).unwrap();
         }
-        let _ = dxil;
+        let _ = (dxil, mask_dxil);
     }
 
     /// A pixel program with an ordered section, as the console compiler

@@ -669,6 +669,17 @@ struct Lower<'a> {
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
+/// Whether `p` writes to unordered views: stores or atomics to images or buffers, or through
+/// flat global addresses (title memory, through a view of ours too). Stores and atomics through
+/// flat addresses were left out once, and such programs' barriers had no fence for them
+/// (list review SH-4). Also decides `VICTORY_EARLY_DEPTH_KILL_LATE` ([`super::early_depth_of`]).
+pub(super) fn writes_uavs(p: &Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
+            && (i.name().contains("store") || i.name().contains("atomic"))
+    })
+}
+
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
 /// mask is written: structurisation's `active` masks hold only lanes that
@@ -2084,23 +2095,16 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
-        // The console's early depth test, where it asks for one and the switch is on
-        // (`VICTORY_EARLY_DEPTH`, [`super::early_depth`]).
+        let writes_uavs = writes_uavs(p);
+        // The console's early depth test, where it asks for one and the rule gives it
+        // (`VICTORY_EARLY_DEPTH` and its guards, [`super::early_depth_of`]).
         if let StageIo::Ps { db_shader_control, .. } = &x.native.io
-            && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth()) == super::EarlyDepth::Given
+            && super::early_depth_of(*db_shader_control, &s.outputs, writes_uavs, super::EarlyDepthRule::now())
+                == super::EarlyDepth::Given
         {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        // (Stores and atomics through flat global addresses go to title memory
-        // through a view of ours too: a group barrier makes them visible to
-        // the group as it does image and buffer stores. They were left out,
-        // and such programs' barriers had no fence for them: list review
-        // SH-4.)
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a

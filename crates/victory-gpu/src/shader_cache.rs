@@ -58,14 +58,16 @@ pub(crate) fn counts() -> (u64, u64) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(_frames: f64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let [given, off, exports] = victory_shader::emit::early_depth_counts();
-    let total = given + off + exports;
+    let [given, off, exports, coverage, discards] = victory_shader::emit::early_depth_counts();
+    let total = given + off + exports + coverage + discards;
     if total > 0 && LAST.swap(total, Ordering::Relaxed) != total {
         tracing::info!(
             given,
             off,
             exports,
-            "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+            coverage,
+            discards,
+            "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH, on by default), left with the late test (switch =0), left with it as they write depth or stencil, as they write their coverage (VICTORY_EARLY_DEPTH_COVERAGE_LATE), as they may discard and write no unordered views (VICTORY_EARLY_DEPTH_KILL_LATE)"
         );
     }
 }
@@ -148,8 +150,13 @@ fn build() -> [u8; 32] {
             "VICTORY_WATERFALL_SHAPE",
             // ToLIManl/VIctory-Hydra: LDS barriers between disjoint writes left out.
             "VICTORY_DISJOINT_BARRIERS",
-            // trustno1-coder/VIctory-NVIDIA 41b4a056: pixel programs keep the console's early depth test.
+            // trustno1-coder/VIctory-NVIDIA 41b4a056: pixel programs keep the console's early depth
+            // test (on by default); trustno1-coder/VIctory-NVIDIA #2043 (NotADonky43): not those
+            // that write their coverage; duckey-dev/VIctory-Duckey e762481474: nor those that may
+            // discard and write no unordered views. (The rule as resolved is keyed below too.)
             "VICTORY_EARLY_DEPTH",
+            "VICTORY_EARLY_DEPTH_COVERAGE_LATE",
+            "VICTORY_EARLY_DEPTH_KILL_LATE",
             // trustno1-coder/VIctory-NVIDIA 89cfae29: no meetings where LDS order does not count.
             "VICTORY_WAVE_MEETINGS_LEAN",
             // stellarr-studio/kelvaroq 0041: mesh shaders declare the launch stage's payload.
@@ -202,6 +209,10 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // The early depth rule as the translator reads it: its switches are on unless set to 0,
+        // so an unset name and one set to 1 give the same translations, and the defaults
+        // changed (translations cached with the switch unset meant it off).
+        bytes.push(victory_shader::emit::early_depth_rule());
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
