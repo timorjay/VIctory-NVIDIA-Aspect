@@ -3057,6 +3057,11 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Scratch memory of table constant views since the list last wrote
+    /// title memory, with [`cbv_once`] (source, bytes): the buffer, its GPU
+    /// address, the place of its fill among the steps, and whether more than
+    /// one slot shows it ([`HostList::constants_held`]).
+    constants: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64, usize, bool), std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3109,6 +3114,9 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        if !self.constants.is_empty() {
+            self.constants.clear();
+        }
     }
 
     /// Emptied as a new one is, each table keeping the room `keep` says
@@ -3129,6 +3137,7 @@ impl Deferred {
             refreshed,
             gpu_written,
             filled,
+            constants,
             textures,
             writes,
             backs,
@@ -3151,6 +3160,7 @@ impl Deferred {
         room.empty(refreshed);
         room.empty(gpu_written);
         room.empty(filled);
+        room.empty(constants);
         room.empty(textures);
         room.empty(writes);
         room.empty(backs);
@@ -4980,6 +4990,34 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
     d.checked_add(n) == Some(dst)
         && s.checked_add(n) == Some(src)
         && (d.checked_add(all).is_some_and(|end| end <= s) || s.checked_add(all).is_some_and(|end| end <= d))
+}
+
+/// Whether table constant views of the same bytes in one list share one
+/// copy of them until the list next writes title memory
+/// ([`HostList::constants_held`]; `VICTORY_CBV_ONCE=1`, or the umbrella
+/// `VICTORY_SWEEP_LOW=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs: a view recorded while it is off has a copy
+/// of its own, as before).
+///
+/// Before: every constant view a table holds is a fill of its own at
+/// submission (draw.rs, `scratch_held` and `defer_constants`), however many
+/// views of the list show the same bytes. Now the second and later views of
+/// the same source and size share the first one's upload memory and fill.
+/// The bytes are the same: the fill is done at the place of the first view,
+/// and no step between writes title memory ([`Deferred::title_written`]
+/// forgets them). A shared fill is done on the CPU, not on the card
+/// (`card_steps`, which gives one slot alone its bytes there); where
+/// flights may write its source the plan of steps on the card then refuses
+/// it ("a fill of memory the card cannot be given the bytes of") and the
+/// submission waits. Here some 211 fills a frame went to the card, so that
+/// may cost more than the fills saved: the frame line counts the views
+/// that shared and the fills taken off the card (copystat `CbvShared`,
+/// `CbvOffCard`).
+///
+/// Ported from trustno1-coder/VIctory-NVIDIA#1848 (101Leafy, 311cbba7,
+/// GPL-3.0), which gave no numbers of its own.
+fn cbv_once() -> bool {
+    crate::asked!("VICTORY_CBV_ONCE") || crate::switch::sweep_low()
 }
 
 /// See [`HostList::defer_gpu_write`].
@@ -8388,6 +8426,48 @@ impl HostList {
         if uma::on() {
             deferred.uma.note(dst as usize, scratch);
         }
+    }
+
+    /// Scratch memory that holds the `len` bytes of title memory at `src` as
+    /// of the list's submission, for the table constant view in `slot` (a
+    /// title heap's address, and the slot): the buffer and the GPU address,
+    /// its fill recorded ([`HostList::defer_constants`]). With [`cbv_once`]
+    /// the views of the same bytes share one copy until the list next
+    /// writes title memory; the shared fill is then done on the CPU.
+    pub(crate) fn constants_held(&self, src: *const u8, len: u32, slot: (usize, u32)) -> Option<(ID3D12Resource, u64)> {
+        let key = (src as usize, len as usize);
+        let once = cbv_once();
+        if once {
+            let mut deferred = self.deferred();
+            let Deferred { constants, copies, .. } = &mut *deferred;
+            if let Some((buffer, gpu, step, shared)) = constants.get_mut(&key) {
+                if !*shared {
+                    // Its fill, from now on not the card's: there one
+                    // slot alone is given its bytes.
+                    if let Some(Step::Fill(_, from, n, to)) = copies.get_mut(*step)
+                        && (*from, *n) == key
+                    {
+                        *to = None;
+                        *shared = true;
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::CbvOffCard, 1);
+                    }
+                }
+                if *shared {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::CbvShared, 1);
+                    return Some((buffer.clone(), *gpu));
+                }
+            }
+        }
+        let (buffer, gpu, to) = self.scratch_held(u64::from(len))?;
+        self.defer_constants(to, src, len as usize, slot, (&buffer, gpu));
+        if once {
+            let mut deferred = self.deferred();
+            let step = deferred.copies.len() - 1;
+            deferred.constants.insert(key, (buffer.clone(), gpu, step, false));
+        }
+        Some((buffer, gpu))
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer

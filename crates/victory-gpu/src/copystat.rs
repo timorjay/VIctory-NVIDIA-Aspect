@@ -129,6 +129,11 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Table constant views that found a copy of their bytes made for
+    /// another view of the list, and the fills those copies took off the
+    /// card (`VICTORY_CBV_ONCE`, `host::cbv_once`).
+    CbvShared,
+    CbvOffCard,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1409,6 +1414,14 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    if c[C::CbvShared as usize] > 0.0 {
+        tracing::info!(
+            "  table constant views per frame that shared another view's copy of the same bytes (VICTORY_CBV_ONCE): {:.1}; \
+             fills those copies took off the card: {:.1}",
+            c[C::CbvShared as usize],
+            c[C::CbvOffCard as usize],
+        );
+    }
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
