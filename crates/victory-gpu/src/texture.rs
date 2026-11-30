@@ -179,8 +179,9 @@ struct Last {
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     /// Until this frame a guarded texture is hashed at every check: its
-    /// first checks, and after the hash found a change the guard had not
-    /// seen ([`hot_textures`]). 0: not checked under the guard yet.
+    /// first checks (unless `VICTORY_TEXTURE_START_HOT=0`, [`first_hot_until`]),
+    /// and after the hash found a change the guard had not seen
+    /// ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
     /// The frame (+1) whose turn hash it had ([`turn_once`]); 0: none.
     turn_hashed: u64,
@@ -538,9 +539,33 @@ fn turn_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TURN_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// Frames a guarded texture is hashed at every check from its first check,
-/// and after the hash found a change the guard did not see.
+/// Frames a guarded texture is hashed at every check from its first check
+/// ([`start_hot`]), and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
+
+/// Whether a texture starts hot ([`hot_textures`]): hashed at every check
+/// for its first [`HOT_FRAMES`] frames under the guard, for the ones the
+/// title writes through another view from the start (the six-star screen of
+/// the first seconds). `VICTORY_TEXTURE_START_HOT=0`: a new texture starts
+/// cold, hashed on its turn like any other, until the hash finds it changed
+/// unseen (then hot as before, video textures [`blind_hot_frames`] long).
+/// With `VICTORY_AB` naming it, on and off while the title runs; decided at
+/// a texture's first check. From trustno1-coder/VIctory-NVIDIA PR #4509
+/// (Paul Hachmang): there a hot start for every new texture took the
+/// texture pass from 4.5 ms to 41 ms a frame in the 5 s after the world's
+/// load, and the six-star screen still played right without it.
+fn start_hot() -> bool {
+    crate::toggled!("VICTORY_TEXTURE_START_HOT")
+}
+
+/// The `hot_until` of a texture at its first check under the guard, in
+/// `frame`: [`HOT_FRAMES`] on from it if it starts hot, else `frame` itself,
+/// not hot (`frame < hot_until` fails) but met, so that the switch turned on
+/// while the title runs does not make every texture met before hot at once.
+/// (Met in frame 0 it stays 0, and is met again at its next check.)
+fn first_hot_until(frame: u64, start_hot: bool) -> u64 {
+    if start_hot { frame + HOT_FRAMES } else { frame }
+}
 
 /// Every how many frames a partly mapped texture is read while the guards
 /// see no write to it (reading around unmapped pages is slow).
@@ -595,8 +620,8 @@ fn blind_hot_frames() -> u64 {
 /// the presented picture cycled through three, a new one every eight
 /// frames). A texture also starts hot, for the ones written that way from
 /// the start (the six-star screen of the first seconds, which the hash
-/// never caught changing). `VICTORY_TEXTURE_HOT=0`: every eighth frame
-/// only, as before.
+/// never caught changing; [`start_hot`]). `VICTORY_TEXTURE_HOT=0`: every
+/// eighth frame only, as before.
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
@@ -2226,10 +2251,14 @@ impl Staging {
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(turn_every(last.turn_backoff));
             // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
+            // frames on changes before the hash has ever caught it. With
+            // `VICTORY_TEXTURE_START_HOT=0` cold, on its turns ([`start_hot`]).
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
-                last.still_since = frame;
+                let starts_hot = start_hot();
+                last.hot_until = first_hot_until(frame, starts_hot);
+                if starts_hot {
+                    last.still_since = frame;
+                }
             }
             let mut hot = hot_textures() && frame < last.hot_until;
             // Cooled ([`cool`]): hashed at its first check of the frame only.
@@ -3408,6 +3437,26 @@ mod partial_tests {
         assert!(!partial_due(Some(100), 101, false));
         assert!(!partial_due(Some(100), 129, false));
         assert!(partial_due(Some(100), 130, false));
+    }
+
+    /// A texture that starts hot is hot from its first check for
+    /// `HOT_FRAMES` frames, as before; with `VICTORY_TEXTURE_START_HOT=0`
+    /// it is not hot then or after, but is met (not 0) unless met in frame 0.
+    #[test]
+    fn a_new_texture_starts_hot_unless_switched_off() {
+        use super::{HOT_FRAMES, first_hot_until};
+        let hot = |until: u64, frame: u64| frame < until;
+        let until = first_hot_until(100, true);
+        assert_eq!(until, 100 + HOT_FRAMES);
+        assert!(hot(until, 100));
+        assert!(hot(until, 100 + HOT_FRAMES - 1));
+        assert!(!hot(until, 100 + HOT_FRAMES));
+        let until = first_hot_until(100, false);
+        assert_ne!(until, 0);
+        assert!(!hot(until, 100));
+        assert!(!hot(until, 101));
+        assert_eq!(first_hot_until(0, false), 0);
+        assert!(!hot(first_hot_until(0, false), 0));
     }
 
     use super::{page_reads, reach, touches};
