@@ -9398,6 +9398,7 @@ impl Split {
 fn split_line(frames: f64) {
     crate::wc::line(frames);
     crate::wc::reads_line(frames);
+    crate::wc::read_only_line(frames);
     beside::line(frames);
     crate::texture::line(frames);
     crate::texture::exact_line(frames);

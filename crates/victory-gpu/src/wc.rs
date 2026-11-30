@@ -73,6 +73,20 @@ static REGIONS: RwLock<BTreeMap<u64, u64>> = RwLock::new(BTreeMap::new());
 /// release of the whole allocation lets go.
 static RESERVED: RwLock<BTreeMap<u64, u64>> = RwLock::new(BTreeMap::new());
 
+/// Title memory whose console protection lets the GPU reach it but not
+/// write it ([`title_memory_gpu_read_only`]), as start -> end; no two touch
+/// the same byte.
+static GPU_READ_ONLY: RwLock<BTreeMap<u64, u64>> = RwLock::new(BTreeMap::new());
+
+/// Whether [`GPU_READ_ONLY`] holds anything: looked at before its lock, at
+/// every range a shader is declared to write.
+static ANY_GPU_READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Since the last frame-rate line: bytes shaders were declared to write in
+/// GPU read-only title memory, and of them those left out of the copy-back
+/// ([`gpu_read_only_no_back`]).
+static GPU_READ_ONLY_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Changes of [`REGIONS`] so far: what a copy found of them ([`Seen`]) holds
 /// until the next.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
@@ -116,6 +130,12 @@ pub fn title_memory_protected(at: usize, len: usize, protect: u32, reserved: boo
         let mut all = RESERVED.write().unwrap_or_else(|e| e.into_inner());
         cut(&mut all, from, to);
         all.insert(from, to);
+    }
+    // New memory, or a commit that says what it is from now on: no longer
+    // known as GPU read-only (only the parts of a split placeholder are,
+    // [`title_memory_gpu_read_only`]).
+    if ANY_GPU_READ_ONLY.load(Ordering::Relaxed) {
+        gpu_read_only_cut(from, to);
     }
     let wc = protect & WRITE_COMBINE != 0;
     // Most of the title's calls touch no region and ask for none, or commit
@@ -162,6 +182,16 @@ pub fn title_memory_unprotected(at: usize, len: usize) {
         CHANGES.fetch_add(1, Ordering::Release);
     }
     drop(regions);
+    if ANY_GPU_READ_ONLY.load(Ordering::Relaxed) {
+        // (A release of an allocation not in `RESERVED`: the part that
+        // begins there, as for the regions.)
+        let to = if len == 0 {
+            to.max(GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner()).get(&from).copied().unwrap_or(to))
+        } else {
+            to
+        };
+        gpu_read_only_cut(from, to);
+    }
     // What shaders left there is of no account any more.
     if HELD.load(Ordering::Acquire) {
         book_change(|book| {
@@ -169,6 +199,100 @@ pub fn title_memory_unprotected(at: usize, len: usize) {
             true
         });
     }
+}
+
+/// The title split a placeholder and asked for `[at, at + len)` with a
+/// protection that has the GPU reach it without writing it (the console's
+/// GPU bits: `PAGE_GRAPHICS_NOACCESS` 0x800, `_READONLY` 0x1000, `_EXECUTE`
+/// 0x4000 or `_EXECUTE_READ` 0x8000, not `_READWRITE` 0x2000 nor
+/// `_EXECUTE_READWRITE` 0x10000). On the console no shader writes there:
+/// a write would fault. The title's 185 MB 32-bit graphics heap has three
+/// such parts out of five: 10 MB at 0x1004, 1 MB at 0x1404 and its 27 MB of
+/// command and argument memory at 0x8404 (the others 0x2404 and 0x2004).
+///
+/// What it risks: a later change of a part's protection is not seen (no
+/// XMem protection call of the title's is hooked), after which shader
+/// writes there would not come back with [`gpu_read_only_no_back`]. A new
+/// allocation or commit over it, a decommit and a release forget it.
+pub fn title_memory_gpu_read_only(at: usize, len: usize) {
+    if at == 0 || len == 0 {
+        return;
+    }
+    let (from, to) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = GPU_READ_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    cut(&mut all, from, to);
+    all.insert(from, to);
+    ANY_GPU_READ_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// `[from, to)` is no longer known as GPU read-only.
+fn gpu_read_only_cut(from: u64, to: u64) {
+    let mut all = GPU_READ_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    cut(&mut all, from, to);
+    ANY_GPU_READ_ONLY.store(!all.is_empty(), Ordering::Relaxed);
+}
+
+/// The parts of `[start, end)` that lie in GPU read-only title memory, in
+/// order and cut to it.
+fn gpu_read_only_parts(start: u64, end: u64) -> Vec<(u64, u64)> {
+    if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) || start >= end {
+        return Vec::new();
+    }
+    let all = GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner());
+    let mut parts: Vec<(u64, u64)> =
+        all.range(..end).rev().take_while(|&(_, &e)| e > start).map(|(&s, &e)| (s.max(start), e.min(end))).collect();
+    parts.reverse();
+    parts
+}
+
+/// Whether shader writes declared over GPU read-only title memory
+/// ([`title_memory_gpu_read_only`]) are left out of the copy-back
+/// (`VICTORY_GPU_READ_ONLY_NO_BACK=1`; off by default; with `VICTORY_AB`
+/// naming it, on and off while the title runs): those bytes are not kept,
+/// compared, fetched or landed, since the console cannot have had a shader
+/// write them. Only ranges a shader's views declare (`draw.rs`); a copy's
+/// destination is the title's own command and stays declared. From
+/// NotRexed (GPL-3.0): standing at the
+/// waterside on an RTX 4060 Ti, 1,340 MB a frame were declared written
+/// there (views bound for unordered access reach over the 32-bit heap's
+/// read-only parts), and in turns of 3 s the frame was 0.76 +- 0.72 ms
+/// shorter with them left out. The risk is [`title_memory_gpu_read_only`]'s.
+pub(crate) fn gpu_read_only_no_back() -> bool {
+    crate::asked!("VICTORY_GPU_READ_ONLY_NO_BACK")
+}
+
+/// The parts of `[address, address + len)` that a shader's writes may have
+/// reached and come back, in order: all of it but what lies in GPU read-only
+/// title memory with [`gpu_read_only_no_back`]. `None`: all of it, as one
+/// range (nothing read-only there, or the switch off). Counted for the
+/// frame-rate line.
+pub(crate) fn shader_writable(address: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+    if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) || !(cfg!(feature = "diagnostics") || gpu_read_only_no_back()) {
+        return None;
+    }
+    let end = address.saturating_add(len);
+    let read_only = gpu_read_only_parts(address, end);
+    if read_only.is_empty() {
+        return None;
+    }
+    let bytes: u64 = read_only.iter().map(|&(from, to)| to - from).sum();
+    GPU_READ_ONLY_BYTES[0].fetch_add(bytes, Ordering::Relaxed);
+    if !gpu_read_only_no_back() {
+        return None;
+    }
+    GPU_READ_ONLY_BYTES[1].fetch_add(bytes, Ordering::Relaxed);
+    let mut rest = Vec::with_capacity(read_only.len() + 1);
+    let mut at = address;
+    for (from, to) in read_only {
+        if from > at {
+            rest.push((at, from));
+        }
+        at = at.max(to);
+    }
+    if at < end {
+        rest.push((at, end));
+    }
+    Some(rest)
 }
 
 /// Takes `[from, to)` out of `map`'s ranges: those it overlaps keep their
@@ -512,9 +636,53 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// The frame-rate line's part for GPU read-only title memory: what shaders
+/// were declared to write there per frame, what of it was left out
+/// ([`gpu_read_only_no_back`]), and the memory known.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read_only_line(frames: f64) {
+    let [declared, left] = [0, 1].map(|i| GPU_READ_ONLY_BYTES[i].swap(0, Ordering::Relaxed));
+    if declared == 0 && !gpu_read_only_no_back() {
+        return;
+    }
+    let (parts, known) = {
+        let all = GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner());
+        (all.len(), all.iter().map(|(s, e)| e - s).sum::<u64>())
+    };
+    tracing::info!(
+        "GPU read-only title memory per frame (VICTORY_GPU_READ_ONLY_NO_BACK {}): {:.1} MB declared written by shaders there, \
+         {:.1} MB of it left out of the copy-back; {parts} parts of {} MB known",
+        if gpu_read_only_no_back() { "on" } else { "off" },
+        declared as f64 / 1048576.0 / frames,
+        left as f64 / 1048576.0 / frames,
+        known >> 20,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A declared range keeps what lies outside GPU read-only memory, in
+    /// order; nothing is cut once that memory is let go, or asked for again.
+    /// (Through `gpu_read_only_parts`: the switch is off in tests.)
+    #[test]
+    fn gpu_read_only_parts_of_a_range() {
+        let base = 0x7c00_0000_0000usize;
+        let at = |o: usize| (base + o) as u64;
+        title_memory_gpu_read_only(base + 0x3000, 0x2000);
+        title_memory_gpu_read_only(base, 0x1000);
+        assert_eq!(gpu_read_only_parts(at(0x800), at(0x4000)), [(at(0x800), at(0x1000)), (at(0x3000), at(0x4000))]);
+        assert_eq!(gpu_read_only_parts(at(0x1000), at(0x3000)), [], "between them");
+        assert_eq!(gpu_read_only_parts(at(0x4000), at(0x4000)), [], "an empty range");
+        // A part released (its own start, not in `RESERVED`), the other
+        // asked for again as other memory.
+        title_memory_unprotected(base + 0x3000, 0);
+        assert_eq!(gpu_read_only_parts(at(0), at(0x8000)), [(at(0), at(0x1000))], "the second let go");
+        title_memory_protected(base, 0x1000, 0x2404, false);
+        assert_eq!(gpu_read_only_parts(at(0), at(0x8000)), [], "asked for again");
+        title_memory_unprotected(base, 0x1000);
+    }
 
     #[test]
     fn cuts_keep_what_is_around() {

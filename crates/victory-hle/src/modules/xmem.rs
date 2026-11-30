@@ -111,6 +111,18 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 const HOST_PROTECTION: u32 = 0x1ff;
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
+/// The console's GPU access bits of a protection (`PAGE_GRAPHICS_NOACCESS`
+/// 0x800, `_READONLY` 0x1000, `_READWRITE` 0x2000, `_EXECUTE` 0x4000,
+/// `_EXECUTE_READ` 0x8000, `_EXECUTE_READWRITE` 0x10000), and of them those
+/// that let it write.
+const GPU_ACCESS: u32 = 0x1_f800;
+const GPU_WRITES: u32 = 0x2000 | 0x1_0000;
+
+/// Whether the console's protection `protect` has the GPU reach the memory
+/// without writing it (another fork).
+fn gpu_read_only(protect: u32) -> bool {
+    protect & GPU_ACCESS != 0 && protect & GPU_WRITES == 0
+}
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
@@ -167,7 +179,17 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. (Its
+            // protection is said all the same: the five parts of the title's
+            // 32-bit graphics heap come this way. Write-combined parts are
+            // not told `title_memory_protected` here: that would change
+            // `VICTORY_WC_NO_BACK`'s regions, which wants an A/B of its own.)
+            note_protection(asked, kind, flags, base as usize, size);
+            // Parts the GPU only reads (`VICTORY_GPU_READ_ONLY_NO_BACK`,
+            // another fork).
+            if gpu_read_only(asked) {
+                victory_gpu::title_memory_gpu_read_only(base as usize, size);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -3502,6 +3524,25 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The protections the title asks for, by whether the GPU only reads
+    /// them (another fork's test).
+    #[test]
+    fn gpu_read_only_protections() {
+        for (protect, read_only) in [
+            (0x1004, true),   // CPU read-write, GPU read-only
+            (0x1404, true),   // write-combined, GPU read-only
+            (0x8404, true),   // write-combined, GPU execute-read
+            (0x801, true),    // no access either side
+            (0x2404, false),  // write-combined, GPU read-write
+            (0x2004, false),  // cached, GPU read-write
+            (0x22004, false), // GPU read-write, coherent
+            (0x1_0004, false), // GPU execute-read-write
+            (0x4, false),     // the CPU alone
+        ] {
+            assert_eq!(gpu_read_only(protect), read_only, "{protect:#x}");
+        }
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
