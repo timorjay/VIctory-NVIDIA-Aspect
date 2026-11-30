@@ -24,6 +24,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -80,22 +81,44 @@ pub struct StreamDesc {
     ir: *const f32,
 }
 
-/// The status block a stream's owner polls.
+/// The status block a stream's owner polls, from threads of its own while
+/// another submits: atomics, so the words are published, not raced
+/// (fuzeofficial's fba29a4a9b).
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
-    reserved: u32,
-    result: HRESULT,
+    submitted: AtomicU32,
+    completed: AtomicU32,
+    reserved: AtomicU32,
+    result: AtomicI32,
+}
+
+// The layout the title reads.
+const _: () = {
+    assert!(size_of::<Status>() == 16);
+    assert!(align_of::<Status>() == 4);
+    assert!(std::mem::offset_of!(Status, submitted) == 0);
+    assert!(std::mem::offset_of!(Status, completed) == 4);
+    assert!(std::mem::offset_of!(Status, reserved) == 8);
+    assert!(std::mem::offset_of!(Status, result) == 12);
+};
+
+/// What a submission changes, under the stream's lock.
+struct SubmitState {
+    /// The last ticket handed out.
+    last: u32,
+    /// Set for a stream whose convolution is computed.
+    convolver: Option<convolve::Convolver>,
 }
 
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    /// Serialises submissions, so tickets go up one at a time, the
+    /// convolution's state is never raced, and each output block is finished
+    /// before `status.completed` publishes it.
+    submit: Mutex<SubmitState>,
     status: Box<Status>,
-    /// Set for a stream whose convolution is computed.
-    convolver: Option<convolve::Convolver>,
 }
 
 /// One block of work.
@@ -218,18 +241,21 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
+        submit: Mutex::new(SubmitState { last: 0, convolver }),
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            result: AtomicI32::new(S_OK),
         }),
-        convolver,
     });
-    // SAFETY: checked non-null.
+    let raw = Box::into_raw(new);
+    // SAFETY: checked non-null; `raw` stays allocated until
+    // `XDspDeactivate`, and the status pointer is taken from it after the box
+    // gave up ownership, so the title's reads never alias a unique borrow.
     unsafe {
-        status.write(&*new.status);
-        stream.write(Box::into_raw(new));
+        status.write(std::ptr::from_ref(&*(*raw).status));
+        stream.write(raw);
     }
     S_OK
 }
@@ -263,8 +289,19 @@ fn ramp(output: &mut [f32], frames: u32, channels: u32, [begin, end]: [f32; 2]) 
     }
 }
 
+/// Whether two blocks of `samples` floats share memory.
+fn overlaps(a: *const f32, b: *const f32, samples: usize) -> bool {
+    let bytes = samples * size_of::<f32>();
+    let (a, b) = (a as usize, b as usize);
+    a < b.saturating_add(bytes) && b < a.saturating_add(bytes)
+}
+
 /// Completes the command at once: its output block is the convolution where
-/// it is computed, silence otherwise.
+/// it is computed, silence otherwise. Submissions to one stream take its
+/// lock in turn; `submitted` is published as the command is taken, and
+/// `completed` (Release) once its output block and result are written, so a
+/// title thread that reads `completed` sees the block (fuzeofficial's
+/// fba29a4a9b, trustno1-coder/VIctory-NVIDIA PR #2426).
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -273,37 +310,46 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    // SAFETY: a stream from `XDspActivate`, the title's command. Shared:
+    // other threads read its status block and may submit too.
+    let (stream, command) = unsafe { (&*stream, &*command) };
+    let mut submit = stream.submit.lock().unwrap_or_else(|e| e.into_inner());
+    let next = submit.last.wrapping_add(1);
+    submit.last = next;
+    stream.status.submitted.store(next, Ordering::Release);
     let samples = (stream.frames * stream.channels) as usize;
     if !command.output.is_null()
         && !command.input.is_null()
         && command.output.is_aligned()
         && command.input.is_aligned()
-        && let Some(convolver) = stream.convolver.as_mut()
+        && let Some(convolver) = submit.convolver.as_mut()
     {
-        // SAFETY: the title's input and output buffers each hold one block
-        // of the stream; checked non-null and aligned.
-        let (input, output) = unsafe {
-            (
-                std::slice::from_raw_parts(command.input, samples),
-                std::slice::from_raw_parts_mut(command.output, samples),
-            )
+        // SAFETY: the title's input buffer holds one block of the stream;
+        // checked non-null and aligned.
+        let input = unsafe { std::slice::from_raw_parts(command.input, samples) };
+        // A block convolved in place: its input is copied first, so that no
+        // slice of it is alive beside the output's.
+        let copy;
+        let input = if overlaps(command.input, command.output, samples) {
+            copy = input.to_vec();
+            &copy[..]
+        } else {
+            input
         };
+        // SAFETY: the title's output buffer holds one block of the stream;
+        // checked non-null and aligned, and apart from `input`.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
         convolver.process(input, output, gain());
         ramp(output, stream.frames, stream.channels, command.gains);
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    stream.status.result.store(S_OK, Ordering::Relaxed);
+    // Pairs with the title's reads of `completed`: the output block and
+    // `result` are visible before `next` is.
+    stream.status.completed.store(next, Ordering::Release);
+    drop(submit);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -367,7 +413,12 @@ mod tests {
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe {
+            (
+                (*status).completed.load(Ordering::Acquire),
+                (*status).result.load(Ordering::Acquire),
+            )
+        };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
@@ -460,6 +511,155 @@ mod tests {
                 "sample {n}: {} vs {want}",
                 output[n]
             );
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// A transform stream of 512 frames, whose outputs are zeros.
+    fn transform_stream(dsp: *mut Dsp) -> (*const Status, *mut Stream) {
+        let desc = StreamDesc {
+            kind: 2,
+            options: 0,
+            frames: 0x200,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        (status, stream)
+    }
+
+    /// A connection for up to four streams.
+    fn connect(base: &mut [u8]) -> *mut Dsp {
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                base.len() as u32,
+                24,
+                4,
+                2,
+                &mut dsp
+            ),
+            S_OK
+        );
+        dsp
+    }
+
+    #[test]
+    fn concurrent_submits_hand_out_every_ticket_once() {
+        const THREADS: usize = 4;
+        const EACH: usize = 1000;
+        const TOTAL: u32 = (THREADS * EACH) as u32;
+        let mut base = vec![0u8; 0x10_0000];
+        let dsp = connect(&mut base);
+        let (status, stream) = transform_stream(dsp);
+        let address = stream as usize;
+        let start = std::sync::Barrier::new(THREADS);
+        let mut tickets = Vec::with_capacity(TOTAL as usize);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let start = &start;
+                    scope.spawn(move || {
+                        let mut output = vec![1f32; 0x200];
+                        let mut mine = Vec::with_capacity(EACH);
+                        start.wait();
+                        for _ in 0..EACH {
+                            let command = Command {
+                                gains: [1.0, 1.0],
+                                input: std::ptr::null(),
+                                output: output.as_mut_ptr(),
+                                reserved: 0,
+                            };
+                            let mut ticket = 0;
+                            assert_eq!(
+                                XDspSubmitCommand(address as *mut Stream, &command, &mut ticket),
+                                S_OK
+                            );
+                            mine.push(ticket);
+                        }
+                        assert!(output.iter().all(|&s| s == 0.0));
+                        mine
+                    })
+                })
+                .collect();
+            for handle in handles {
+                tickets.extend(handle.join().unwrap());
+            }
+        });
+        // SAFETY: the stream's status block, alive until deactivation.
+        let status = unsafe { &*status };
+        assert_eq!(status.submitted.load(Ordering::Acquire), TOTAL);
+        assert_eq!(status.completed.load(Ordering::Acquire), TOTAL);
+        tickets.sort_unstable();
+        assert!(tickets.iter().copied().eq(1..=TOTAL));
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn a_block_convolved_in_place() {
+        let mut base = vec![0u8; 0x10_0000];
+        let dsp = connect(&mut base);
+        let ir = convolve::layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let input: Vec<f32> = (0..0x400).map(|i| (i % 5) as f32 / 5.0).collect();
+        let mut block = input.clone();
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: block.as_ptr(),
+            output: block.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for n in 2..0x400 {
+            let want = input[n - 2] * 0.5 * gain();
+            assert!((block[n] - want).abs() < 1e-3, "sample {n}: {} vs {want}", block[n]);
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+
+        let a = [0f32; 8];
+        assert!(overlaps(a.as_ptr(), a[4..].as_ptr(), 8));
+        assert!(!overlaps(a.as_ptr(), a[4..].as_ptr(), 4));
+    }
+
+    #[test]
+    fn tickets_wrap_around() {
+        let mut base = vec![0u8; 0x10_0000];
+        let dsp = connect(&mut base);
+        let (status, stream) = transform_stream(dsp);
+        // SAFETY: our stream; no other thread uses it.
+        let ours = unsafe { &*stream };
+        ours.submit.lock().unwrap().last = u32::MAX - 1;
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            reserved: 0,
+        };
+        // SAFETY: the stream's status block, alive until deactivation.
+        let status = unsafe { &*status };
+        for expected in [u32::MAX, 0, 1] {
+            let mut ticket = 123;
+            assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+            assert_eq!(ticket, expected);
+            assert_eq!(status.submitted.load(Ordering::Acquire), expected);
+            assert_eq!(status.completed.load(Ordering::Acquire), expected);
+            assert_eq!(status.result.load(Ordering::Acquire), S_OK);
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
