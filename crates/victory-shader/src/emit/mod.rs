@@ -1747,6 +1747,147 @@ mod tests {
         assert!(lower(unmarked).is_err());
     }
 
+    /// A pixel program that stores four floats to an image (the first made
+    /// by an addition, the rest loaded) and exports the first as its colour,
+    /// lowered with the NaN scrub in `mode`, `VICTORY_NAN_SCRUB_STORE_INF` as
+    /// `keep` and `VICTORY_HDR_CLAMP` as `clamp`. dxil.dll, where there is
+    /// one, takes it.
+    fn store_and_export(mode: u8, keep: bool, clamp: bool) -> lower::Lowered {
+        let words = [
+            0xBE82_0300u32, // s_mov_b32 s2, s0
+            0xBE83_0380,    // s_mov_b32 s3, 0
+            0xF40C_0201,    // s_load_dwordx8 s[8:15], s[2:3], 0
+            0xFA00_0000,
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xF000_3F88, // image_load v[2:5], v[0:1], s[8:15] dmask:0xf 2D glc dlc
+            0x0002_0200,
+            0x0604_04F2, // v_add_f32 v2, 1.0, v2
+            0xF020_3F08, // image_store v[2:5], v[0:1], s[8:15] dmask:0xf 2D glc
+            0x0002_0200,
+            0xF800_180F, // exp mrt0 v2, v2, v2, v2 done vm
+            0x0202_0202,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![crate::native::UsedResource {
+                kind: crate::native::ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let before = (
+            lower::TEST_NAN_SCRUB.replace(Some(mode)),
+            lower::TEST_NAN_SCRUB_STORE_INF.replace(Some(keep)),
+            lower::TEST_HDR_CLAMP.replace(Some(clamp)),
+        );
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![target],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        lower::TEST_NAN_SCRUB.set(before.0);
+        lower::TEST_NAN_SCRUB_STORE_INF.set(before.1);
+        lower::TEST_HDR_CLAMP.set(before.2);
+        let what = format!("mode {mode}, keep {keep}, clamp {clamp}");
+        let l = l.unwrap_or_else(|e| panic!("{what}: {e}"));
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut l.dxil.clone())
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        l
+    }
+
+    /// With `VICTORY_NAN_SCRUB` on, the floats an image store writes keep an
+    /// infinity and only NaN becomes 0 (`VICTORY_NAN_SCRUB_STORE_INF`, on by
+    /// default; voidopcode/vilocity 767369a): the water's volumetrics store
+    /// one for "no surface along this ray". Off, they are scrubbed as a
+    /// colour is, as before. The colour the program exports is scrubbed as
+    /// before either way, and with the scrub off nothing changes.
+    #[test]
+    fn image_stores_keep_their_infinities_under_the_nan_scrub() {
+        let translate = |mode, keep| {
+            let l = store_and_export(mode, keep, false);
+            (l.stores_keeping_infinity, l.dxil)
+        };
+        // Every channel the store writes (mode 2: those a float operation made).
+        for (mode, kept) in [(1, 4), (2, 1), (3, 4)] {
+            let (n, on) = translate(mode, true);
+            assert_eq!(n, kept, "mode {mode}");
+            let (n, off) = translate(mode, false);
+            assert_eq!(n, 0, "mode {mode}, off");
+            assert_ne!(on, off, "mode {mode}: the store's scrub differs");
+        }
+        let (n, on) = translate(0, true);
+        let (_, off) = translate(0, false);
+        assert_eq!(n, 0);
+        assert_eq!(on, off, "no scrub: nothing changes");
+    }
+
+    /// The colour a pixel program writes is held to [-65024, 65024]
+    /// (`VICTORY_HDR_CLAMP`, on by default; tshadofr/Leila 0011, 0013), after
+    /// the NaN scrub in every mode and without it, and only the colour: the
+    /// image store is as it was. Off, the program is as before.
+    #[test]
+    fn colours_are_held_to_the_hdr_range() {
+        for mode in 0..=3 {
+            let on = store_and_export(mode, true, true);
+            let off = store_and_export(mode, true, false);
+            // The export writes v2 to each of its four channels.
+            assert_eq!((on.colours_held, off.colours_held), (4, 0), "mode {mode}");
+            assert_eq!(on.stores_keeping_infinity, off.stores_keeping_infinity, "mode {mode}");
+            assert_ne!(on.dxil, off.dxil, "mode {mode}");
+        }
+    }
+
     #[test]
     fn immediate_sampler_slots_distinguish_comparison_uses() {
         let words = [
@@ -2234,6 +2375,20 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        let (native, position) = triangle_mesh_after(&[], prim, reach);
+        let osg1 = container::signature(&[position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes)?;
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// [`triangle_mesh_to`]'s program with `prefix` run first, and the
+    /// position it exports.
+    fn triangle_mesh_after(prefix: &[u32], prim: u32, reach: f32) -> (NativeProgram, SigElement) {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -2274,7 +2429,7 @@ mod tests {
                 topology: 2,
                 lds_bytes: 0,
             }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            code: prefix.iter().chain(&words).flat_map(|w| w.to_le_bytes()).collect(),
         };
         let position = SigElement {
             name: "SV_Position".into(),
@@ -2288,14 +2443,56 @@ mod tests {
             usage: 0xF,
             half: false,
         };
-        let osg1 = container::signature(&[position], false);
-        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
-        let c = Container::parse(&bytes)?;
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
-        let st = structure::structure(&p)?;
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-        let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        (native, position)
+    }
+
+    /// A mesh loop whose latch jumps back unconditionally (trustno1-coder/
+    /// VIctory-NVIDIA 6bbb6bca) stops at the limit through its own exit,
+    /// which tests the count too: no block leaves the program for it, as
+    /// the `ret` that cost the group its triangles on NVIDIA did. With
+    /// `VICTORY_MESH_LOOP_EXITS=0` it leaves through that `ret`, as before.
+    /// dxil.dll, where there is one, takes both.
+    #[test]
+    fn mesh_loops_closed_by_a_jump_stop_at_their_own_exit() {
+        let looped = [
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBF09_8A01, // loop: s_cmp_ge_u32 s1, 10
+            0xBF85_0002, // s_cbranch_scc1 end
+            0x8001_8101, // s_add_u32 s1, s1, 1
+            0xBF82_FFFC, // s_branch loop
+        ];
+        let (native, position) = triangle_mesh_after(&looped, TRIANGLE, 4.0);
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        for on in [true, false] {
+            let before = lower::TEST_MESH_LOOP_EXITS.replace(Some(on));
+            let l = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![position.clone()],
+                prims: vec![],
+                mesh_stride: 32,
+            });
+            lower::TEST_MESH_LOOP_EXITS.set(before);
+            let l = l.unwrap_or_else(|e| panic!("on {on}: {e}"));
+            assert_eq!((l.exit_caps, l.aborts), if on { (1, false) } else { (0, true) }, "on {on}");
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut l.dxil.clone())
+                    .unwrap_or_else(|e| panic!("on {on}: {e}"));
+            }
+        }
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above

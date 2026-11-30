@@ -90,6 +90,18 @@ pub(crate) struct Lowered {
     /// Those given a fence instead, as LDS atomics in a loop ([`LdsOrder::looped`]).
     #[cfg(test)]
     pub meetings_looped: u32,
+    /// Mesh loops stopped at the limit through an exit of their own ([`Lower::find_exit_caps`]).
+    #[cfg(test)]
+    pub exit_caps: usize,
+    /// Whether a loop stopped at the limit leaves the program ([`Lower::abort_block`]).
+    #[cfg(test)]
+    pub aborts: bool,
+    /// Image store channels scrubbed with their infinity kept ([`Lower::scrub_nan_stored`]).
+    #[cfg(test)]
+    pub stores_keeping_infinity: u32,
+    /// Colour channels held to the HDR range ([`Lower::clamp_hdr`]).
+    #[cfg(test)]
+    pub colours_held: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -132,6 +144,10 @@ pub(crate) fn nan_scrub() -> bool {
 /// made it, 3 as 1 but an infinity made the largest value every float
 /// target format holds, with its sign, instead of 0 ([`Lower::scrub_nan`]).
 fn nan_scrub_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_NAN_SCRUB.get() {
+        return mode;
+    }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var_os("VICTORY_NAN_SCRUB") {
         Some(v) if v == "1" => 1,
@@ -139,6 +155,72 @@ fn nan_scrub_mode() -> u8 {
         Some(v) if v == "3" => 3,
         _ => 0,
     })
+}
+
+/// Whether the float colours a pixel program writes are held to what every HDR format of the
+/// console can hold, [-65024, 65024] (`Lower::clamp_hdr`). On by default; `VICTORY_HDR_CLAMP=0`:
+/// written as they are, as before. Read once; part of the translation, so the shader cache keys
+/// on it (`victory-gpu`'s does). A test's own with `TEST_HDR_CLAMP`.
+/// After tshadofr/Leila (patches 0011 and 0013).
+fn hdr_clamp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HDR_CLAMP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// The largest value [`hdr_clamp`] lets a colour be: R11G11B10_FLOAT's largest, the smallest
+/// maximum of the console's HDR formats (R9G9B9E5 ends at 65408, a 16-bit float at 65504).
+const HDR_MAX: f32 = 65024.0;
+
+/// Whether `s_min_*` / `s_max_*` set SCC to whether the first source won, as RDNA 2 does
+/// (code after them may branch or select on it). On by default; `VICTORY_SCALAR_MINMAX_SCC=0`:
+/// SCC is whether the result is nonzero, as before. Read once; part of the translation, so the
+/// shader cache keys on it (`victory-gpu`'s does). A test's own with `TEST_MINMAX_SCC`.
+/// After tshadofr/Leila (patch 0011).
+fn scalar_minmax_scc() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MINMAX_SCC.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCALAR_MINMAX_SCC").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    /// A test's [`scalar_minmax_scc`], for its thread only.
+    pub(super) static TEST_MINMAX_SCC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's [`hdr_clamp`], for its thread only.
+    pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's [`nan_scrub_mode`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// A test's [`nan_scrub_stores_keep_infinity`], for its thread only.
+    pub(super) static TEST_NAN_SCRUB_STORE_INF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the floats an image store writes keep an infinity, as on the console, while
+/// `VICTORY_NAN_SCRUB` still makes NaN 0 there (`Lower::scrub_nan_stored`). On by default;
+/// `VICTORY_NAN_SCRUB_STORE_INF=0`: an infinity there is scrubbed as a colour's is (0, or
+/// ±64512 with mode 3), as before. The colours a pixel program writes are as before.
+///
+/// Why (voidopcode/vilocity 767369a, another fork): the water's plain
+/// transmission volumetrics (6871d6e4b3ac9a10, a10179ab7eda0dc3) store an infinity for "no
+/// surface along this ray". Scrubbed, toward the sun it was a surface close by (or 65 km off
+/// held at a large value), the light crossed that volume and none was left: a black disc where
+/// the sun is. Read once; part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does). A test's own with `TEST_NAN_SCRUB_STORE_INF`.
+// shortcut: an infinity an image store writes into a buffer the title blends into later
+// passes (bloom, exposure) is kept too; the scrub's 11/26 note (`Lower::scrub_nan`) saw the
+// whole picture go white from such an infinity in a colour. Switch it off if that returns.
+fn nan_scrub_stores_keep_infinity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB_STORE_INF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_STORE_INF").is_none_or(|v| v != "0"))
 }
 
 fn counted_in_threads(parts: &Parts) -> bool {
@@ -441,6 +523,12 @@ struct Lower<'a> {
     /// The meetings [`Self::lds_looped`] made fences.
     #[cfg(test)]
     meetings_looped: u32,
+    /// Image store channels [`Self::scrub_nan_stored`] scrubbed keeping an infinity.
+    #[cfg(test)]
+    stores_keeping_infinity: u32,
+    /// Colour channels [`Self::clamp_hdr`] held.
+    #[cfg(test)]
+    colours_held: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -505,6 +593,11 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Mesh loops whose latches jump back unconditionally and stop at the
+    /// limit through an exit of their own instead of [`Self::abort`]: by
+    /// exiting block, the header and the target outside the loop
+    /// ([`Self::find_exit_caps`]).
+    exit_caps: HashMap<usize, (usize, usize)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1628,6 +1721,22 @@ thread_local! {
     pub(super) static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's [`loop_atomics_on`], for its thread only.
     pub(super) static TEST_LOOP_ATOMICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's [`mesh_loop_exits`], for its thread only.
+    pub(super) static TEST_MESH_LOOP_EXITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a mesh loop whose latches jump back unconditionally stops at [`LOOP_LIMIT`] through
+/// an exit of its own ([`Lower::find_exit_caps`]) rather than leaving the program from
+/// [`Lower::abort_block`]. `VICTORY_MESH_LOOP_EXITS=0`: through the `ret`, as before. On by
+/// default (a picture fix on NVIDIA). Read once; part of the translation, so the shader cache
+/// keys on it (`victory-gpu`'s does). A test's own with `TEST_MESH_LOOP_EXITS`.
+fn mesh_loop_exits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_LOOP_EXITS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_LOOP_EXITS").is_none_or(|v| v != "0"))
 }
 
 /// Whether the LDS atomics in a loop that nothing but atomics leads into go without a
@@ -2255,6 +2364,10 @@ impl<'a> Lower<'a> {
             lds_looped: if split_lds { lds_looped } else { HashSet::new() },
             #[cfg(test)]
             meetings_looped: 0,
+            #[cfg(test)]
+            stores_keeping_infinity: 0,
+            #[cfg(test)]
+            colours_held: 0,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -2306,6 +2419,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            exit_caps: HashMap::new(),
         }
     }
 
@@ -2947,6 +3061,9 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        if self.s.mesh.is_some() && mesh_loop_exits() {
+            self.find_exit_caps(&order);
+        }
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -3047,6 +3164,14 @@ impl<'a> Lower<'a> {
             meetings_unordered: self.meetings_unordered,
             #[cfg(test)]
             meetings_looped: self.meetings_looped,
+            #[cfg(test)]
+            exit_caps: self.exit_caps.len(),
+            #[cfg(test)]
+            aborts: self.abort.is_some(),
+            #[cfg(test)]
+            stores_keeping_infinity: self.stores_keeping_infinity,
+            #[cfg(test)]
+            colours_held: self.colours_held,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -6735,8 +6860,13 @@ impl<'a> Lower<'a> {
                     "s_min_i32" => pred::SLT,
                     _ => pred::SGT,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                let first_wins = self.s.m.cmp(c, p, a, b);
+                // SCC is whether the first source won (RDNA 2 ISA: `S0 < S1`
+                // for a minimum, `S0 > S1` for a maximum), not whether the
+                // result is nonzero, as an operation without a carry of its
+                // own got below (`scalar_minmax_scc`).
+                let scc = scalar_minmax_scc().then_some(first_wins);
+                (self.s.m.select(c, first_wins, a, b), scc)
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -11853,7 +11983,8 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            // LOCAL: `VICTORY_NAN_SCRUB=1` (see `scrub_nan`). With `2`, a
+            // LOCAL: `VICTORY_NAN_SCRUB=1` (see `scrub_nan`, and
+            // `scrub_nan_stored`: an infinity stays one). With `2`, a
             // channel no float operation made is stored as it is: integer
             // data (packed R9G9B9E5 or RGBA8 in an R32_UINT image, IDs) can
             // have a NaN's bits, and 1 makes such a word 0.
@@ -11861,7 +11992,7 @@ impl<'a> Lower<'a> {
                 if nan_scrub_mode() == 2 && !float {
                     continue;
                 }
-                *v = self.scrub_nan(*v);
+                *v = self.scrub_nan_stored(*v);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -13091,6 +13222,63 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, bad, zero, f)
     }
 
+    /// A float colour a pixel program writes: [`Self::scrub_nan`] first
+    /// (with `VICTORY_NAN_SCRUB`: NaN 0, an infinity 0 or ±64512 by its
+    /// mode), then [`Self::clamp_hdr`]. In that order the scrub's rules
+    /// stand as they were and the clamp holds what is left: without the
+    /// scrub an infinity becomes ±65024 and a NaN is written as it is.
+    fn colour_out(&mut self, f: V) -> V {
+        let f = self.scrub_nan(f);
+        self.clamp_hdr(f)
+    }
+
+    /// A colour a pixel program writes, held to [-65024, 65024]
+    /// ([`hdr_clamp`]). The title renders light into R9G9B9E5 targets,
+    /// which clamp at 65408 on the console; the host has no such target and
+    /// gives it a 16-bit float one, where a value past 65504 is stored as
+    /// infinity, and the title's tonemap makes black of an infinity: a black
+    /// sun, black glitter on water, black bright sky. A NaN is written as it
+    /// is (Leila's first version held it at the top, and where the title
+    /// averages a pass for its exposure every cutscene went black); with the
+    /// scrub on there is none left here ([`Self::colour_out`]).
+    // shortcut: the target's format is not known to the translation, so every
+    // float colour is held, a 32-bit float target's too (one holding a
+    // distance past 65024 would be cut).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        #[cfg(test)]
+        {
+            self.colours_held += 1;
+        }
+        let c = self.cur;
+        let least = self.s.m.f32((-HDR_MAX).to_bits());
+        let most = self.s.m.f32(HDR_MAX.to_bits());
+        let held = self.binary(35, f, least); // FMax
+        let held = self.binary(36, held, most); // FMin
+        // (FMax and FMin give the other operand for a NaN.)
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, f, held)
+    }
+
+    /// [`Self::scrub_nan`] of a float an image store writes: NaN is 0, an
+    /// infinity stays one, as on the console ([`nan_scrub_stores_keep_infinity`];
+    /// off: as a colour, with every mode's infinity rule).
+    fn scrub_nan_stored(&mut self, f: V) -> V {
+        if !nan_scrub() || !nan_scrub_stores_keep_infinity() {
+            return self.scrub_nan(f);
+        }
+        #[cfg(test)]
+        {
+            self.stores_keeping_infinity += 1;
+        }
+        let c = self.cur;
+        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, nan, zero, f)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -13276,7 +13464,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
-        // LOCAL: a colour a pixel shader writes (`VICTORY_NAN_SCRUB`).
+        // LOCAL: a colour a pixel shader writes (`VICTORY_NAN_SCRUB`,
+        // `VICTORY_HDR_CLAMP`: `colour_out`).
         let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
@@ -13298,7 +13487,7 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                    (".f32", if colour { self.colour_out(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13307,8 +13496,9 @@ impl<'a> Lower<'a> {
                     };
                     // LOCAL: `VICTORY_NAN_SCRUB=1`: a colour a pixel shader
                     // writes is 0 where it is NaN, so one bad value does not
-                    // spread through the title's blur and temporal passes.
-                    let f = if colour { self.scrub_nan(f) } else { f };
+                    // spread through the title's blur and temporal passes;
+                    // then held to the console's HDR range (`colour_out`).
+                    let f = if colour { self.colour_out(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),
@@ -13426,9 +13616,15 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.exit_caps.values().any(|&(h, _)| h == t) {
+                    // The loop's own exit stops it at the limit (`find_exit_caps`).
+                    self.count_on(t);
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -13469,6 +13665,15 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(&(h, out)) = self.exit_caps.get(&b) {
+                    // This exit also leaves once loop `h`'s count reaches the limit.
+                    if out == taken {
+                        let stop = self.limit_test(h, pred::IUGE);
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    } else {
+                        let ok = self.limit_test(h, pred::IULT);
+                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    }
                 } else {
                     cond
                 };
@@ -13518,11 +13723,51 @@ impl<'a> Lower<'a> {
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
+        let next = self.count_on(to);
+        let limit = self.loop_cap();
+        let limit = self.s.m.i32(limit);
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// A back edge to header `to`: the count goes up by one (the value the
+    /// header's counter gets from this edge).
+    fn count_on(&mut self, to: usize) -> V {
+        let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        next
+    }
+
+    /// Whether loop `h`'s count, with this iteration, compares with the
+    /// limit by `p`, as [`Self::count_iteration`] tests it at a latch, but
+    /// from inside the loop (an exit of [`Self::exit_caps`]): the count is
+    /// not taken on here.
+    fn limit_test(&mut self, h: usize, p: u8) -> V {
+        let c = self.cur;
+        let (phi, _) = self.counters[&h];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        self.s.m.tag(phi, Tag::Counter);
+        self.s.m.tag(next, Tag::Counter);
+        let limit = self.loop_cap();
+        let limit = self.s.m.i32(limit);
+        let t = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(t, Tag::Counter);
+        t
+    }
+
+    /// This stage's iteration limit ([`LOOP_LIMIT`]).
+    fn loop_cap(&self) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -13534,21 +13779,93 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
+        match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
-        };
-        let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.tag(over, Tag::Counter);
-        over
+        }
+    }
+
+    /// Mesh loops that stop at the limit through an exit of their own
+    /// ([`Self::exit_caps`]). A latch jumping back unconditionally would
+    /// otherwise leave the program from [`Self::abort_block`]; a `ret` in a
+    /// mesh loop, even one never taken, lost the group's shared memory and
+    /// its triangles on NVIDIA (RTX 5080, "grid through shared memory" in
+    /// `diff_tests`; WARP drew them). The exit chosen is a branch out of the
+    /// loop on every path to every such latch, so every iteration meets it.
+    /// A loop with none keeps the `ret`.
+    fn find_exit_caps(&mut self, order: &[usize]) {
+        let p = self.x.p;
+        let idom = crate::ir::idoms(&p.blocks, order, &self.rpo);
+        let reach = |l: &Self, q: usize| l.block[q].is_some();
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let back: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| reach(self, q) && self.rpo[h] <= self.rpo[q])
+                .collect();
+            let jumps: Vec<usize> = back
+                .iter()
+                .copied()
+                .filter(|&q| matches!(self.x.st.exits[q], LaneExit::Jump(t) if t == h))
+                .collect();
+            let Some(&first) = jumps.first() else {
+                continue;
+            };
+            // The loop: what reaches a latch without passing the header.
+            let mut body = HashSet::from([h]);
+            let mut todo = back.clone();
+            while let Some(q) = todo.pop() {
+                if body.insert(q) {
+                    todo.extend(p.blocks[q].preds.iter().copied().filter(|&r| reach(self, r)));
+                }
+            }
+            let dominates = |d: usize, mut q: usize| loop {
+                if q == d {
+                    break true;
+                }
+                if idom[q] == q || idom[q] == usize::MAX {
+                    break false;
+                }
+                q = idom[q];
+            };
+            // A back edge of another loop: `exit` counts that loop there,
+            // which would leave this one's test out.
+            let back_edge = |l: &Self, d: usize, t: usize| l.counters.contains_key(&t) && l.rpo[t] <= l.rpo[d];
+            // From the latch up to the header, the first block that every
+            // latch passes and that branches out of the loop.
+            let mut d = first;
+            let found = loop {
+                if let LaneExit::Branch {
+                    taken, not_taken, ..
+                } = self.x.st.exits[d]
+                {
+                    let out = [taken, not_taken].map(|t| !body.contains(&t));
+                    let ok = taken != h
+                        && not_taken != h
+                        && out[0] != out[1]
+                        && !back_edge(self, d, taken)
+                        && !back_edge(self, d, not_taken)
+                        && !self.x.st.wide.contains(&d)
+                        && !self.exit_caps.contains_key(&d)
+                        && jumps.iter().all(|&j| dominates(d, j));
+                    if ok {
+                        break Some((d, if out[0] { taken } else { not_taken }));
+                    }
+                }
+                if d == h || idom[d] == d || idom[d] == usize::MAX {
+                    break None;
+                }
+                d = idom[d];
+            };
+            if let Some((d, out)) = found {
+                self.exit_caps.insert(d, (h, out));
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -14441,6 +14758,31 @@ mod tests {
         for head in bit_tests {
             let words: Vec<u32> = head.iter().chain(&tail).copied().collect();
             lowers(&words, 0).unwrap();
+        }
+    }
+
+    /// `s_min_*` / `s_max_*` hand SCC on as whether the first source won
+    /// (`VICTORY_SCALAR_MINMAX_SCC`, tshadofr/Leila 0011): an `s_cselect`
+    /// after one reads that compare, so the code differs from the switch
+    /// off (SCC whether the result is nonzero, as before), and both lower.
+    /// (What SCC holds is checked on the card in `valu_tests`.)
+    #[test]
+    fn scalar_min_max_hand_on_their_compare_as_scc() {
+        for op in 6..=9u32 {
+            // s_min_i32, s_min_u32, s_max_i32, s_max_u32 s2, s0, s1
+            let minmax = 0x8000_0000 | op << 23 | 2 << 16 | 1 << 8;
+            let body = [
+                minmax,
+                0x8503_8081, // s_cselect_b32 s3, 1, 0
+                0x7E00_0203, // v_mov_b32 v0, s3
+            ];
+            let lowered = |on: bool| {
+                let before = super::TEST_MINMAX_SCC.replace(Some(on));
+                let l = lowered_valu(&body);
+                super::TEST_MINMAX_SCC.set(before);
+                l.unwrap_or_else(|e| panic!("op {op}, on {on}: {e}")).dxil
+            };
+            assert_ne!(lowered(true), lowered(false), "op {op}");
         }
     }
 

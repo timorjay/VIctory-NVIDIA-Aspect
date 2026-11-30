@@ -149,6 +149,16 @@ fn build() -> [u8; 32] {
             // trustno1-coder/VIctory-NVIDIA 9eb44fa6: the face programs keep shared memory past
             // their header's size.
             "VICTORY_LDS_BOUNDS_EXEMPT",
+            // trustno1-coder/VIctory-NVIDIA 6bbb6bca: mesh loops closed by a jump stop at the
+            // limit through their own exit, not a `ret`.
+            "VICTORY_MESH_LOOP_EXITS",
+            // voidopcode/vilocity 767369a (another fork): image stores
+            // keep their infinities under the NaN scrub.
+            "VICTORY_NAN_SCRUB_STORE_INF",
+            // tshadofr/Leila patches 0011 and 0013: colours held to the console's HDR range.
+            "VICTORY_HDR_CLAMP",
+            // tshadofr/Leila patch 0011: s_min/s_max set SCC when the first source wins.
+            "VICTORY_SCALAR_MINMAX_SCC",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
