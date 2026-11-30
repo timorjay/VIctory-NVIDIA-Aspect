@@ -5391,7 +5391,17 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    // With the switch, a write under no guarded block takes no lock: a block
+    // is in `PROTECTED` before it is guarded and while it is. (The fence: the
+    // write's bytes are out before the bits are read, as the lock's taking
+    // had them.)
+    let locked = !(written_unguarded() && light()) || {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK))
+    };
+    if locked {
+        #[cfg(test)]
+        WRITTEN_LOCKED_IN_TEST.set(WRITTEN_LOCKED_IN_TEST.get() + 1);
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
@@ -5403,6 +5413,45 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
+}
+
+/// Whether [`title_memory_written`] looks at [`PROTECTED`]'s bits before it
+/// takes the guards' lock, and takes none for a write under no guarded block
+/// (`VICTORY_WRITTEN_UNGUARDED=1`, or `VICTORY_SWEEP_LOW=1`; off by default;
+/// with `VICTORY_AB` naming it, on and off while the title runs). Tests
+/// choose per thread ([`WRITTEN_UNGUARDED_IN_TEST`]; the switch unless set).
+///
+/// DirectStorage's writes into physical pages are told here at every address
+/// showing them, and seldom lie under a guard; each took the guards' lock,
+/// which a run here logged at 175 spins (4.75 ms) a frame. What is done under
+/// the lock for such a write is nothing ([`WRITTEN`]'s third count stays as
+/// it was). The allocations' half of the source ([`title_memory_allocated`])
+/// is not taken: there is no lock-free set of the blocks held here.
+///
+/// From crossducking/RAZDA4A-XEN 77d7fd44 (watch.rs).
+fn written_unguarded() -> bool {
+    #[cfg(test)]
+    {
+        WRITTEN_UNGUARDED_IN_TEST.get().unwrap_or_else(written_unguarded_switch)
+    }
+    #[cfg(not(test))]
+    {
+        written_unguarded_switch()
+    }
+}
+
+/// [`written_unguarded`]'s switch.
+fn written_unguarded_switch() -> bool {
+    crate::asked!("VICTORY_WRITTEN_UNGUARDED") || crate::switch::sweep_low()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`written_unguarded`], for this thread's writes: `None` follows the
+    /// switch.
+    static WRITTEN_UNGUARDED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// How often this thread's [`title_memory_written`] took the guards' lock.
+    static WRITTEN_LOCKED_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
@@ -8362,6 +8411,38 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// With `VICTORY_WRITTEN_UNGUARDED` a write told under no guarded block
+    /// takes no guards' lock; one under a guard takes it and opens the block,
+    /// as without the switch.
+    #[test]
+    fn a_write_told_under_no_guard_takes_no_lock_with_the_switch() {
+        if !light() {
+            return;
+        }
+        let taken = || WRITTEN_LOCKED_IN_TEST.get();
+        // Memory nobody guards.
+        let plain = vec![0u8; 2 * BLOCK];
+        let at = plain.as_ptr() as usize;
+        let before = taken();
+        WRITTEN_UNGUARDED_IN_TEST.set(Some(false));
+        title_memory_written(at, BLOCK, true);
+        assert_eq!(taken(), before + 1);
+        WRITTEN_UNGUARDED_IN_TEST.set(Some(true));
+        title_memory_written(at, BLOCK, true);
+        assert_eq!(taken(), before + 1);
+        // A guarded view: the lock, and the block open.
+        let (section, one, two) = two_views(BLOCK);
+        for view in [one, two, one, two] {
+            assert!(writes(view, view + BLOCK, true).is_some());
+        }
+        assert!(!writable(one));
+        title_memory_written(one + 8, 4, true);
+        assert_eq!(taken(), before + 2);
+        assert!(writable(one));
+        WRITTEN_UNGUARDED_IN_TEST.set(None);
         drop_views(section, &[one, two], BLOCK);
     }
 
