@@ -164,6 +164,9 @@ fn build() -> [u8; 32] {
             "VICTORY_HDR_CLAMP",
             // tshadofr/Leila patch 0011: s_min/s_max set SCC when the first source wins.
             "VICTORY_SCALAR_MINMAX_SCC",
+            // another fork (part 3's P11): shift-adds' SCC, saturating conversions, the
+            // division fix-up's zeros.
+            "VICTORY_LSHL_ADD_SCC",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

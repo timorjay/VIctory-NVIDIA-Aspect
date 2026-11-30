@@ -21,6 +21,33 @@ const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
 }
 
 /// SOP2 `op sdst, src0, src1`.
+/// s_lshl{1..4}_add_u32 set SCC to the carry out of `(a << n) + b`: bits shifted out of `a`,
+/// or the add wrapping (ReVIctory 9c99926 by way of vilocity eaa934e and another fork,
+/// GPL-3.0; part 3's P11).
+#[test]
+fn scalar_shift_adds_set_scc_to_their_carry() {
+    // Expected flags for n = 1, 2, 3, 4.
+    let cases = [
+        ([0x8000_0000, 0, 0, 0], [1, 1, 1, 1]),
+        ([1, 0, 0, 0], [0, 0, 0, 0]),
+        ([0x7FFF_FFFF, 2, 0, 0], [1, 1, 1, 1]),
+        ([0x0FFF_FFFF, 0x10, 0, 0], [0, 0, 0, 1]),
+        ([0, u32::MAX, 0, 0], [0, 0, 0, 0]),
+        ([0x4000_0000, 0, 0, 0], [0, 1, 1, 1]),
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    for (column, opcode) in (0x2e..=0x31).enumerate() {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_lshlN_add_u32 s2, s0, s1
+            sop2(0x0a, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(got, cases[i].1[column], "{backend}, opcode {opcode:#x}, case {i}");
+        });
+    }
+}
+
 const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
     0x8000_0000
         | (op as u32 & 0x7F) << 23
