@@ -210,6 +210,101 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// What a driver's cached pipelines depend on besides what is in each of them
+/// (its library name, [`names`]): the driver. Not the translator: a pipeline
+/// whose translated code and root signature a change of the translator or of
+/// its settings left as they were keeps its name, and the driver keeps it by
+/// those bytes. (The tag keeps these marks apart from [`fingerprint`]'s.)
+/// From trustno1-coder/VIctory-NVIDIA dc31a059b9 (PR #2731, dyshay; GPL-3.0),
+/// without the program, card and sampler order that tree adds.
+pub fn made_for() -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"by name\n");
+    if let Some(host) = crate::host::host() {
+        h.update(&host.driver().to_le_bytes());
+    }
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// The library name of each pipeline of `which` (numbers in the file), in
+/// that order, as [`make`] would give it (`HostPipeline::name_of`): the hash
+/// of its translated code, root signature and graphics state. `None` where
+/// it has no host pipeline here (a translation that fails, a stage the host
+/// lacks) or its naming panicked. Named on `threads` threads, with nothing
+/// loaded or compiled; each shader is translated once (the shader table is
+/// shared) and its translation written to the shader cache
+/// ([`use_translations`]), where the processes that make the pipelines then
+/// find it. The shader table is let go after.
+/// From trustno1-coder/VIctory-NVIDIA dc31a059b9 (PR #2731, dyshay; GPL-3.0).
+pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if which.is_empty() {
+        return Vec::new();
+    }
+    let mut places = HashMap::new();
+    walk_shaders(dir, |_, hash, at, len| drop(places.insert(hash, (at, len))));
+    let wanted: HashMap<usize, usize> = which.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+    let mut entries = vec![Vec::new(); which.len()];
+    walk_pipelines(dir, |n, bytes| {
+        if let Some(&i) = wanted.get(&n) {
+            entries[i] = bytes.to_vec();
+        }
+    });
+    let threads = threads.clamp(1, which.len().max(1));
+    // (Taken one at a time: a translation takes from a millisecond to seconds.)
+    let next = AtomicUsize::new(0);
+    let (places, entries, next) = (&places, &entries, &next);
+    let mut named = vec![None; which.len()];
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(move || {
+                    {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+                        // SAFETY: this thread's own priority. (Below the PC's other work, as the
+                        // workers' processes are.)
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+                    }
+                    let mut out = Vec::new();
+                    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return out };
+                    let mut read = |hash: &[u8; 32]| {
+                        let &(at, len) = places.get(hash)?;
+                        let mut bytes = vec![0; len as usize];
+                        file.seek(SeekFrom::Start(at)).ok()?;
+                        file.read_exact(&mut bytes).ok()?;
+                        Some(bytes)
+                    };
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(entry) = entries.get(i) else { break };
+                        // (A translator that panics costs this pipeline its name: it is made as before.)
+                        let name = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            parse(entry, &mut read).and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()))
+                        }))
+                        .ok()
+                        .flatten();
+                        out.push((i, name));
+                    }
+                    out
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (i, name) in worker.join().unwrap_or_default() {
+                named[i] = name;
+            }
+        }
+    });
+    super::forget_shaders();
+    named
+}
+
+/// Milliseconds this process has spent translating so far
+/// (`crate::shader_cache::translating_ms`).
+pub fn translating_ms() -> f64 {
+    crate::shader_cache::translating_ms()
+}
+
 /// The translations of 250 ms or more since the last call
 /// (`crate::shader_cache::take_slow_translations`): program, milliseconds,
 /// forms tried.
