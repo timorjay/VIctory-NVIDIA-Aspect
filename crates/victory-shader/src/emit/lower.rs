@@ -527,9 +527,6 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
-/// A `ds_(b)permute` of a console wave of 64 run as two host waves of 32, whose lane may be in
-/// the other one (`emit::wave64_paired` tries such programs once more).
-pub(super) const LANE_PERMUTE_ACROSS: Why = "a lane permute across two host waves";
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -1871,19 +1868,18 @@ impl<'a> Lower<'a> {
             console_lanes |= PAIRED.get();
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
-            // exactly in waves of 32: the thread relabelling makes each host wave one half of a
-            // console wave (lanes 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
+            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, `ds_bpermute`, which the ISA
+            // confines there – runs exactly in waves of 32: the thread relabelling makes each
+            // host wave one half of a console wave (lanes 32k..32k+31). Not when it crosses
+            // halves (`v_mbcnt`, `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or
+            // lane-constant masks), nor when LDS may be shared within the console wave without
+            // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && !PAIRED.get() && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -1956,8 +1952,8 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
-                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
-                            "ds_(b)permute"
+                        } else if n.starts_with("ds_permute") {
+                            "ds_permute"
                         } else if reads_mask_as_data(x.st, i) {
                             "mask as data"
                         } else {
@@ -5496,27 +5492,42 @@ impl<'a> Lower<'a> {
         if name == "ds_bpermute_b32" {
             // Backward permute: no LDS is touched. Each lane takes the data
             // register of the lane its address names, (address + offset) / 4
-            // within the wave; a source lane outside EXEC gives 0. (
-            // the title's checkerboard shadow-mask generators read their
-            // neighbours' samples with it; without them every shadowed light
-            // was multiplied by an empty mask.)
+            // within its own 32-lane half: a wave64 permutes lanes 0..31 and
+            // 32..63 apart (RDNA 2 ISA, section 10.4.4). A source lane
+            // outside EXEC gives 0. (The title's checkerboard shadow-mask
+            // generators read their neighbours' samples with it; without
+            // them every shadowed light was multiplied by an empty mask.)
+            // So in every form of a console wave64 the lane named is in this
+            // lane's half: in one host wave of 64 (wide, and paired, where a
+            // host lane's two console lanes are l and l + 32) the half's
+            // base comes from the console lane; in host waves of 32 (halves,
+            // with or without an exchange, and local) each host wave is one
+            // half, so the lane is always in this host wave and nothing
+            // crosses. Before, a wave64 masked the lane by 63 (reading across
+            // the halves in a wave of 64, past the wave in one of 32) and was
+            // refused where two host waves of 32 stand for it. From
+            // TaynanGT (after upstream 0665a0e8, #573).
             // shortcut: a source lane that is not at this instruction on the
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err(LANE_PERMUTE_ACROSS);
-            }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, at, o);
             let two = self.s.m.i32(2);
             let src = self.s.m.bin(c, Bin::LShr, at, two);
-            let last = self.s.m.i32(self.wave() - 1);
-            let src = self.s.m.bin(c, Bin::And, src, last);
+            let lanes = self.s.m.i32(31);
+            let src = self.s.m.bin(c, Bin::And, src, lanes);
+            let src = if self.x.native.wave64 {
+                // (0 in a host wave of 32, which holds one half.)
+                let me = self.lane_index();
+                let half = self.s.m.i32(!31);
+                let base = self.s.m.bin(c, Bin::And, me, half);
+                self.s.m.bin(c, Bin::Or, base, src)
+            } else {
+                src
+            };
             let x = match guard {
                 Some(g) => {
                     let z = self.s.m.i32(0);
@@ -13970,6 +13981,97 @@ mod tests {
         // A modifier on a multiplicand is no accumulator's.
         assert_ne!(fmac(1, 0), abs);
         assert_ne!(fmac(0, 1), neg);
+    }
+
+    /// Lowers a console wave64 compute program of `threads` threads without LDS (the thread
+    /// index in v0, a raw UAV's descriptor in s[8:11] as [`lowers_valu`] loads it) for a host
+    /// whose waves have at most `host_wave` lanes.
+    fn lower_wave64_group(body: &[u32], threads: u32, host_wave: u32) -> Result<Lowered, crate::ShaderError> {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+        ];
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let constants = RootParam {
+            sgprs: 4,
+            ..root(RootType::Constants, 0, 0)
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![constants, root(RootType::Table, 4, 1)],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1, // 5 user SGPRs, no LDS
+                threads: [threads, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native).unwrap();
+        let was = super::TEST_HOST_WAVE.replace(Some(host_wave));
+        let r = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_HOST_WAVE.set(was);
+        r
+    }
+
+    /// A wave64 `ds_bpermute_b32` stays within each 32-lane half (TaynanGT):
+    /// it no longer crosses halves, so a console wave of 64 runs in host waves of 32 without
+    /// an exchange (before, it was refused there: "a lane permute across two host waves"),
+    /// also next to code that does cross them (`v_readlane`, which takes the exchange), and
+    /// in one host wave of 64 as before.
+    #[test]
+    fn a_wave64_backward_permute_stays_within_its_half() {
+        let permute = [
+            0x4A04_00FF, 0x0000_4000, // v_add_nc_u32 v2, 0x4000, v0
+            0x3602_009F, // v_and_b32 v1, 31, v0
+            0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+            0x4A02_02FF, 0x0000_0103, // v_add_nc_u32 v1, 0x103, v1
+            0xDACC_000C, 0x0300_0201, // ds_bpermute_b32 v3, v1, v2 offset:12
+        ];
+        let store = [
+            0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+            0xE070_1000, 0x8002_0306, // buffer_store_dword v3, v6, s[8:11], 0 offen
+        ];
+        let alone: Vec<u32> = permute.iter().chain(&store).copied().collect();
+        let on_32 = lower_wave64_group(&alone, 64, 32).unwrap();
+        assert_eq!(on_32.wave_size, Some(32), "in host waves of 32");
+        let on_64 = lower_wave64_group(&alone, 64, 64).unwrap();
+        assert_eq!(on_64.wave_size, Some(64), "in one host wave of 64");
+        // v_readlane_b32 s7, v0, 43; v_add_nc_u32 v3, s7, v3: the halves exchange
+        let crossing: Vec<u32> = permute
+            .iter()
+            .chain(&[0xD760_0007, 256 | (128 + 43) << 9, 0x4A06_0607])
+            .chain(&store)
+            .copied()
+            .collect();
+        let with_readlane = lower_wave64_group(&crossing, 64, 32).unwrap();
+        assert_eq!(with_readlane.wave_size, Some(32), "with an exchange");
     }
 
     #[test]

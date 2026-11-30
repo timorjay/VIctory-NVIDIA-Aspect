@@ -658,9 +658,7 @@ fn emit_with_paired(
     // stopped where the two halves of a console wave would have to meet.
     let refused = match &today {
         Ok((_, wave)) => *wave == Some(64),
-        Err(ShaderError::Unsupported { what, .. }) => {
-            lower::needs_every_lane(what) || *what == lower::LANE_PERMUTE_ACROSS
-        }
+        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
     if paired && refused && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
