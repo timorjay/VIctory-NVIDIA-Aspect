@@ -142,8 +142,14 @@ foreach ($b in $builds) {
         $seed = Get-Seed $b.Cache
         Write-Host "A copy of $seed for $($b.Name) at $($b.Cache) (once)"
         Write-Progress -Id 1 -Activity 'A/B' -Status "copying a cache for $($b.Name) (once)" -PercentComplete -1
-        & robocopy $seed $b.Cache /E /MT:8 /NFL /NDL /NJH /NJS /NP | Out-Null
-        if ($LASTEXITCODE -ge 8) { throw "copying the cache failed ($LASTEXITCODE)" }
+        if (Test-Path -LiteralPath $seed) {
+            & robocopy $seed $b.Cache /E /MT:8 /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "copying the cache failed ($LASTEXITCODE)" }
+        } else {
+            # (No cache anywhere yet, after a clean-up: the build starts with an empty one.)
+            Write-Host "No cache to start from ($seed): $($b.Name) starts with an empty one"
+            New-Item -ItemType Directory -Force -Path $b.Cache | Out-Null
+        }
     }
 }
 
