@@ -8,6 +8,29 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## Audio: the DSP's convolutions, and the XMA decoder under load (2026-11-30)
+
+Two faults in a played session on this PC: in phone calls the caller's voice was silent unless the caller was on
+screen, and under heavy CPU load (pipelines compiling) the audio cut out and lagged behind the picture. The title
+sends the caller off screen, TVs, radios and its reverb through the audio DSP (`chad.dll`), whose outputs were zeros;
+and the XMA decoder thread ran at normal priority, with a voice that ran dry once staying silent. Branch `port-audio`;
+files `crates/victory-hle/src/modules/dsp.rs`, `dsp/convolve.rs` (new), `audio.rs`. Not built or run here (a
+measurement was running on the PC): build, run the tests, and listen to a phone call with the caller off screen and to
+a loaded scene before taking.
+
+| Commit | Change | Source |
+|---|---|---|
+| `46bc0b1` | `VICTORY_DSP_CONVOLVE` (**on**; `=0` off): mono convolutions of 1024-frame blocks computed on the CPU, reading the coprocessor's impulse-response layout (2048-point FFT windows, partitioned overlap-save); the 2048-point FFT is written here (no crate). `VICTORY_DSP_GAIN=<f>` scales the result (default 2). Stereo and 512-frame convolutions and other transforms still give zeros | trustno1-coder/VIctory-NVIDIA PR #77 (Omnicrash, eca45ac2fd, merge be2e203c); also foxhound 4349ab56 (issue #24), TaynanGT, RAZDA4A-XEN #58/#75, Marvisak#3545, fxceless #1491 |
+| `33742c5` | A command's output ramps from its begin scale to its end scale across the block (only the begin scale was applied, as a constant) | capibawa 03183b829a |
+| `9e1b3f8` | The status block's words are atomics, published (Release) after the output block; a stream's submits are serialised under a lock; a block convolved in place has its input copied first | fuzeofficial fba29a4a9b (PR #2426) |
+| `df13dc6` | `VICTORY_XMA_PRIORITY=<-2..2>` (default 1, above normal; clamped, never time-critical): the XMA decoder thread's priority | ablmontazer2 867a153475 (PR #1985, merge a30e4a72) |
+| `ded9d70` | A warning "XMA rings read past what was decoded", at most every 5 s, when the title takes blocks of a voice still decoding before they were written | the log line from vilocity ef5db24 (not reachable; the counting is ours) |
+| `193f7cb` | `VICTORY_XMA_REFILL` (**on**; `=0` the old behaviour): an ended voice resumes when the title makes an input valid again while it is enabled; up to 8 decode steps a block, and only whole blocks but an ended voice's tail are written | cool_fox fabb872a (codec-d), upstream 3bcc96f9bb |
+
+Tests: the convolution against a direct convolution (an impulse, six blocks of noise, a delay across a block
+boundary), a block convolved in place, the ramp, concurrent submits' tickets and their wrap, the gain and priority
+parsing, the ring's ready blocks, and the refill rule (a voice run to its end, refilled, decoding again).
+
 ## Glossy surfaces indoors: holds after the reflections' resolves and history (2026-11-30)
 
 With ray tracing off, the estimate put in after `CS_RayMiss` (`VICTORY_AMBIENT_SPECULAR`) runs, yet indoors a phone's
