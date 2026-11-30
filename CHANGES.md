@@ -8,6 +8,30 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## Coherence, refresh and table-slot ports from part 3 (#23, #12, #16) (2026-12-01)
+
+Part 3 of the performance research found the submitting thread 87 % in `queue::execute` (6.6 % in the write watch's
+kernel calls) and lock waits in the recording threads' table binding. Six ports from upstream
+trustno1-coder/VIctory-NVIDIA, ReZOnGithub/VIctory-lap and voidopcode/vilocity, each written for this tree and each
+behind its own switch, off and switchable while the title runs (`VICTORY_AB`). Branch `port-coherence-recycle`;
+files `crates/victory-gpu/src/watch.rs`, `watch/refused.rs` (new), `shadow.rs`, `texture.rs`, `descriptor/host.rs`,
+`draw.rs`, `list.rs`, `host.rs` (frame lines). Not built or run here (a measurement was running on the PC): build,
+run the tests and measure each in-run before turning any on. What was skipped, and why, is in
+[cpu-switches.md](docs/cpu-switches.md) section 17.
+
+| Commit | Change | Default / source |
+|---|---|---|
+| `83512d9` | `VICTORY_REFUSED_KEEP=1`: a range the kernel refused a write-watch asking for is answered as refused without the call until the next 64-frame stand, or until the title is given memory over it (a thread-local set; given ranges noted through a MiB hash) | **Off**; upstream 897b0f92 (101Leafy) |
+| `04ccbcd` | `VICTORY_TAKE_LEAN=1`: a refresh's changed runs noted for the card and its send/echo counters added once a call, not once a page; no journal parts asked when no page is taken again; parts by runs; the copy's watch state stored only when it changes | **Off**; upstream f37bf099 (qlfu), 9780f5c4 (Brazzo978) |
+| `0fe1800` | `VICTORY_COPY_RUNS_WIDE=1`: `copy_all` spreads 64 or more copies over the helpers once they make two pieces of work | **Off**; upstream abf4fe07 (wrq2007) |
+| `b3d872b` | `VICTORY_TEXTURE_ASK_SCRATCH=1`: a texture's refresh asks the write watch into the thread's buffer, a page list only where one is used | **Off**; upstream 06ff01a6 (ghptc) |
+| `0e9ebf1` | `VICTORY_KEEP_BY_LIST=1`: as `VICTORY_LIST_HOLDS`, with the recording thread remembering by list and epoch what it had the list keep | **Off**; VIctory-lap 1641cb6 (ReZ), measured in another fork |
+| `71144bc` | `VICTORY_LIST_BLOCKS=1`: a list takes its dynamic descriptor slots 1,024 at a time, hands its tables out of them without the heap's lock, gives the unused end back at its close and the rest whole | **Off**; vilocity d52fdcb (voidopcode) |
+
+Tests: the refusals' stand, overlap and given ring; `part_runs` over every 16-bit mask and `by_parts` the same lean
+or not; the rule for spreading short copies; the thread's memory of kept resources; a list block's hand-out and
+end given back.
+
 ## On-screen overlay: the run's numbers at the top left (2026-11-30)
 
 The fps, ms a frame and draws were only in the window's caption, and whether host pipelines were still being made only

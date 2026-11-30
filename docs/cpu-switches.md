@@ -410,6 +410,48 @@ CPU-WORK-2's 16 switches for the title's threads (four a run): none helped; `GUA
 | Part 2 as a whole (`7ce7137` against `003098b`) | | | median -1.4 fps (-4.7 to 1.9), lowest 5 % +0.7 (0.4 to 1.0), p95 -3.8 ms |
 | Picture and correctness fixes (see CHANGES.md) | on | | |
 
+## 17. Part 3's #23, #12 and #16 (branch `port-coherence-recycle`, 2026-12-01)
+
+Each is off and switchable while the title runs (`VICTORY_AB`); none was built or run when written. Measure each
+in-run against its own line where it has one.
+
+| Switch | Does | From | Check |
+|---|---|---|---|
+| `VICTORY_REFUSED_KEEP` | A range the kernel refused a write-watch asking for is answered as refused, without the call, for the rest of the 64-frame stand or until the title is given memory over it | upstream 897b0f92 (101Leafy) | line "write-watch askings refused before per frame"; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_TAKE_LEAN` | A refresh notes its changed runs for the card (dirty list lock) and adds to the send/echo counters once a call, not once a page; no journal parts asked when no page is taken again; parts gone through by runs; the copy's watch state stored only when it changes | upstream f37bf099 (qlfu), 9780f5c4 (Brazzo978) | the submitting thread's preparing; `VICTORY_REFRESH_CHECK=1` |
+| `VICTORY_COPY_RUNS_WIDE` | `copy_all` spreads 64 copies or more over the helpers when they make two pieces of work (over 1 MiB), not only over 4 MiB | upstream abf4fe07 (wrq2007) | "sending the lists" on the split line |
+| `VICTORY_TEXTURE_ASK_SCRATCH` | A texture's refresh asks the write watch into the thread's buffer; a page list only where it is used | upstream 06ff01a6 (ghptc) | the refreshes' waits (`REFRESH_WAITS`) |
+| `VICTORY_KEEP_BY_LIST` | As `VICTORY_LIST_HOLDS`, and the recording thread remembers, by list and epoch, what it had the list keep: each resource asked of the list once | VIctory-lap 1641cb6 (ReZ); another fork runs d65 | recording threads' CPU; debug layer once |
+| `VICTORY_LIST_BLOCKS` | A list takes its dynamic slots 1,024 at a time under one take of the heap's lock, hands its tables out of them, gives the unused end back at its close and the rest whole; not with thin lists | vilocity d52fdcb (voidopcode) | line "dynamic descriptor slots per frame (VICTORY_LIST_BLOCKS ...)"; no "no free dynamic descriptor slots" warning |
+
+What of the three items this tree had already, or did not take:
+
+- **#23, one-pass asking (upstream 5c604fec):** `VICTORY_WATCH_RESERVATION` (on) asks a submission's ranges, lone ones
+  too, in one pass; `ask_ahead_done`, `ask_once_end` and `wrote` look at `KEPT` before the journal's lock already.
+- **#23, split probes limited to their merged range (3a9bb049):** in upstream's `ask_rest`; here `ask_rest` runs only
+  with `VICTORY_WATCH_RESERVATION=0`, and looks its ranges up in sorted sets (`VICTORY_REFRESH_SKIP`).
+- **#23, SSE2 small copies (36c23d49):** `VICTORY_SAFE_COPY_AVX2` (off) copies 32 to 1,024 bytes 32 at a time in AVX
+  registers; under 32 bytes stays `rep movsb` here (upstream's SSE2 path takes those too).
+- **#23, bounded fault spin (789d1ed0):** the wait it bounds is upstream's lock-free open wait; here a fault waits so
+  only with `VICTORY_FAULT_UNLOCKED` (unsafe, off), and `VICTORY_SPIN_LESS` bounds that wait already.
+- **#23, the pending check before the lock (part of f37bf099):** `pending_any` here.
+- **#12, `ENTRY_ONCE` (VIctory-lap 1d52e85):** `VICTORY_DIRECT_MEMO` (on) leaves a direct entry as the list had it by
+  its place, record, epoch and readers, and skips the slot's making too (52,900 of 55,900 a frame here);
+  `ENTRY_ONCE` only skips the bringing up to date, by record.
+- **#12, `CLOSED_AHEAD` (another fork):** `VICTORY_LIST_AT_RESET` and `VICTORY_PRISTINE_LISTS` (both on): a submitted list
+  gets its next host list at its reset, from the pool, reset on `victory-reaper` and left open and pristine, so
+  neither the submitting thread closes it nor the title's Reset resets it. T5's "7.9 ms a frame of resets" on the
+  recording threads is not explained by that: count the resets that are not pristine before building more.
+- **#12, `AHEAD_SPLIT` (another fork):** splits another fork's list ahead of each frame (`PASSES_AHEAD`, the heap's view passes
+  recorded by a thread of their own), which this tree does not have.
+- **#16, retires in batches of 256 or a queue to each thread (vilocity 4315c77, another fork `RETIRE_QUEUES`):**
+  `VICTORY_RETIRE_SHARDS` (on) queues them by thread already; another fork measured a queue to each thread at no frame
+  change once the one queue's spin was gone.
+- **#16, the texture-queue lock (upstream PR #3514):** its first half raises the batch of upstream's
+  write-side `QueueBatch`, which this tree does not have; its second keeps an O(n) census under the lock. This
+  tree's answers to that lock are `VICTORY_QUEUE_MARKS` and `VICTORY_QUEUE_BATCH` (both off, unmeasured here) and
+  `VICTORY_QUEUE_DUE_KNOWN` (on): measure the first two first.
+
 ## Not done, or partial
 
 - **Fourth round:**

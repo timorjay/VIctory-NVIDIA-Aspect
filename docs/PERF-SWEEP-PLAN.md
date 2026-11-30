@@ -295,7 +295,7 @@ on each, for 2.6 ms of frame: nearer a quarter). To settle with a measured delay
 | P13 | Reflections held to a multiple of the light around (`REFLECT_MOST=0.5`: oily white sheen on wooden floors indoors) | **this is our P8 floor**: compare with the per-pixel stand-in by eye |
 | 24 | GPU read-only parts of the 32-bit heap left out of shader writes (`GPU_READ_ONLY_NO_BACK`; 1,340 MB a frame declared written over them) | to port; corrects section 7 |
 | 25 | A null view copied from one made once (`NULL_COPY`: 24.6 -> 2.4 ns) | to port |
-| 23 | Upstream's coherence commits since part 2 (coalesced runs, parallel small runs, refresh without extra locks, one-pass asking, refused ranges not asked for 64 frames, SSE2 small copies, bounded fault spin) | to port if the submitting thread leads after #1; overlaps M3 |
+| 23 | Upstream's coherence commits since part 2 (coalesced runs, parallel small runs, refresh without extra locks, one-pass asking, refused ranges not asked for 64 frames, SSE2 small copies, bounded fault spin) | **ported, off** (branch `port-coherence-recycle`): `VICTORY_REFUSED_KEEP`, `VICTORY_TAKE_LEAN` (with the coalesced runs), `VICTORY_COPY_RUNS_WIDE`, `VICTORY_TEXTURE_ASK_SCRATCH`; one-pass asking = `WATCH_RESERVATION`, SSE2 copies ~ `SAFE_COPY_AVX2`, the fault spin only under `FAULT_UNLOCKED` here (cpu-switches.md section 17); to measure in-run |
 
 **Step 2: medium ports.**
 
@@ -303,8 +303,8 @@ on each, for 2.6 ms of frame: nearer a quarter). To settle with a measured delay
 |---|---|---|
 | 8 | A larger view cache shared across threads (El1xr: 65,536 a thread, 524k shared, lock-free hits; only about 1.2k of 12-13k views a frame new within two frames) | = D2; after #6 |
 | 9 | Constants without a constant view a draw (UP `PORT_CBV` with `ROOT_SAME`, VN #3102 `CBV_ROOT`) | = D1; check dropped surfaces |
-| 12 | `ENTRY_ONCE`, `KEEP_BY_LIST`, `CLOSED_AHEAD` (lists reset and closed by the recycling thread), `AHEAD_SPLIT` | to port; `CLOSED_AHEAD` = T5 |
-| 16 | Fewer lock waits on the recording threads: retires in batches of 256 or a queue to each thread; slots in blocks of 1,024; the texture-queue lock | to port; differs from `DYN_BLOCKS` |
+| 12 | `ENTRY_ONCE`, `KEEP_BY_LIST`, `CLOSED_AHEAD` (lists reset and closed by the recycling thread), `AHEAD_SPLIT` | **`KEEP_BY_LIST` ported, off** (`port-coherence-recycle`); `ENTRY_ONCE` = `DIRECT_MEMO` (on); `CLOSED_AHEAD` = `LIST_AT_RESET` + `PRISTINE_LISTS` (on; T5 still to count); `AHEAD_SPLIT` needs another fork's list ahead of the frame, not here |
+| 16 | Fewer lock waits on the recording threads: retires in batches of 256 or a queue to each thread; slots in blocks of 1,024; the texture-queue lock | **slots in blocks ported, off** (`VICTORY_LIST_BLOCKS`, per list, given back whole); retires by thread = `RETIRE_SHARDS` (on); the texture-queue lock: measure `QUEUE_MARKS`, `QUEUE_BATCH` first (PR #3514 does not fit this tree) |
 | 14 | Submitting-thread ports measured on NVIDIA: `LIST_FRONTS`, `FRONTS_LEAN`, `SEND_TAKE_BESIDE`, `PORT_GUARD`, `COPY_SCOPED`, `PORT_DESCRIPTORS` | if that thread leads |
 | 20 | Biskwit's `SUBMIT_SPLIT`, `OFF_LINE`, `CARD_NEAR`, `PRESENT_OFF_LINE`, `PRELUDE_OFF_LINE`, `ONE_WALK`/`STALE_WALKED`, `FAULT_FAST` | if that thread leads |
 | 21 | Upstream's `HEAP_HOOKS` (a view-heap scan of about 25 ms a frame), `SETTLE_UNLOCKED`, `WAIT_SPIN=500` | to check which apply; `HEAP_HOOKS` first |
