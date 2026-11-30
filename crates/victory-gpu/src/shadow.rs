@@ -190,6 +190,9 @@ struct Card {
     /// Shared with the copy's entry in [`CARDED`], so that [`card_dirty`]
     /// can pass over a copy with nothing to go up without making it alive.
     touched: Arc<std::sync::atomic::AtomicBool>,
+    /// The copy itself, set when it joins [`CARDED`]: a touch that sets
+    /// `touched` puts it on [`TOUCHED`] ([`Card::touch`]).
+    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -220,9 +223,41 @@ impl Card {
             masks: Mutex::default(),
             fused: Mutex::default(),
             touched: Default::default(),
+            me: std::sync::OnceLock::new(),
             size,
         }
     }
+
+    /// Sets `touched` (under the lock of what was put in, as before); the
+    /// first touch since the mark was last taken puts the copy on
+    /// [`TOUCHED`], so that [`card_dirty`] visits it without walking every
+    /// copy.
+    fn touch(&self) {
+        if !self.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = self.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
+    }
+}
+
+/// The copies whose mark ([`Card::touched`]) was set since [`card_dirty`]
+/// last took this list: a copy may be on it more than once, or with its
+/// mark taken already (it is then passed over as before).
+static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// Whether [`card_dirty`] visits only the copies on [`TOUCHED`] instead of
+/// walking every copy in the card's memory (`VICTORY_CARD_TOUCHED_LIST`,
+/// on; `=0`: the walk, as before; with `VICTORY_AB` naming it, on and off
+/// while the title runs). A played session (30 Nov, 65 min from a new game,
+/// RTX 5070) had 4.4 % of the title's submitting thread, the frame's wall,
+/// in that walk (`Vec::retain` over some 3,700 copies a submission, a few
+/// hundred touched in a frame). The same copies are asked the same way
+/// either way: a copy is put on the list when its mark goes up, and the
+/// walk, when it runs, empties the list, so turning the switch on again
+/// misses nothing.
+fn card_touched_list() -> bool {
+    crate::toggled!("VICTORY_CARD_TOUCHED_LIST")
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -566,7 +601,12 @@ fn card_joins(shadow: &Arc<Shadow>) {
     };
     // (Read before the first copy joins: then every copy is kept by start.)
     let by_start = send_find_armed();
+    let _ = card.me.set(Arc::downgrade(shadow));
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::downgrade(shadow), card.touched.clone()));
+    // (Marked before it joined: on the list now.)
+    if card.touched.load(Ordering::Acquire) {
+        TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    }
     if by_start {
         let mut by = CARDED_BY_START.lock().unwrap_or_else(|e| e.into_inner());
         let (start, len) = (shadow.start as usize, shadow.len as usize);
@@ -978,10 +1018,28 @@ impl SentRuns {
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
     let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    let flags = dirty_flags();
     let shared = card_dirty_shared();
+    if dirty_flags() && card_touched_list() {
+        // (Taken whole, then let go: a touch while these are asked goes on
+        // the next list, and its lock is never held with a copy's.)
+        let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+        for weak in touched {
+            if let Some(shadow) = weak.upgrade() {
+                card_dirty_one(shadow, sent_as, fetched, shared, &mut out);
+            }
+        }
+        // The copies gone are taken out now and then, not at every asking.
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        if ASKED.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+            CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(weak, _)| weak.strong_count() > 0);
+        }
+        return out;
+    }
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    // (The walk asks every copy: the list's copies are asked with them.)
+    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let flags = dirty_flags();
     carded.retain(|(weak, touched)| {
         // (The asking below would find the same mark down and take nothing.)
         if flags && !touched.load(Ordering::Acquire) {
@@ -990,6 +1048,16 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
+        card_dirty_one(shadow, sent_as, fetched, shared, &mut out);
+        true
+    });
+    out
+}
+
+/// [`card_dirty`]'s asking of one copy: its changed ranges (and masks) are
+/// taken if its mark is up, and put in `out` with it if there are any.
+fn card_dirty_one(shadow: Arc<Shadow>, sent_as: u64, fetched: u64, shared: bool, out: &mut Vec<(Arc<Shadow>, DirtyRanges)>) {
+    {
         let ranges = shadow
             .card
             .as_ref()
@@ -1014,9 +1082,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         if !ranges.is_empty() || masked {
             out.push((shadow, ranges));
         }
-        true
-    });
-    out
+    }
 }
 
 /// Whether the ranges [`card_dirty`] takes are shared by `Arc` with the
@@ -6514,7 +6580,7 @@ impl Shadow {
         let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         card.masks.lock().unwrap_or_else(|e| e.into_inner()).put(pages);
         // (Under the lock: what takes the list sees them or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        card.touch();
     }
 
     /// The masks [`card_dirty`] took for the send numbered `sent_as`
@@ -6650,7 +6716,7 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        card.touch();
     }
 
     /// Whether shaders were ever declared to write it.
