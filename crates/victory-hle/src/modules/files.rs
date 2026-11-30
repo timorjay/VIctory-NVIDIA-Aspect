@@ -260,6 +260,122 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// `VICTORY_FILE_BUFFERED` (off by default, `=1` on, read once): a
+/// read-only, synchronous open of an existing title file loses
+/// `FILE_FLAG_NO_BUFFERING` and `FILE_FLAG_RANDOM_ACCESS`, so the host's file
+/// cache and read-ahead serve it. The title opens its archives unbuffered and
+/// reads them at loading in some 80,000 small synchronous calls, each of
+/// which then waits for the drive. The bytes are the same either way. Opens
+/// that may write keep their flags, and so do overlapped ones
+/// (`ReadFileScatter` needs no buffering).
+///
+/// From trustno1-coder/VIctory-NVIDIA#941 (aidanthehorrible, def7cda6 and
+/// 082c5c36): from the start to the first frame of the world 129-139 s
+/// before, 47-48 s after (RTX 5070 Ti, Ryzen 7 7800X3D, game on a SATA SSD).
+/// Here off by default, and stricter about what is read-only: any access that
+/// may change the file (attributes, deletion, security, `MAXIMUM_ALLOWED`) or
+/// a disposition other than `OPEN_EXISTING` keeps the title's flags. Its
+/// timing of every `ReadFile` is left out. A handle keeps the flags it was
+/// opened with, so `VICTORY_AB` cannot cycle it within a run.
+mod title_io {
+    use std::sync::Mutex;
+
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const RANDOM_ACCESS: u32 = 0x1000_0000;
+    const OVERLAPPED: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    /// Every access that may change the file: GENERIC_WRITE, GENERIC_ALL,
+    /// MAXIMUM_ALLOWED, WRITE_OWNER, WRITE_DAC, DELETE,
+    /// FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FILE_APPEND_DATA,
+    /// FILE_WRITE_DATA.
+    const WRITES: u32 = 0x4000_0000
+        | 0x1000_0000
+        | 0x0200_0000
+        | 0x0008_0000
+        | 0x0004_0000
+        | 0x0001_0000
+        | 0x0000_0100
+        | 0x0000_0010
+        | 0x0000_0004
+        | 0x0000_0002;
+
+    fn buffered() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_FILE_BUFFERED").is_some_and(|v| v != "0");
+            tracing::info!(on, "title files: read-only opens go through the host's file cache (VICTORY_FILE_BUFFERED)");
+            on
+        })
+    }
+
+    /// Whether an open asks only to read a file that is there.
+    fn read_only(access: u32, disposition: u32) -> bool {
+        access & WRITES == 0 && disposition == OPEN_EXISTING
+    }
+
+    /// The flags an open goes to the host with when `on`.
+    pub(super) fn sent(access: u32, disposition: u32, flags: u32, on: bool) -> u32 {
+        if on && read_only(access, disposition) && flags & OVERLAPPED == 0 {
+            flags & !(NO_BUFFERING | RANDOM_ACCESS)
+        } else {
+            flags
+        }
+    }
+
+    /// The flags an open goes to the host with; the first open of each kind
+    /// of flags is logged with its path.
+    pub(super) fn flags(path: impl FnOnce() -> String, access: u32, disposition: u32, flags: u32) -> u32 {
+        let out = sent(access, disposition, flags, buffered());
+        static KINDS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        let kind = (flags & 0xFFFF_0000, read_only(access, disposition));
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+            tracing::info!(
+                flags = format_args!("{flags:#010x}"),
+                sent = format_args!("{out:#010x}"),
+                access = format_args!("{access:#010x}"),
+                disposition,
+                path = %path(),
+                "title file opened, the first with these flags"
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn read_only_opens_lose_no_buffering_and_random_access() {
+        const READ: u32 = 0x8000_0000;
+        const OPEN: u32 = OPEN_EXISTING;
+        assert_eq!(sent(READ, OPEN, NO_BUFFERING, true), 0);
+        assert_eq!(sent(READ, OPEN, NO_BUFFERING | RANDOM_ACCESS | 0x80, true), 0x80);
+        // Off, the title's flags.
+        assert_eq!(sent(READ, OPEN, NO_BUFFERING, false), NO_BUFFERING);
+        // An overlapped open keeps its flags (`ReadFileScatter` needs no buffering).
+        assert_eq!(sent(READ, OPEN, OVERLAPPED | NO_BUFFERING, true), OVERLAPPED | NO_BUFFERING);
+        // An open that may write keeps its flags.
+        for access in [READ | 0x4000_0000, 0x1000_0000, 0x0200_0000, READ | 0x0001_0000, READ | 0x100, 0x2, 0x4] {
+            assert_eq!(sent(access, OPEN, NO_BUFFERING, true), NO_BUFFERING, "{access:#x}");
+        }
+        // So does one that may create or truncate a file.
+        for disposition in [1, 2, 4, 5] {
+            assert_eq!(sent(READ, disposition, NO_BUFFERING, true), NO_BUFFERING, "{disposition}");
+        }
+    }
+}
+
+/// A NUL-terminated wide path as text, for the log.
+fn shown(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: a NUL-terminated wide path (the host path, or the title's).
+    unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -270,6 +386,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = title_io::flags(|| shown(p.ptr()), access, disposition, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -292,6 +409,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
+            let flags = title_io::flags(|| shown(p.as_ptr()), access, disposition, flags);
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -303,6 +421,15 @@ pub extern "system" fn CreateFileA(
             )
         }
         None => {
+            let shown = || {
+                if path.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: the title passes a NUL-terminated path.
+                    unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned()
+                }
+            };
+            let flags = title_io::flags(shown, access, disposition, flags);
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
                 access,
@@ -325,6 +452,25 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    // CREATEFILE2_EXTENDED_PARAMETERS: dwSize, dwFileAttributes, dwFileFlags,
+    // dwSecurityQosFlags, then two pointers (32 bytes on x64). The flags are
+    // noted, and with `VICTORY_FILE_BUFFERED` changed in a copy.
+    let mut copy = [0u8; 32];
+    let mut params = params;
+    if !params.is_null() {
+        // SAFETY: the title's parameter block; its size is its first word.
+        let size = unsafe { *(params as *const u32) } as usize;
+        if (12..=copy.len()).contains(&size) {
+            // SAFETY: as above, `size` bytes of it.
+            unsafe { std::ptr::copy_nonoverlapping(params as *const u8, copy.as_mut_ptr(), size) };
+            let flags = u32::from_le_bytes([copy[8], copy[9], copy[10], copy[11]]);
+            let sent = title_io::flags(|| shown(p.ptr()), access, disposition, flags);
+            if sent != flags {
+                copy[8..12].copy_from_slice(&sent.to_le_bytes());
+                params = copy.as_ptr() as *const c_void;
+            }
+        }
+    }
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
