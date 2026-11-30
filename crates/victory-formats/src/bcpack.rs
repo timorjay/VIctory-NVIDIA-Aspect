@@ -210,7 +210,7 @@ impl Tables {
             })
             .collect();
         let bc7 = (0..DICTIONARY)
-            .map(|entry| {
+            .map(|_| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -222,17 +222,13 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Every entry but the first repeats its widths here (unused)
-                // and keeps 31 indices; the first stores 32 indices instead.
-                // Only 15 slots for set 1 are read past the first entry, which
-                // no entry uses (0 bits).
-                let count = if entry == 0 {
-                    32
-                } else {
-                    r.u16();
-                    31
-                };
-                for v in &mut ix.ix.as_flattened_mut()[..count] {
+                // 32 indices, in order. In every entry but the first the word
+                // after the widths repeats them, and Microsoft's decoder
+                // takes it as pixel 0's index all the same: so does this
+                // (upstream trustno1-coder/VIctory-NVIDIA f9de61c5, GPL-3.0;
+                // skipped, 73 % of the title's BC7 blocks from DirectStorage
+                // differed from that decoder's, and those predicted from them).
+                for v in ix.ix.as_flattened_mut() {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -1226,8 +1222,9 @@ mod tests {
     }
 
     /// The first BC7 dictionary entry does not repeat its widths: its first
-    /// u16 is already index 0 (2, 1, then zeros in the shipped file), where
-    /// every later entry's first u16 is its widths again.
+    /// u16 is already index 0 (2, 1, then zeros in the shipped file). Every
+    /// later entry's first u16 is its widths again, read as pixel 0's index
+    /// as Microsoft's decoder reads it.
     #[test]
     fn the_first_bc7_entry_keeps_its_first_index() {
         let t = super::Tables::builtin().unwrap();
@@ -1235,10 +1232,10 @@ mod tests {
         assert_eq!(first.bits, [4, 0]);
         assert_eq!(first.ix[0][..3], [2, 1, 0]);
         assert!(first.ix[0][3..].iter().all(|&v| v == 0));
-        // Entry 1 (widths 3) starts with its widths repeated, which is skipped.
+        // Entry 1 (widths 3) starts with its widths repeated: pixel 0's index.
         let (_, second) = &t.bc7[1];
         assert_eq!(second.bits, [3, 0]);
-        assert_eq!(second.ix[0][..2], [1, 0]);
+        assert_eq!(second.ix[0][..3], [3, 1, 0]);
     }
 
     use super::*;
@@ -1763,15 +1760,16 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// Every dictionary entry of the shipped file has one set of indices, and
+    /// past the first, pixel 0's index is the word that repeats its widths
+    /// (as Microsoft's decoder reads it).
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+            let ok = ix.bits[1] == 0 && (k == 0 || ix.ix[0][0] == widths);
+            assert!(ok, "entry {k}: {:?} {:?}", ix.bits, ix.ix);
         }
     }
 }
