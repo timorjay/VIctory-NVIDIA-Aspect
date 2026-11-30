@@ -1624,6 +1624,16 @@ fn lds_bounds_exempt() -> bool {
         })
 }
 
+/// Whether the program being translated ([`with_program`]) is one of `list`
+/// (16 hex digits each, or a prefix).
+pub(super) fn program_in(list: &[String]) -> bool {
+    !list.is_empty()
+        && PROGRAM.with(|p| {
+            let p = p.borrow();
+            !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+        })
+}
+
 /// [`lds_bounds_exempt`]'s list from the variable's text (`None`: unset).
 fn exempt_list(set: Option<&str>) -> Vec<String> {
     match set {

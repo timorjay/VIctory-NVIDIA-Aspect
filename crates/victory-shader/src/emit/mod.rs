@@ -675,6 +675,16 @@ fn emit_with_paired(
     res: &resource::Resources,
     paired: bool,
 ) -> Result<HostShader, ShaderError> {
+    // Named ([`paired_for`]): the paired form first, if it takes the program.
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && lower::program_in(paired_for())
+        && let Ok((shader, Some(32))) = emit_paired(c, native, p, st)
+    {
+        switch_counted(PAIRED);
+        return Ok(shader);
+    }
     let today = emit_unpaired(c, native, p, st, io, res);
     // Refused today: translated for 64-lane waves still (which a host of 32 refuses), or
     // stopped where the two halves of a console wave would have to meet.
@@ -718,6 +728,27 @@ fn emit_with_paired(
 pub fn wave64_paired() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_PAIRED").is_some_and(|v| v != "0"))
+}
+
+/// The console wave64 compute programs that take [`wave64_paired`]'s form before their own
+/// translation on a host of 32-lane waves, whether or not that switch is on
+/// (`VICTORY_PAIRED_FOR=<hash>,<hash>,...`, 16 hex digits of each container's BLAKE3 as the
+/// log names them; none unless said). For programs whose other forms are approximate and
+/// wrong in the picture, or slower: another fork names 41 (: the
+/// player's cap black in sunlight, white blotches from the heap's block movers, two particle
+/// programs dropped, the decals' tile classification 2.9 -> 0.03 ms of card); part 3's P5.
+/// Its form is tried first, and the program's own translation if the form does not take it.
+/// Read once; part of the shader cache's key.
+fn paired_for() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_PAIRED_FOR")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "0")
+            .collect()
+    })
 }
 
 /// [`wave64_paired`]'s form: the per-lane branches around wave-wide code taken by the wave

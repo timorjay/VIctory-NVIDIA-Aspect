@@ -145,6 +145,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WATER_TILE_SLOTS",
             // foxhound 85b56b99 (part 4's P2): the water's tiled light.
             "VICTORY_WATER_ALL_WRITE",
+            // another fork (part 3's P5): programs named for the paired form.
+            "VICTORY_PAIRED_FOR",
             "VICTORY_WATER_LOCAL_PLAIN",
             // trustno1-coder/VIctory-NVIDIA 64d4931b (foxhound 9f8838b): LDS atomics in loops
             // get a fence, not a meeting of the host waves.
