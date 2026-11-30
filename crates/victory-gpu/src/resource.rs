@@ -2981,6 +2981,37 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// What the idle sweep ([`let_go_idle`]) takes off the card's memory in use
+/// as room in the texture blocks before weighing it against its lines
+/// (`crate::host::vram_keep`): all their free bytes (`crate::pool::texture_room`),
+/// as before; with `VICTORY_ROOM_BY_BLOCKS=1` (off by default; also by
+/// `VICTORY_AB`) only what is room indeed: empty blocks and the holes of
+/// blocks at least half held (`crate::pool::texture_room_reusable`), so that
+/// copies let go in sparse blocks no longer stop the sweep while the system
+/// still counts the card at or over its budget (upstream issue #3680).
+///
+/// From trustno1-coder/VIctory-NVIDIA pull request #3754 (Trillazill), open
+/// and not measured in a run there; it also changed the slot eviction, which
+/// here weighs the card's use as the system counts it already
+/// ([`slot_evict`]: what the same upstream's pull request #3454, Cooperos,
+/// makes its slot eviction do once over the budget). The room for new
+/// textures ([`room`]) still counts every free byte: a new texture that fits
+/// a hole takes it (`VICTORY_ROOM_REAL` is that side's switch).
+///
+/// Off by default: counting less room makes the sweep let more go, and a
+/// copy let go is made and uploaded again at its next use; on a card that
+/// stays under its budget that is churn for nothing. To be measured beside
+/// `VICTORY_ROOM_REAL=1`, which refuses new textures at the budget: this is
+/// what lets the sweep make the room that one waits for.
+#[cfg(windows)]
+fn eviction_room() -> u64 {
+    if crate::asked!("VICTORY_ROOM_BY_BLOCKS") {
+        crate::pool::texture_room_reusable()
+    } else {
+        crate::pool::texture_room()
+    }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -3029,7 +3060,7 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let used = used.saturating_sub(eviction_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep(budget, used)
