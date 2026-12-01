@@ -11,6 +11,8 @@ use crate::resource::PAGEABLE_IIDS;
 mod aside;
 #[cfg(windows)]
 mod behind;
+#[cfg(windows)]
+mod together;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -394,23 +396,30 @@ pub(crate) fn release_held(all: bool) {
                         // Diagnostics: the part behind this one stands at
                         // waits that are met already, so the two could have
                         // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
+                        // each range shaders write compared once). Counted
+                        // below, if it was not joined after all.
                         #[cfg(feature = "diagnostics")]
-                        {
+                        let could_join = {
                             let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
+                            waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
                                 && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
+                        };
+                        let mut joined = 0;
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            host.execute_late(lists, order);
+                            // until they are settled. With
+                            // `VICTORY_JOIN_HELD`, with the parts behind
+                            // that are free now ([`together`]).
+                            let (lists, order, parts) = together::take(&mut held, lists, order);
+                            joined = parts.len();
+                            if parts.is_empty() {
+                                host.execute_late(lists, order);
+                            } else {
+                                host.execute_parts(lists, order, &parts);
+                            }
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
@@ -428,9 +437,16 @@ pub(crate) fn release_held(all: bool) {
                                 crate::list::recycle(lists, &order);
                             }
                         }
+                        #[cfg(feature = "diagnostics")]
+                        if could_join && joined == 0 {
+                            crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                        }
                         if all {
+                            // (Parts joined count as they would have alone.)
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
+                            crate::copystat::add(crate::copystat::C::Forced, 1 + joined as u64);
+                            #[cfg(not(feature = "diagnostics"))]
+                            let _ = joined;
                             static ONCE: AtomicBool = AtomicBool::new(false);
                             if !ONCE.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
@@ -519,6 +535,7 @@ pub(crate) fn beside_line(frames: f64) {
         n[1],
         n[2] / 1e3,
     );
+    together::line(frames);
 }
 
 /// Before a submission of ours that is waited for, or a wait for flights by
