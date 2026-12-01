@@ -8,6 +8,32 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## 1 Dec, evening: part 6, the winners in the launcher, the sorted list's ports, PlayStation prompts (2026-12-01)
+
+Built and tested on this PC (RTX 5070, Ryzen 7 7700, Windows 10 19044); in-run A/Bs are ms of frame (`VICTORY_AB=23,...`,
+900 s, fitted against draws a frame), launch A/Bs fps (`scripts\ab.ps1`, 150 s). Everything new is off unless the
+table says so. Today's checkpoint, this morning's build and launcher (`943a8f83`) against main without `JOIN_HELD`,
+4 pairs: **+0.8 fps (-0.3 to 1.9), preparing -4.0 ms (-4.4 to -3.6)**, no warning of one build only.
+
+| Commit | Change | Default | Measured here | Source |
+|---|---|---|---|---|
+| `fdb2492b` | The launcher sets chain 15's winners (`SUBMIT_SPLIT` with `SEND_THREAD`, `LIST_FRONTS`, `ASK_HIGHEST`, `ASK_FIRST`, `SHAPE_NUMBERS`, `REFUSED_KEEP`), `WAIT_RESIDENT=textures`, `TEXTURE_START_HOT=0` and `TAKE_BLOCKS` | on (launcher) | together 5 pairs +0.6 fps (-0.9 to 2.1), preparing -1.8 ms; `TAKE_BLOCKS` in-run -0.39 and -0.67 ms | as earlier in this file; upstream 275044b, PR #4509; another fork |
+| `25110a09` | `VICTORY_AB=keys,<up to 3 switches>`: F5-F7 flip them in a played session; the overlay's last line says which are on | diagnostics | - | this tree |
+| `858e43a9` | `VICTORY_JOIN_HELD`: a queue's held parts that are free together prepared as one host submission (one asking, one refresh) | off | in-run -0.41 and -0.42 ms, preparing -2.1 ms; **draws dropped** for want of table slots (thousands while loading, 17-28 a frame in play), also with `ef4df32b`'s wait: off | plan M3 |
+| `ef4df32b` | A view heap notes when it is short of dynamic slots; `JOIN_HELD` waits then; draws dropped for want of slots counted on the tables line | on (the counter in diagnostics) | 0 dropped without `JOIN_HELD` | this tree |
+| `2a67ab60` | `VICTORY_VIEWS_SHARED` (one view cache across threads and frames, 64 shards of 1,024) and `VICTORY_ENTRIES_LOCAL` (table entries read without the lock) | off | in-run +0.38 (CPU +26 ms; cache full, 9,500 evicted a frame) and +0.75 ms: off | plan D2, D3 |
+| `b7d9024c` | Placed-texture lookups counted by where they were answered | diagnostics | 7,400 a frame from the thread's cache, 160 through the map's lock: `PLACED_SHARDS` not ported | plan A4; another fork |
+| `1d57f733`, `3d6a37da` | The guards counted by memory class and by why a block is guarded; the title's 8 clwb loops recorded (`VICTORY_FLUSH_SITES`) and compared with the guards (`VICTORY_FLUSH_VERIFY`); `VICTORY_RAW_NOT_CPU_ONLY` | off | guards 10.9 ms a frame in the handler, 6.2 of it cached non-coherent; the title writes back 15.5 MB a frame there, but of the blocks the guards found written 89 were written back and 79 not: write-backs cannot stand in for the guards | plan M2 |
+| `7090eec2` | The title's fence signals and bottom-of-pipe writes by shape and their wait behind landing; copy-backs by memory class (`VICTORY_CACHED_READS`) | diagnostics | 26 plain signals a frame, 0.28 ms each behind landing, flush flags undecoded; cached non-coherent copy-back 0.14 MB a frame | plan M4, M5 |
+| `cf6553b4` | `VICTORY_CBV_ONCE_CARD`: views of the same constant bytes share one fill, every slot re-pointed on the card | off | no stale copies; in-run +0.58 +- 0.43 ms: off | Another fork |
+| `3960d2b5` | `VICTORY_SMALL_BUFFER_POOL`: upload and shared buffers up to 4 MiB placed in 64 MiB blocks | off | 3.6 such buffers a frame here (0.17 ms); in-run +0.09 ms: off | Another fork `pool/small.rs`; VIctory-lap 9e11324 |
+| `4f7746a7` | `VICTORY_D3D12_BACKGROUND=world` (the driver's background shader work off while the world draws), `VICTORY_DETILE_BANDS`, `VICTORY_TEXTURE_BLIND_ONCE`, `VICTORY_PLACED_POOL` | off | background mode switches as meant (a fresh-translation A/B to do); detile bands -0.11 +- 0.55, blind once +0.95 +- 0.59 ms: off | Another fork, upstream PRs #4727, #4545, #4319; foxhound 3ec2d19 |
+| `3f83fa63` | PlayStation button prompts: `VICTORY_PROMPTS=auto/xbox/playstation`, DualShock 4 / DualSense / Edge read over USB and Bluetooth, the title's prompt movie rebuilt with Kenney CC0 symbols and handed over at its read | `auto` (launcher) | with `playstation` the movie was found and rebuilt in 0.5 ms; in-game checks in the player's session | upstream PR #937 (abilliontokens; Marvisak PR #3399, anoyarou), upstream `gameinput/playstation.rs`, VIscosity d8db7a0, another fork docs |
+
+Also: the overlay's DROPPED (about 400 a frame at the test spot, as before today) is the ray-tracing work skipped on
+purpose: 217 stages of the structure builder and 189 shaders `rt_off_hashes.txt` lists. The `replay` integration test
+fails in its own setup (a mesh pipeline the test makes is refused) before today's merges too.
+
 ## 1 Dec, later: part 5, constant buffers in place, the repo watch's ten ports, heap hooks removed (2026-12-01)
 
 Ported, built and tested on this PC (RTX 5070, Ryzen 7 7700, Windows 10 19044); measured with in-run A/Bs

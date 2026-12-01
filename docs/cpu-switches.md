@@ -573,6 +573,27 @@ The new counters of chain 21: the lists' resets take 7.8-8.4 ms a frame, but onl
 recording threads) has nothing left to take. About 1,150 tables a frame reach past the host heap's end, spread
 over the title's slots from 393k to 1.2M.
 
+## 22. Part 6: the sorted list's ports and chains 22-31 (2026-12-01)
+
+In-run results are ms of frame (switch on minus off, against the scene's load); launch results are fps. The launcher
+now sets `SUBMIT_SPLIT`, `SEND_THREAD`, `LIST_FRONTS`, `ASK_HIGHEST`, `ASK_FIRST`, `SHAPE_NUMBERS`, `REFUSED_KEEP`,
+`WAIT_RESIDENT=textures`, `TEXTURE_START_HOT=0` and `TAKE_BLOCKS` (5 pairs +0.6 fps, preparing -1.8 ms).
+
+| Switch | Default | A/B | Source | Result here |
+|---|---|---|---|---|
+| `VICTORY_TAKE_BLOCKS` | on (launcher) | yes | Another fork | -0.39 +- 0.67, -0.67 +- 0.69 (preparing -2.0) |
+| `VICTORY_SLOTS_BESIDE` | off | yes | naixue2233 | -0.71 +- 0.70, then +0.37 +- 0.70: off |
+| `VICTORY_JOIN_HELD` | off | yes | plan M3 | -0.41, -0.42 (preparing -2.1), but draws dropped for want of table slots: off |
+| `VICTORY_SHADOW_MEMO` (with `SHADOW_RING=1`) | off | yes | CPU-WORK-2 | -0.68 +- 0.53, then +0.28 +- 0.74: off |
+| `VICTORY_RELEASE_BESIDE`, `FENCE_WAIT_EXACT` | off | yes | CPU-WORK-2 | +0.42 +- 0.46, +1.48 +- 0.50: off |
+| `VICTORY_VIEWS_SHARED`, `ENTRIES_LOCAL` | off | yes | plan D2, D3 | +0.38 +- 0.51 (CPU +26 ms), +0.75 +- 0.54: off |
+| `VICTORY_CBV_ONCE_CARD` | off | yes | Another fork | +0.58 +- 0.43: off |
+| `VICTORY_SMALL_BUFFER_POOL` | off | yes | Another fork, VIctory-lap | +0.09 +- 0.51 (3.6 buffers a frame made here): off |
+| `VICTORY_DETILE_BANDS`, `TEXTURE_BLIND_ONCE` | off | yes | upstream #4545, foxhound | -0.11 +- 0.55, +0.95 +- 0.59: off |
+| `VICTORY_D3D12_BACKGROUND=world` | unset | through `VICTORY_AB` | Another fork | switches at the world as meant; a fresh-translation A/B to do |
+| `VICTORY_PLACED_POOL` | off | yes | upstream #4319 | only with `PLACED_SNAPSHOT` (off): not measured |
+| `VICTORY_FLUSH_SITES`, `FLUSH_VERIFY`, `RAW_NOT_CPU_ONLY` | off | load / yes / load | plan M2 | the title's write-backs miss 79 of 168 blocks a frame the guards catch: no switch to take |
+
 ## Not done, or partial
 
 - **Fourth round:**

@@ -505,6 +505,11 @@ Also in, off by default:
   (`VICTORY_THREAD_METER=0`: not), each kind of sampler the title asks for, and a
   warning when the pipeline library nears NVIDIA's shader-code heap.
   `VICTORY_AB` can now switch `VICTORY_REAPER` and `VICTORY_WIDE_SPIN` too.
+- `VICTORY_PROMPTS=auto|xbox|playstation` (`auto` in the launcher): the title's button prompts as PlayStation
+  ones (cross, circle, square, triangle, L1/L2/R1/R2, the touchpad) when a DualShock 4, DualSense or DualSense Edge is
+  connected as the title first reads its prompt movie (`auto`), always (`playstation`), or never (`xbox`: the
+  title's own, untouched). `VICTORY_DUALSENSE`: `0` reads no Sony pad, `1` reads them beside XInput pads, unset reads
+  them only while XInput lists none. See README, "Button prompts".
 - `VICTORY_AB=keys,<switch>[,<switch>[,<switch>]]` (diagnostics builds): for
   picture checks in a played session, F5, F6 and F7 flip the first, second and
   third switch (any `VICTORY_AB` can switch), with the title's window in front.
