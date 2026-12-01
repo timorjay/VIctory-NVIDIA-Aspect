@@ -19,7 +19,10 @@
 //! which the line's thread uses for the same purpose (`VICTORY_JOIN_PARTS`,
 //! fxceless/victory-fork 39731795, `Job::take_along` in [`super::behind`]).
 //! Each part still goes to the card in an `ExecuteCommandLists` call of its
-//! own, in the queue's order; what is shared is the preparing.
+//! own, in the queue's order; what is shared is the preparing. The lists of
+//! a cut submission that run at once (those before its first wait) are such
+//! a part too: the parts of the same call that are free already join them,
+//! under the queue's lock, before the call returns ([`folds`]).
 //!
 //! What may come between two parts taken together, as in `take_along`:
 //! - a wait for a memory value that memory meets now, that a flight in the
@@ -74,6 +77,15 @@ use crate::list::Detached;
 /// alone, as before.
 pub(super) fn most() -> Option<(usize, usize)> {
     crate::host::join_held()
+}
+
+/// Whether the lists of a cut submission that run at once are prepared with
+/// the parts behind them that are free already ([`take`], in
+/// [`super::submit_cut`]): with [`most`]. They still go to the card first and
+/// before the title's call returns, on its thread, whatever
+/// `VICTORY_RELEASE_BESIDE` says.
+pub(super) fn folds() -> bool {
+    most().is_some()
 }
 
 /// Why a look along what a queue holds stopped.
@@ -231,10 +243,11 @@ pub(super) fn take(
 
 /// Since the last frame line: looks along what a queue holds (one each part
 /// taken out to run with the switch on), parts joined to the part in front,
-/// lists in the host submissions those made, and the looks by why they
-/// stopped (`Stop` in order).
+/// lists in the host submissions those made, cut submissions whose at-once
+/// lists looked along the parts behind them ([`folds`]), and the looks by
+/// why they stopped (`Stop` in order).
 #[cfg(feature = "diagnostics")]
-static JOINED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static JOINED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 #[cfg(feature = "diagnostics")]
 const LOOKS: usize = 0;
 #[cfg(feature = "diagnostics")]
@@ -242,7 +255,9 @@ const PARTS: usize = 1;
 #[cfg(feature = "diagnostics")]
 const LISTS: usize = 2;
 #[cfg(feature = "diagnostics")]
-const STOPS: usize = 3;
+const FOLDED: usize = 3;
+#[cfg(feature = "diagnostics")]
+const STOPS: usize = 4;
 
 fn counted(parts: usize, stop: Stop) {
     #[cfg(feature = "diagnostics")]
@@ -255,22 +270,30 @@ fn counted(parts: usize, stop: Stop) {
     let _ = (parts, stop);
 }
 
+/// The at-once lists of a cut submission look along the parts behind them.
+pub(super) fn folded() {
+    #[cfg(feature = "diagnostics")]
+    JOINED[FOLDED].fetch_add(1, Relaxed);
+}
+
 /// For the frame line, beside [`super::beside_line`].
 #[cfg(feature = "diagnostics")]
 pub(super) fn line(frames: f64) {
-    let n: [f64; 8] = std::array::from_fn(|i| JOINED[i].swap(0, Relaxed) as f64 / frames);
+    let n: [f64; 9] = std::array::from_fn(|i| JOINED[i].swap(0, Relaxed) as f64 / frames);
     if n[LOOKS] == 0.0 && most().is_none() {
         return;
     }
     tracing::info!(
         "held parts prepared together per frame (VICTORY_JOIN_HELD is {}): {:.1} looks along what a queue holds, {:.1} \
          parts joined to the part in front (each one asking of the write watch, one refresh in front and one host \
-         submission saved), {:.1} lists in host submissions with joined parts; looks that stopped at: nothing more {:.1}, a wait not known met {:.1}, a signal \
+         submission saved), {:.1} lists in host submissions with joined parts, {:.1} of the looks from cut \
+         submissions' at-once lists; looks that stopped at: nothing more {:.1}, a wait not known met {:.1}, a signal \
          {:.1}, a part that reads what those in front write {:.1}, the limit {:.1}",
         if most().is_some() { "on" } else { "off" },
         n[LOOKS],
         n[PARTS],
         n[LISTS],
+        n[FOLDED],
         n[STOPS],
         n[STOPS + 1],
         n[STOPS + 2],

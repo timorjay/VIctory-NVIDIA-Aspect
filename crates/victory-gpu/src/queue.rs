@@ -164,12 +164,19 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    // With `VICTORY_JOIN_HELD`, lists that run at once while parts follow
+    // are prepared with the parts free now ([`together`]), below.
+    let mut folded = None;
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order);
+        if first < lists.len() && together::folds() {
+            folded = Some((taken, order));
+        } else {
+            host.execute_late(taken, order);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -198,9 +205,30 @@ fn submit_cut(this: This, lists: &[This]) {
         }
         {
             let mut held = lock(&queue(this).held);
+            // Another call's came in between (the queue held nothing when
+            // `first` was found): they run at once, as without the switch.
+            let ahead = match folded.take() {
+                Some((taken, order)) if !held.is_empty() => {
+                    host.execute_late(taken, order);
+                    None
+                }
+                ahead => ahead,
+            };
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push(Held::Run(taken, order));
+            }
+            // In front of the parts, as [`release_held`] runs a part: under
+            // the queue's lock, so that no other thread's look sends a part
+            // before them.
+            if let Some((taken, order)) = ahead {
+                together::folded();
+                let (lists, order, joined) = together::take(&mut held, taken, order);
+                if joined.is_empty() {
+                    host.execute_late(lists, order);
+                } else {
+                    host.execute_parts(lists, order, &joined);
+                }
             }
         }
         let mut waiting = lock(&WAITING);
