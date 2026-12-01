@@ -608,6 +608,31 @@ second figure is the five threads' list-call ms a frame ("recording per frame" l
 | `VICTORY_LISTED_CONSTANTS` | off | yes | this tree | +0.22 / +2.0: off |
 | `VICTORY_JOIN_HELD` (fixed) | off | yes | plan M3 | +1.47 (preparing -2.73) without the dropped draws: off |
 
+## 24. Part 8: the frame's chain, the twelve fronts and four ports (2026-12-02)
+
+The frame's wait chain (`VICTORY_TIMELINE`) runs through the recording threads and the submission on the title's
+thread in turn, so cuts are measured together. Launch results in fps; in-run results in frame ms (on the base of the
+time: before 2 Dec's launcher change, then on the new one).
+
+| Switch | Default | A/B | Source | Result here |
+|---|---|---|---|---|
+| `VICTORY_ASYNC_SUBMIT` + `VICTORY_CBV_IN_PLACE` | on together (launcher) | no (at start) | this tree | 24.7 -> 26.6 fps, every round ahead; each alone 0.0 to +0.7 |
+| `VICTORY_INDIRECT_LEAN` | on (launcher) | yes | this tree | -0.22 +- 0.14 (CPU -6.4) |
+| `VICTORY_LDS_ATOMIC_SUB_LOOP` | on (launcher) | no (shader key) | readmet3xt-lab/foxhound | makes the weather particles' update NVIDIA refused (card test); outdoors to check |
+| `VICTORY_LEAN_EXCHANGES` | off | no (shader key) | this tree | tests only |
+| `VICTORY_GUARD_SHARDS` | off | yes | ported from Androtim | +0.19 +- 0.23, refreshes -0.49: not yet |
+| `VICTORY_TEXTURE_STAGE_SHORT` | off | yes | ReZOnGithub/VIctory-lap | +0.74 at a still spot: judge with a turning camera |
+| `VICTORY_SEND_WAIT_SKIP` | off | yes | this tree | +1.94 (preparing +3.9): off |
+| `VICTORY_BARRIER_IDLE` | off | yes | this tree | +0.17, then +1.86 on the new base: off |
+| `VICTORY_GROUPS_NOTHING_BEFORE` / `_SCOPED` | off | yes | this tree | +0.06; `_SCOPED` loses the device: off |
+| `VICTORY_BARRIER_TEST_GROUPS/_INDIRECT/_SYNCS` | off (timing only) | yes | this tree | -0.31, +0.21, +0.66: barriers are not the wall |
+| `VICTORY_PAD_TELL_US` | off (probe) | yes | this tree | +0.08 for 6 ms a frame: the title does not wait on our completions |
+| `VICTORY_CARD_WINDOWS_MB` (1024 / 2048) | 0 | no | this tree | card -2.4 ms, frame the same; +0.1 fps on the new base for 1.7 GB of video memory: 0 |
+| `VICTORY_ASK_SHARED`, `_ASK_WANTED`, `VICTORY_WARM` | off | yes | this tree, upstream | +0.30, +0.23, +0.57 on the new base: off |
+| `VICTORY_DROPS_QUICK` | off (diagnostics) | yes | this tree | +0.05 |
+| `VICTORY_PIPELINE_WAITED_FIRST`, `_PREFETCH`, `_BURST_WAIT_MS`, `VICTORY_LIBRARY_PIECES` | off | first: yes | this tree | for the ray-tracing route |
+| `VICTORY_PLACED_SHELLS`, `VICTORY_BLOCK_DRAIN`, `VICTORY_RESIDENCY_PRIORITY` | off | yes | this tree | for long runs near the memory budgets |
+
 ## Not done, or partial
 
 - **Fourth round:**

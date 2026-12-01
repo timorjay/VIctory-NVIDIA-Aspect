@@ -8,6 +8,41 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## 2 Dec, night: part 8, the frame's chain found, twelve fronts, four ports, +1.9 fps (2026-12-02)
+
+Where the frame goes, measured with new diagnostics at the test spot (RTX 5070, Ryzen 7 7700, Windows 10 19044, 1080p):
+the card works 32 ms of a 40 ms frame, 31 of them on the title's lists, and stands idle 7-11 ms waiting for our
+submitting thread; frame time does not follow resolution (1080p 26.0 fps, 540p 25.4); taking every title barrier
+group's wait out saves 0.3 ms; title memory on the card cuts PCIe reads from 6.3 to 1.5 GB/s and the card's work by
+2.4 ms, but not the frame; the title never waits on our completions (200 us added to each: +0.08 ms). The wait chain
+each present came out of (`VICTORY_TIMELINE`) runs through two of our costs in turn: the recording threads in our list
+calls (about 10.6 ms of it a frame) and the submission on the title's own thread (about 8 ms). A cut of either alone
+moved nothing; both together: **24.7 -> 26.6 fps** (launches, 3 rounds, every one ahead), p95 41.5-44.4 -> 38.9-41.2 ms.
+
+| Commit | Change | Default | Measured here | Source |
+|---|---|---|---|---|
+| `3cb30a17` | Launcher: `VICTORY_ASYNC_SUBMIT` and `VICTORY_CBV_IN_PLACE` on together (the submission's preparing off the title's thread; 15,600 constant-buffer tables a frame no longer made afresh) | **on** | 24.7 -> 26.6 fps (+1.9, rounds +1.9/+2.3/+1.6); a 2x2 the night before: alone 25.3 and 25.1, both 26.2, base 25.0; draws, drops, memory the same | this tree |
+| `069b461d` | Launcher: `VICTORY_INDIRECT_LEAN` on (`79f620aa`: an indirect execution's window bookkeeping and launch-stage look skipped where they change nothing) | **on** | in-run frame -0.22 +- 0.14 ms, CPU -6.4 ms | this tree |
+| `16c0745c` | Launcher: `VICTORY_LDS_ATOMIC_SUB_LOOP` on (`b6f0073e`: an LDS addition of a negated value as a compare-exchange loop; NVIDIA's compiler refused the weather particles' update 7f61193d2c0e5f22 all session) | **on** | card test passes; the title's pipeline still to be seen made outdoors | readmet3xt-lab/foxhound 10d0d7c, after Marvisak/VIctory #3619 (notquiteog) |
+| `168f8733` | A UAV barrier on a depth-stencil texture waits for both plane twins, not the stencil plane's alone | always | tests; a fix of a race (dark blocky patches where tiled lighting reads material classes) | KyleS98/VIctory-Neo d533ce6d, from sub-north/Subsystem 664d7ec6 |
+| `edc6155b` | `VICTORY_TEXTURE_STAGE_SHORT`: the pass over textures picked by index takes 6 ms (to 40) once the world has settled, not 250-750 | off | in-run at a still spot +0.74 +- 0.32 ms: off; for a turning camera, judge in play | ReZOnGithub/VIctory-lap e2bf3ae |
+| `470219ce`, `affeeb8a` | `VICTORY_GUARD_SHARDS`: the guards' notes by 4 MiB stripe; the copy refreshes' askings take only their stripes (the guards' lock: 223 waits, 7.7 ms a frame) | off | in-run +0.19 +- 0.23 ms, refreshes -0.49 +- 0.11: not kept yet | ported from Androtim (GPL-3.0) |
+| `81dc64e4`, `decd981f` | `VICTORY_LEAN_EXCHANGES`: a console wave64's host halves exchange with one meeting, their answers once a block (18 % fewer group barriers in those programs) | off | tests on the card; not yet measured in the title | this tree, after trustno1-coder/VIctory-NVIDIA 89cfae29 |
+| `f0baf451`, `2bdd814f` | `VICTORY_GPU_TIMELINE`: the card's own timestamps per batch and pass, idle time by what was sent next | off (diagnostics) | found the 7-11 ms the card waits for us; passes named by their first pipeline | this tree |
+| `e40e3342`, `e9aac4b2`, `7901359d` | `VICTORY_CARD_WAITS` (the title's waits for the card: none), `VICTORY_FRAME_LATENCY`, `VICTORY_PAD_TELL_US` (a probe) | off | the pad: +0.08 +- 0.11 ms for 6 ms a frame: the title does not wait on our completions | this tree |
+| `19e2dc67`, `acebbba7`, `61cd33db` | The barrier census; `VICTORY_BARRIER_TEST` in-run; the title's barrier groups waited for as their scopes ask (`GROUPS_NOTHING_BEFORE`, `GROUPS_SCOPED`) | off | ceiling: all group waits out -0.31 +- 0.17 ms; `GROUPS_SCOPED` loses the device (an invalid barrier): stays off | this tree |
+| `72142829`, `76b5ae4f`, `3f71db88` | `VICTORY_BARRIER_IDLE`, `VICTORY_DROPS_QUICK`, the indirect executions' counters and times (13 us of a 15 us call is the bind) | off | `BARRIER_IDLE` +0.17 and, on the new base, +1.86 ms: off | this tree |
+| `e479b62c`, `c070a39f`, `262c3e60`, `66193305`, `41ec9d1f`, `a0030880` | The card's reads of host copies by memory class (704 windows, 2.9 GB, read over PCIe every frame); `VICTORY_CARD_WINDOWS_KEEP`; compares by class; card stamps by whose work | off | windows on the card (`CARD_WINDOWS_MB` 1024/2048): card -2.4 ms, frame the same; on top of the new base +0.1 fps for 1.7 GB of video memory: not taken | this tree |
+| `8e126575` | `VICTORY_SEND_WAIT_SKIP`: the drawing queue's wait for the send copies left out when they are done | off | +1.94 +- 0.21 ms (preparing +3.9): off | this tree |
+| `1e7a78eb`, `26eead63` | `VICTORY_BLOCK_DRAIN`, `VICTORY_RESIDENCY_PRIORITY` (video memory near its budget) | off | not yet measured past the budget | this tree |
+| `c10d4538`, `532eaac0`, `98cd9339`, `73d6949f` | Pipelines: a run's new ones saved in pieces in the background (`LIBRARY_PIECES`), the book made cheap, three switches for first-build freezes, the early and slow lists kept when a save is skipped | off but the last | to measure on the ray-tracing route | this tree |
+| `2d2b6048`, `8916c2a9` | `VICTORY_PLACED_SHELLS` (placed textures that never got a host copy let go: ~410 bytes each, 11,500 a minute); `forget` takes the readers' lock first | off; the second always | to measure on a long run | this tree |
+
+Also measured and left off, in-run on the new base: `ASK_SHARED` +0.30, `ASK_WANTED` +0.23 (preparing +1.0), `WARM`
++0.57 ms (all three were waiting for `ASYNC_SUBMIT`). `CBV_IN_PLACE` and `LDS_ATOMIC_SUB_LOOP` are in the shader cache
+key: the first run of this launcher translates again (`victory shaders` prepares a cache). The `replay` integration
+test still fails in its own setup, before and after.
+
 ## 1 Dec, late: part 7, the recording threads, JOIN_HELD's slots, PGO, CI green (2026-12-01)
 
 The frame is set by the title's five command-list recording threads (each ~28 ms a frame in our list calls, 54,000

@@ -553,9 +553,32 @@ shader work (7b), #6-8 small ports (7c), #2 constants once on the card (7d), #4 
 session check (row 21), the three unranked leads (18b). Ranked here by the recording threads first: the profile of
 1 Dec 13:15 has the submitting thread waiting 31 % of its samples. Set aside as the doc did (already here, measured, or
 no figures): `SYNC_THREADS`, NVIDIA min/max forms, `LEGACY_PLAIN`, the sampler-place precompile, another fork's micro PRs,
-upstream's memory-guard and 32 GB-host PRs, DLSS presets, early depth, `FILL_TITLE_FILLS`, MiniVI, native DXR forks,
+upstream's memory-guard and 32 GB-host PRs, DLSS presets, early depth, `FILL_TITLE_FILLS`, another fork's sharded guards lock, native DXR forks,
 naixue2233's other ports, mimalloc/LTO. Watch-list candidates (101Leafy/victory-leafy, Steenax6/VIctory-NVID,
 Jineggegg/VIctory, x86/VIctory-NVIDIA's memory-class branch for M2/M5, and others) are the watch's own business.
+
+### 12.5 Part 8: the frame's chain, the twelve fronts and the 2 Dec repo watch (2026-12-02)
+
+**Found** (the test spot, new diagnostics): the card works 32 of 40 ms, 31 of them on the title's lists, and waits
+7-11 ms for our submitting thread; the frame does not follow resolution; all of the title's barrier-group waits are
+worth 0.3 ms; title memory on the card takes 2.4 ms off the card and nothing off the frame; the title never waits on
+our completions. The wait chain each present came out of runs through the recording threads (~10.6 ms a frame of it)
+and the submission on the title's thread (~8 ms) in turn: why every single cut since 30 Nov measured flat.
+
+**Taken:** `ASYNC_SUBMIT` + `CBV_IN_PLACE` together (24.7 -> 26.6 fps, every round ahead), `INDIRECT_LEAN`,
+`LDS_ATOMIC_SUB_LOOP` (the weather particles' update NVIDIA refused), the depth-plane twins' UAV barriers. Left off with
+figures: CHANGES.md part 8 and cpu-switches.md section 24.
+
+**Order from here** (speed first, measured against the new base):
+
+| # | Item | Why |
+|---|---|---|
+| 1 | The wait chain again on the new base (`VICTORY_TIMELINE`, two windows) | which link sets the frame now: with both cuts one long frame ran 34 of 44.5 ms through the card, but 2 GB of windows on the card bought only +0.1 fps |
+| 2 | The recording threads' bind (13 us of an indirect call's 15 us, 5,100 calls a frame) and the 560 list calls a frame over 50 us | the larger of the two CPU links |
+| 3 | Shader switches never measured here, launch A/Bs from a prepared cache: `WAVE_MEETINGS_LEAN`, `DISJOINT_BARRIERS`, `WATERFALL_SHAPE`, `LEAN_EXCHANGES=3` | the card's 31 ms of title work, if it becomes the link |
+| 4 | `GUARD_SHARDS` as a launch A/B against its parent | refreshes -0.5 ms in-run; the refactor's own cost unmeasured |
+| 5 | The playtest: the weather pipeline made outdoors, the floor flashing (the twins' barrier fix), `TEXTURE_STAGE_SHORT` with a turning camera | picture checks the test spot cannot make |
+| 6 | The ray-tracing route's freezes (`LIBRARY_PIECES`, `PIPELINE_WAITED_FIRST`, `_PREFETCH`, `_BURST_WAIT_MS`) and long-run memory (`PLACED_SHELLS`, `BLOCK_DRAIN`, `RESIDENCY_PRIORITY`) | built, off, unmeasured |
 
 ## 5. Log
 
@@ -598,3 +621,5 @@ Jineggegg/VIctory, x86/VIctory-NVIDIA's memory-class branch for M2/M5, and other
 | 2026-12-01 | Section 12 rearranged (speed first, then the player's session, then the rest). Two docs triaged: victory-rx580 (12.1: `FILL_TITLE=1`, `TITLE_HIGHEST`, `DRAW_MAP`, the copy-destination barrier) and the PlayStation prompts brief (12.2) |
 | 2026-12-01 | `HEAP_HOOKS` removed (the player's choice over a policy exception). The repo watch of 00:04-06:04 triaged (12.3): ten items given to three workers in worktrees, off by default |
 | 2026-12-01 | Chain 19: `CBV_IN_PLACE` with 262,144 dynamic slots -0.3 fps (off); `ONE_WALK`, `TEXTURE_START_HOT`, `TITLE_HIGHEST=-1` off; `FILL_TITLE` no speed change (a picture check). The three workers' branches merged and built; tests pass after `d1f8e8a`; clippy's older victory-gpu lints still fail CI |
+| 2026-12-02 | Twelve fronts merged (card timeline, barrier census, card waits, indirect counters, RAM, pipelines, shaders). The frame's wait chain found: recording threads and the title-thread submission in turn; the card 7-11 ms idle, barriers 0.3 ms, windows on the card nothing. `ASYNC_SUBMIT` + `CBV_IN_PLACE` together +1.9 fps, in the launcher with `INDIRECT_LEAN` |
+| 2026-12-02 | The repo watch of 1-2 Dec: four ports (the depth-plane twins' barriers, the LDS atomic loop on, `TEXTURE_STAGE_SHORT` and `GUARD_SHARDS` off). History rewritten upstream of this work; local commits moved onto it and pushed (`16c0745c`). Section 12.5 is the order now |
