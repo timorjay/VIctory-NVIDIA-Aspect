@@ -246,6 +246,113 @@ impl Tally {
     }
 }
 
+/// The bytes of `[from, to)` by the class of the memory they lie in: a
+/// range's start says nothing of the rest (the 32-bit graphics heap's parts
+/// are GPU read-only, write-combined and cached in a row, and a view of the
+/// whole heap reaches over all of them).
+fn split(from: u64, to: u64) -> [u64; CLASSES] {
+    let mut out = [0u64; CLASSES];
+    if from >= to {
+        return out;
+    }
+    let map = PROTECTIONS.read().unwrap_or_else(|e| e.into_inner());
+    // From the part that holds `from` (if one does) on.
+    let first = map.range(..=from).next_back().map_or(from, |(&start, _)| start);
+    let mut at = from;
+    for (&start, &(end, protect)) in map.range(first..to) {
+        if end <= at {
+            continue;
+        }
+        let start = start.max(at);
+        out[Class::Unknown as usize] += start - at;
+        let end = end.min(to);
+        out[of(protect) as usize] += end - start;
+        at = end;
+        if at >= to {
+            break;
+        }
+    }
+    out[Class::Unknown as usize] += to.saturating_sub(at);
+    out
+}
+
+/// Since the last frame line, of the big declared ranges (the last size)
+/// the card compared: [0] ranges, [1] those whose compare found no piece
+/// changed, [2] the bytes of those; then from [3] on, the bytes compared by
+/// the class of the memory they lie in, and from [3 + CLASSES] on the bytes
+/// fetched by the class of each piece's own memory.
+static BIG: [AtomicU64; 3 + 2 * CLASSES] = [const { AtomicU64::new(0) }; 3 + 2 * CLASSES];
+
+/// A declared range `[from, from + len)` the card compared after a
+/// submission: of its pieces (`first..first + pieces` of the copy `copy`),
+/// those in `flagged` (sorted, as the relay takes them) were found changed.
+/// Counted for the frame line if it is big: whether its compare found
+/// anything, and its bytes by the class of the memory they lie in. A big
+/// range compared after a submission whose shaders wrote nothing there is
+/// all card time (some 0.3 ms per 147 MB on an RTX 5070) for no byte.
+pub(crate) fn big_compared(from: usize, len: usize, (copy, first, pieces): (usize, u32, u32), flagged: &[(usize, u32)]) {
+    if bucket(len as u64, super::least()) != 2 {
+        return;
+    }
+    let lo = flagged.partition_point(|&p| p < (copy, first));
+    let hi = flagged.partition_point(|&p| p < (copy, first.saturating_add(pieces)));
+    BIG[0].fetch_add(1, Ordering::Relaxed);
+    if hi <= lo {
+        BIG[1].fetch_add(1, Ordering::Relaxed);
+        BIG[2].fetch_add(len as u64, Ordering::Relaxed);
+    }
+    for (c, bytes) in split(from as u64, from.saturating_add(len) as u64).into_iter().enumerate() {
+        if bytes > 0 {
+            BIG[3 + c].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// [`compared`] for a declared range `(from, to)` of a copy in the card's
+/// memory on the relay, with [`big_compared`] if the card compared it
+/// (`pieces`: the copy by address, its first piece and how many).
+pub(crate) fn card_compared((from, to): (usize, usize), pieces: Option<(usize, u32, u32)>, flagged: &[(usize, u32)]) -> Kind {
+    let len = to.saturating_sub(from);
+    if let Some(pieces) = pieces {
+        big_compared(from, len, pieces, flagged);
+    }
+    compared(from, len)
+}
+
+/// A piece at `[at, at + len)` (title addresses) was fetched from the card
+/// after a compare: counted by the class of its own memory, not of the
+/// start of the range it was flagged under ([`compared`]).
+pub(crate) fn piece_fetched(at: usize, len: usize) {
+    BIG[3 + CLASSES + class_at(at) as usize].fetch_add(len as u64, Ordering::Relaxed);
+}
+
+/// The frame line's part of [`big_compared`] and [`piece_fetched`].
+#[cfg(feature = "diagnostics")]
+fn big_line(frames: f64) {
+    let all = BIG.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if all[0] == 0 && all[3 + CLASSES..].iter().all(|&n| n == 0) {
+        return;
+    }
+    let by_class = |from: usize| -> String {
+        let parts: Vec<String> = (0..CLASSES)
+            .filter(|&c| all[from + c] > 0)
+            .map(|c| format!("{} {:.1}", NAMES[c], all[from + c] as f64 / 1048576.0 / frames))
+            .collect();
+        if parts.is_empty() { "none".into() } else { parts.join(", ") }
+    };
+    tracing::info!(
+        "big declared ranges compared on the card per frame ({} KiB or more): {:.1}, {:.1} of them found nothing changed ({:.1} MB \
+         compared for nothing); MB they compared by the class of the memory they lie in: {}; MB fetched from the card by the class \
+         of each piece's own memory (all sizes): {}",
+        super::least() >> 10,
+        all[0] as f64 / frames,
+        all[1] as f64 / frames,
+        all[2] as f64 / 1048576.0 / frames,
+        by_class(3),
+        by_class(3 + CLASSES),
+    );
+}
+
 /// How many frames what came back stays in [`BACK`].
 pub(crate) const KEEP_FRAMES: u64 = 4;
 
@@ -378,6 +485,7 @@ pub(crate) fn seen_at(read: Read, at: usize, len: usize) {
 /// with [`reads_counted`] the reads of what came back into cached memory.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
+    big_line(frames);
     let stats = STATS.each_ref().map(|sizes| sizes.each_ref().map(|f| f.each_ref().map(|n| n.swap(0, Ordering::Relaxed))));
     let written = WRITTEN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     let reads = READS.each_ref().map(|r| [0, 1].map(|i| r[i].swap(0, Ordering::Relaxed)));
@@ -503,6 +611,33 @@ mod tests {
         assert_eq!(class_at(base + 0x10_0000), Class::WriteCombined);
         unprotected(at(0), at(0x100_0000), false);
         assert_eq!(class_at(base + 0x90_0000), Class::Unknown);
+    }
+
+    /// The bytes of a range by the class of the memory they lie in, at
+    /// addresses no other test uses.
+    #[test]
+    fn a_range_is_split_by_the_class_of_its_bytes() {
+        let base = 0x7c00_0000_0000u64;
+        // The 32-bit graphics heap's layout: read-only, write-combined,
+        // cached, then nothing known.
+        protected(base, base + 0x100, 0x8404);
+        protected(base + 0x100, base + 0x300, 0x2404);
+        protected(base + 0x300, base + 0x700, 0x2004);
+        let s = split(base + 0x80, base + 0x800);
+        assert_eq!(s[Class::Other as usize], 0x80);
+        assert_eq!(s[Class::WriteCombined as usize], 0x200);
+        assert_eq!(s[Class::Cached as usize], 0x400);
+        assert_eq!(s[Class::Unknown as usize], 0x100);
+        assert_eq!(s.iter().sum::<u64>(), 0x780);
+        // Inside one part; before every part; empty.
+        assert_eq!(split(base + 0x310, base + 0x320)[Class::Cached as usize], 0x10);
+        assert_eq!(split(base - 0x40, base)[Class::Unknown as usize], 0x40);
+        assert_eq!(split(base + 0x10, base + 0x10), [0; CLASSES]);
+        // A hole between two parts.
+        protected(base + 0x900, base + 0xa00, 0x2004);
+        let s = split(base + 0x6f0, base + 0x910);
+        assert_eq!((s[Class::Cached as usize], s[Class::Unknown as usize]), (0x20, 0x200));
+        unprotected(base, base + 0xa00, false);
     }
 
     #[test]
