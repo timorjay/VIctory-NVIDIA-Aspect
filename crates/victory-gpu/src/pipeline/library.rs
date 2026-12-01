@@ -1019,9 +1019,19 @@ pub(crate) fn save(now: bool) {
         // (Once the library was rebuilt at the end of the run, what was
         // stored in the old one since is not written over it: [`compact`].)
         let added = if COMPACTED.load(Ordering::Relaxed) { 0 } else { library.added.load(Ordering::Relaxed) };
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        let lists_changed = USED_CHANGED.swap(false, Ordering::Relaxed);
+        if !lists_changed && added == 0 {
             return;
         }
+        // A save that writes neither list leaves them to be written later
+        // (by the next save, or with `VICTORY_LIBRARY_PIECES` by its thread):
+        // the save skipped in play below took the change with it, and the
+        // lists waited for a clean end.
+        let keep_changed = || {
+            if lists_changed {
+                USED_CHANGED.store(true, Ordering::Relaxed);
+            }
+        };
         if added == 0 {
             0
         } else {
@@ -1039,12 +1049,14 @@ pub(crate) fn save(now: bool) {
                         "host pipeline library not saved while the title plays: past VICTORY_LIBRARY_SAVE_PLAY_MB; saved at exit"
                     );
                 }
+                keep_changed();
                 return;
             }
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
+                keep_changed();
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
