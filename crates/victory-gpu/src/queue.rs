@@ -1438,7 +1438,9 @@ pub fn pages_aside_settled() {
 }
 
 /// [`pages_aside_settled`] for a mapping call of the title's own over
-/// `spans` (`[start, end)` addresses).
+/// `spans` (`[start, end)` addresses): after the batches asked for before it
+/// that map over or from those pages, and no others
+/// (`VICTORY_PAGE_WAIT_ALL=1`: after all of them).
 #[cfg(windows)]
 pub fn pages_aside_settled_over(spans: &[(u64, u64)]) {
     aside::settled_over(spans);

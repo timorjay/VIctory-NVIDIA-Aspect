@@ -17,12 +17,14 @@
 //!   `crate::host::copy_mapped`);
 //! - a present that runs what queues still stand at does not run past a
 //!   batch: it waits for it ([`until`]);
-//! - the title's own mapping calls (`XMemMapPhysicalPages`, its scatter,
-//!   `XMemFreePhysicalPages`, its `VirtualAlloc` at an address and
-//!   `VirtualFree`) wait for the batches asked for before them
-//!   (`super::pages_aside_settled`, `super::pages_aside_settled_over`): a
-//!   batch maps the pool pages it was asked for, and the title's later
-//!   mapping or unmapping of those pages comes after it;
+//! - the title's own mapping calls (`XMemMapPhysicalPages`, its scatter, its
+//!   `VirtualAlloc` at an address and `VirtualFree` of a size) wait for the
+//!   batches asked for before them that map over or from their pages
+//!   ([`settled_over`]; `VICTORY_PAGE_WAIT_ALL=1`: for all of them), and
+//!   `XMemFreePhysicalPages` and the `VirtualFree` of a whole allocation for
+//!   all of them ([`settled`]): a batch maps the pool pages it was asked for,
+//!   and the title's later mapping or unmapping of those pages comes after
+//!   it (a change of other pages commutes with the batch);
 //! - a batch that would map over the pool it maps from is mapped in the
 //!   title's call, after those on their way;
 //! - with the switch off, a call maps in the title's call as before, after the
@@ -62,6 +64,10 @@ static MORE: Condvar = Condvar::new();
 /// from 1 in the order asked for and mapped in that order).
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
+/// What each batch on its way maps over and from, by number: sorted, joined
+/// `[start, end)` ranges ([`settled_over`]). Put in under [`BATCHES`]' lock,
+/// in the order of the numbers; taken out when the batch is done.
+static TOUCHED: Mutex<VecDeque<(u64, Vec<(u64, u64)>)>> = Mutex::new(VecDeque::new());
 
 thread_local! {
     /// This is the thread that maps the batches: it never waits for them.
@@ -82,13 +88,15 @@ pub(super) enum Wait {
 }
 
 /// Since the last line: per [`Wait`] the waits and their microseconds; then
-/// batches, ranges, the most batches on their way, and waits given up (no
-/// batch was done for [`STILL`]).
-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// batches, ranges, the most batches on their way, waits given up (no batch
+/// was done for [`STILL`]), and the title's mapping calls that found batches
+/// on their way ([`settled_over`]).
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const BATCHES_SENT: usize = 8;
 const RANGES: usize = 9;
 const DEEPEST: usize = 10;
 const GAVE_UP: usize = 11;
+const LOOKED: usize = 12;
 
 /// A wait gives up when no batch was done for this long.
 const STILL: Duration = Duration::from_secs(2);
@@ -102,6 +110,14 @@ const STILL: Duration = Duration::from_secs(2);
 /// looks at the batches themselves, not at the switch.
 pub(super) fn wanted() -> bool {
     crate::asked!("VICTORY_PAGE_MAP_ASIDE") && started()
+}
+
+/// `VICTORY_PAGE_WAIT_ALL=1` (off; with `VICTORY_AB` naming it, on and off
+/// while the title runs): a mapping call of the title's own waits for every
+/// batch on its way, not only for those over or from its pages
+/// ([`settled_over`]).
+fn wait_all() -> bool {
+    crate::asked!("VICTORY_PAGE_WAIT_ALL")
 }
 
 /// Starts the thread, once: whether there is one.
@@ -158,6 +174,14 @@ fn work() {
         // the lock `super::pages_behind` reads this under).
         DONE.store(number, Ordering::SeqCst);
         super::pages_moved();
+        // What it touched is no batch on its way's any more (also when no
+        // mapping call of the title's looks for a while).
+        {
+            let mut touched = super::lock(&TOUCHED);
+            while touched.front().is_some_and(|&(n, _)| n <= number) {
+                touched.pop_front();
+            }
+        }
         if said.elapsed() >= Duration::from_secs(5) {
             line(said.elapsed());
             said = Instant::now();
@@ -167,12 +191,12 @@ fn work() {
 
 /// What was done and waited for since the last line.
 fn line(over: Duration) {
-    let s: [u64; 12] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
+    let s: [u64; 13] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
     let ms = |i: usize| s[i] as f64 / 1e3;
     tracing::info!(
         "page mappings made aside in the last {:.1} s (VICTORY_PAGE_MAP_ASIDE=1): {} batches, {} ranges, at most {} on their \
-         way; waited for them: {} faults {:.1} ms, {} title mapping calls {:.1} ms, {} copies made at once {:.1} ms, {} queues \
-         at a present {:.1} ms; {} waits given up",
+         way; waited for them: {} faults {:.1} ms, {} title mapping calls {:.1} ms (of {} that found batches on their way), \
+         {} copies made at once {:.1} ms, {} queues at a present {:.1} ms; {} waits given up",
         over.as_secs_f64(),
         s[BATCHES_SENT],
         s[RANGES],
@@ -181,6 +205,7 @@ fn line(over: Duration) {
         ms(1),
         s[2],
         ms(3),
+        s[LOOKED],
         s[4],
         ms(5),
         s[6],
@@ -201,9 +226,12 @@ pub(super) fn clear_of(ranges: &[(u64, u64, u64)], pool: u64, bytes: u64) -> boo
 pub(super) fn send(ranges: Ranges) -> u64 {
     STATS[RANGES].fetch_add(ranges.len() as u64, Ordering::Relaxed);
     STATS[BATCHES_SENT].fetch_add(1, Ordering::Relaxed);
+    let touched = touched(&ranges);
     let mut batches = super::lock(&BATCHES);
-    // (Under the lock: numbers in the order of the line.)
+    // (Under the lock: numbers in the order of the line, and of what they
+    // touch.)
     let number = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
+    super::lock(&TOUCHED).push_back((number, touched));
     batches.push_back((number, ranges));
     STATS[DEEPEST].fetch_max(batches.len() as u64, Ordering::Relaxed);
     drop(batches);
@@ -230,11 +258,56 @@ pub(super) fn settled(why: Wait) -> bool {
     until(ASKED.load(Ordering::SeqCst), why)
 }
 
+/// The pages `ranges` map over and from: sorted, joined `[start, end)`.
+fn touched(ranges: &[(u64, u64, u64)]) -> Vec<(u64, u64)> {
+    let mut all: Vec<(u64, u64)> = ranges
+        .iter()
+        .flat_map(|&(to, from, len)| {
+            [Some((to, to.saturating_add(len))), (from != 0).then_some((from, from.saturating_add(len)))]
+        })
+        .flatten()
+        .collect();
+    all.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+    for (start, end) in all {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
+}
+
+/// Whether sorted, joined `pages` hold any of `[start, end)`.
+fn overlaps(pages: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let i = pages.partition_point(|&(_, e)| e <= start);
+    pages.get(i).is_some_and(|&(s, _)| s < end)
+}
+
 /// A mapping call of the title's own over `spans` (`[start, end)`): waits
-/// until the batches on their way are mapped. Whether it waited.
+/// until the last batch on its way that maps over or from any of them is
+/// mapped (and every one before it), and for none other: the batch maps the
+/// pool page it was asked for, and the title's change of a page it maps
+/// over comes after it; a change of other pages commutes with it. A title
+/// that waits for the copy's fence before it uses those pages again never
+/// meets one. Whether it waited.
 pub(super) fn settled_over(spans: &[(u64, u64)]) -> bool {
-    let _ = spans;
-    settled(Wait::TitleMap)
+    if DONE.load(Ordering::SeqCst) >= ASKED.load(Ordering::SeqCst) || MAPPER.get() {
+        return false;
+    }
+    STATS[LOOKED].fetch_add(1, Ordering::Relaxed);
+    if wait_all() {
+        return settled(Wait::TitleMap);
+    }
+    let last = {
+        let touched = super::lock(&TOUCHED);
+        touched
+            .iter()
+            .rev()
+            .find(|(_, pages)| spans.iter().any(|&(start, end)| overlaps(pages, start, end)))
+            .map(|&(number, _)| number)
+    };
+    last.is_some_and(|last| until(last, Wait::TitleMap))
 }
 
 /// Waits as [`settled`] does until batch `asked` is mapped: whether it was
