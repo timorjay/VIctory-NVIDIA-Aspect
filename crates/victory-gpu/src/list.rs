@@ -1145,22 +1145,67 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             },
             ..*b
         }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+        // UAV barriers can make more than one ([`uav_barriers`]).
         _ => None,
     }
+}
+
+/// The barriers on host resources `b` makes, pushed to `out`: none if it
+/// names a resource the host GPU does not have (buffers so far), one per
+/// twin for a UAV barrier on a depth texture ([`uav_barriers`]).
+#[cfg(windows)]
+fn host_barriers(list: &crate::host::HostList, b: &Barrier, out: &mut Vec<Barrier>) {
+    if b.kind == 2 {
+        uav_barriers(b, out);
+    } else {
+        out.extend(host_barrier(list, b));
+    }
+}
+
+/// The host barriers of UAV barrier `b`: `b` itself for one on every
+/// resource; for a depth texture, one on each twin its shaders write (the
+/// host gives the depth texture no unordered access); else one on the
+/// resource's host copy. A texture with a stencil plane has two twins, the
+/// stencil plane's and the depth plane's, and the title's barrier is on the
+/// whole texture, so it is on both: left on the first alone, nothing waited
+/// for what shaders wrote to the depth plane (a title's tiled lighting
+/// writes its material classes there, and the pass after it could read
+/// them half written or the frame before's). From VIctory-Neo d533ce6d
+/// (sub-north/Subsystem 664d7ec6).
+#[cfg(windows)]
+fn uav_barriers(b: &Barrier, out: &mut Vec<Barrier>) {
+    use windows::core::Interface;
+    if b.first.is_null() {
+        out.push(*b);
+        return;
+    }
+    let on = |r: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| Barrier {
+        first: r.as_raw().cast_const().cast(),
+        ..*b
+    };
+    match crate::resource::twin_resource(b.first) {
+        Some(twin) => {
+            out.push(on(twin));
+            out.extend(crate::resource::twin_plane_resource(b.first).map(on));
+        }
+        None => out.extend(crate::resource::host_resource(b.first).map(on)),
+    }
+}
+
+/// The host textures a UAV barrier on `resource` is recorded on, as their
+/// addresses: what [`barrier`] records, for tests.
+#[cfg(all(test, windows))]
+pub(crate) fn uav_barrier_targets(resource: This) -> Vec<usize> {
+    let b = Barrier {
+        kind: 2,
+        flags: 0,
+        first: resource,
+        second: 0,
+        last: 0,
+    };
+    let mut out = Vec::new();
+    uav_barriers(&b, &mut out);
+    out.iter().map(|b| b.first as usize).collect()
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1191,10 +1236,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             add(C::TitleAlias, barriers.iter().filter(|b| b.kind == 1).count() as u64);
             add(C::TitleUav, barriers.iter().filter(|b| b.kind == 2).count() as u64);
         }
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            host_barriers(list, b, &mut host);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {

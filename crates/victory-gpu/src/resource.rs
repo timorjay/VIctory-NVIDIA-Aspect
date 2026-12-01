@@ -6412,4 +6412,50 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!(placed_bytes_from(&junk, first), placed_bytes_from(&desc, first));
         }
     }
+
+    /// A UAV barrier the title records on a depth-stencil texture is on both
+    /// of its twins: shaders write the stencil plane through one and the
+    /// depth plane through the other, and a barrier on the first alone waits
+    /// for nothing written to the depth plane. From VIctory-Neo d533ce6d
+    /// (sub-north/Subsystem 664d7ec6).
+    #[cfg(windows)]
+    #[test]
+    fn a_uav_barrier_on_a_depth_stencil_texture_waits_for_both_plane_twins() {
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: 6,
+            ..texture(4, 4, 118, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                0x10,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth
+            ),
+            S_OK
+        );
+        let (Some(stencil), Some(plane)) = (twin_resource(depth), twin_plane_resource(depth)) else {
+            return; // these twins are turned off
+        };
+        let targets = crate::list::uav_barrier_targets(depth);
+        assert_eq!(targets.len(), 2, "not both plane twins waited for: {targets:?}");
+        assert!(
+            targets.contains(&(stencil.as_raw() as usize)),
+            "the stencil plane's twin is not waited for"
+        );
+        assert!(
+            targets.contains(&(plane.as_raw() as usize)),
+            "the depth plane's twin is not waited for"
+        );
+    }
 }

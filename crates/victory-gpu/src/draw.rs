@@ -28,6 +28,7 @@ mod heap_sweep;
 #[cfg(test)]
 mod heap_sweep_tests;
 mod roots;
+mod stage_time;
 
 pub(crate) use heap_sweep::HeapSweep;
 
@@ -551,6 +552,7 @@ static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::n
 #[cfg(feature = "diagnostics")]
 pub(crate) fn bind_line(frames: f64) {
     crate::indirect::lean::line(frames);
+    stage_time::line(frames);
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
     let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
     let [cbv, halves, past, all, in_place] = std::array::from_fn(|i| FRESH_WHY[i].take() as f64 / frames);
@@ -3124,16 +3126,30 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        // 250 ms unless `VICTORY_TEXTURE_STAGE_MS` says; with
+        // `VICTORY_TEXTURE_STAGE_SHORT` and none said, 6 ms and more with a
+        // backlog once the world has settled ([`stage_time`]).
+        static SPAN_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let asked_ms =
+            *SPAN_MS.get_or_init(|| std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()));
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // surfaces at 192 MB a frame) gets three times the bytes (and, outside the
+        // short time, the time) until it drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the
+        // plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let backlog = catchup && on_time >= 1024;
+        // (Asked at every run, the switch on or not: it follows the world
+        // from frame to frame.)
+        let settled = stage_time::world_settled(frame);
+        let short = asked_ms.is_none() && settled && stage_time::short();
+        let span = if short {
+            stage_time::span(census[1])
+        } else {
+            let ms = asked_ms.unwrap_or(250);
+            std::time::Duration::from_millis(if backlog { ms * 3 } else { ms })
+        };
+        let per_frame = if backlog { per_frame * 3 } else { per_frame };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -3165,7 +3181,10 @@ impl State {
         // This heap's slots in [`HOT`].
         let heap_key = std::ptr::from_ref(host) as usize;
         let mut known = known.into_iter();
-        for (index, write) in due {
+        // (What it took and did not get to is left in `due`, for the frame
+        // line.)
+        let mut due = due.into_iter();
+        for (index, write) in due.by_ref() {
             let knew = known.next();
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
@@ -3536,12 +3555,26 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            stage_time::STAGED.add(1);
             // Uploaded whole (or partly, `VICTORY_RECHECK_PARTLY`): looked at
             // again (see above).
             tells.tell(index, write, recheck(again, memory));
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        // (Stopped for want of time if the bytes were not spent.)
+        #[cfg(feature = "diagnostics")]
+        stage_time::ran(
+            PASS_BUDGET.get().is_some(),
+            began.elapsed(),
+            short,
+            (!served).then(|| SPENT.load(Ordering::Relaxed) < bytes_at_most),
+            census[1],
+            due.len() as u64,
+            span,
+            settled,
+        );
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
