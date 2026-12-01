@@ -570,6 +570,16 @@ pub(crate) fn bind_line(frames: f64) {
             tracing::info!("tables past the host heap's end per frame, by the title slot they reach from (131,072 a step): {}", at.join(", "));
         }
     }
+    #[cfg(windows)]
+    {
+        let [cached, locked, created] = crate::resource::PLACED_LOOKS.each_ref().map(|n| n.take() as f64 / frames);
+        if cached + locked > 0.0 {
+            tracing::info!(
+                "placed textures looked up per frame: {cached:.0} answered by the thread's own cache (VICTORY_PLACED_CACHE), \
+                 {locked:.0} through the global map's lock, {created:.0} of those made"
+            );
+        }
+    }
     if kept + made > 0.0 {
         tracing::info!(
             "direct table entries per frame: {kept:.0} left as the list had them, {made:.0} brought up to date \

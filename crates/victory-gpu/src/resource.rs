@@ -4504,9 +4504,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             r.get(slot).copied().flatten().filter(|e| e.0 == address && e.1 == *desc).map(|e| e.2)
         });
         if let Some(r) = hit {
+            #[cfg(feature = "diagnostics")]
+            PLACED_LOOKS[0].add(1);
             return Some(r as This);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    PLACED_LOOKS[1].add(1);
     let found = texture_at_locked(address, desc);
     if let (Some(slot), Some(r)) = (slot, found) {
         RECENT_PLACED.with(|cache| {
@@ -4519,6 +4523,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     found
 }
+
+/// Diagnostics: [`texture_at`]'s answers since the last frame line, from the
+/// thread's own cache ([`placed_cache`]), from the global map's mutex, and of
+/// those resources made. Plan item A4: whether the map's one mutex is still
+/// asked often enough for `PLACED_SHARDS` (another fork) to pay.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static PLACED_LOOKS: [crate::striped::Striped; 3] = [const { crate::striped::Striped::new() }; 3];
 
 thread_local! {
     /// This thread's recent [`texture_at`] answers, by (address, the
@@ -4581,6 +4592,8 @@ fn texture_at_locked(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    #[cfg(feature = "diagnostics")]
+    PLACED_LOOKS[2].add(1);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
