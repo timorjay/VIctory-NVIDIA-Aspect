@@ -120,6 +120,14 @@ pub(crate) fn cuts() -> bool {
     waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
 }
 
+/// Diagnostics (`VICTORY_CARD_SPANS`, `crate::host::spans`): what this
+/// thread sends to the card until the guard is dropped is the work of the
+/// title's queue at `q` (a live queue: its caller holds what it was given).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn sending_for(q: usize) -> crate::host::spans::Sending {
+    crate::host::spans::from_queue(queue(q as This).kind)
+}
+
 /// Whether a present runs what queues still hold (on by default: a wait
 /// is not kept across frames). `VICTORY_WAIT_FORCE=0` keeps it held: for
 /// finding out whether the title's waits reach across its presents; a
@@ -141,6 +149,9 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    // (`VICTORY_CARD_SPANS`: what goes to the card here is this queue's.)
+    #[cfg(feature = "diagnostics")]
+    let _sending = sending_for(this as usize);
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
@@ -434,6 +445,8 @@ pub(crate) fn release_held(all: bool) {
                                 && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
                         };
                         let mut joined = 0;
+                        #[cfg(feature = "diagnostics")]
+                        let _sending = sending_for(q);
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {

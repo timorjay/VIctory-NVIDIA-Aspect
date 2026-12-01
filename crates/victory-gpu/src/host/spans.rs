@@ -5,7 +5,16 @@
 //! takes to hand a submission to the card and to report it done is in it, 40
 //! times a frame. Here two lists made once, of nothing but a timestamp, stand
 //! around each submission.
+//!
+//! Each submission is also counted by whose work it carries ([`from_queue`]):
+//! the title's graphics queue, its compute queues, its copy queues, or ours
+//! alone (a present's copy, an upload). Every queue of the title's goes to
+//! the one drawing queue of ours, so the card runs the compute queues' work
+//! between the graphics queue's, never beside it as the console does: the
+//! compute queues' time on the card is what a compute queue of ours could
+//! at most take off the frame.
 
+use std::cell::Cell;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -15,6 +24,50 @@ use super::Host;
 
 /// Submissions stamped before the first stamps are read and used again.
 const SPANS: usize = 512;
+
+/// Whose work a submission carries ([`from_queue`]): the title's graphics
+/// queue, its compute queues, its copy queues, ours alone.
+const CLASSES: usize = 4;
+const OURS: u8 = 3;
+const NAMES: [&str; CLASSES] = ["the title's graphics queue", "its compute queues", "its copy queues", "ours alone"];
+
+thread_local! {
+    /// The class of what this thread sends to the card now ([`from_queue`]).
+    static FROM: Cell<u8> = const { Cell::new(OURS) };
+}
+
+/// While it lives, what this thread sends to the card is the work of a
+/// title queue ([`from_queue`]); the class before it comes back when it is
+/// dropped.
+pub(crate) struct Sending(u8);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        FROM.with(|f| f.set(self.0));
+    }
+}
+
+/// What this thread sends to the card until the guard is dropped is the
+/// work of a title queue of `kind` (the queue description's list type: 0
+/// graphics, 2 compute, 3 copy). Cheap enough to be made whether or not
+/// stamps are asked for.
+pub(crate) fn from_queue(kind: u32) -> Sending {
+    let class = match kind {
+        2 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    Sending(FROM.with(|f| f.replace(class)))
+}
+
+/// One class's submissions ([`CLASSES`]): how many, ticks the card worked on
+/// them, ticks it stood idle right before them.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Class {
+    count: u64,
+    busy: u64,
+    before: u64,
+}
 
 /// The stamps of one queue's submissions.
 pub(super) struct Spans {
@@ -27,6 +80,10 @@ pub(super) struct Spans {
     ticks_per_ms: f64,
     next: usize,
     sums: Sums,
+    /// The class of the submission each pair of lists went with last.
+    classes: Vec<u8>,
+    /// What [`Spans::sums`] holds, by class.
+    by: [Class; CLASSES],
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
@@ -47,20 +104,21 @@ struct Sums {
 impl Sums {
     /// A submission that ran from `start` to `end` (card ticks), after those
     /// before it. The start's stamp may be of before the last one's end: the
-    /// part before that end is the last one's.
-    fn add(&mut self, start: u64, end: u64) {
+    /// part before that end is the last one's. The ticks it was counted
+    /// working and the idle ticks right before it, if it was counted.
+    fn add(&mut self, start: u64, end: u64) -> Option<(u64, u64)> {
         if start == 0 || end < start {
-            return;
+            return None;
         }
         let start = start.max(self.last);
         let took = end.saturating_sub(start);
-        if self.last != 0 {
-            self.between += start - self.last;
-        }
+        let before = if self.last != 0 { start - self.last } else { 0 };
+        self.between += before;
         self.count += 1;
         self.busy += took;
         self.longest = self.longest.max(took);
         self.last = end.max(self.last);
+        Some((took, before))
     }
 }
 
@@ -98,7 +156,13 @@ impl Host {
             at.add(1).write_volatile(0);
             read
         };
-        spans.sums.add(start, end);
+        if let Some((took, before)) = spans.sums.add(start, end) {
+            let class = &mut spans.by[usize::from(spans.classes[i]).min(CLASSES - 1)];
+            class.count += 1;
+            class.busy += took;
+            class.before += before;
+        }
+        spans.classes[i] = FROM.with(Cell::get);
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -140,6 +204,8 @@ impl Host {
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
                 sums: Sums::default(),
+                classes: vec![OURS; SPANS],
+                by: [Class::default(); CLASSES],
             })
         }
     }
@@ -200,13 +266,28 @@ pub(super) fn line(frames: f64) {
     };
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
+    let by = std::mem::take(&mut spans.by);
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
+    let classes: Vec<String> = by
+        .iter()
+        .zip(NAMES)
+        .map(|(c, name)| {
+            format!(
+                "{name} {:.1} submissions, {:.2} ms working, {:.2} ms idle before them",
+                c.count as f64 / frames,
+                ms(c.busy),
+                ms(c.before)
+            )
+        })
+        .collect();
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms",
+        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms; \
+         by whose work (all on our one drawing queue): {}",
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms
+        s.longest as f64 / spans.ticks_per_ms,
+        classes.join("; ")
     );
 }
 
@@ -217,16 +298,16 @@ mod tests {
     #[test]
     fn submissions_add_up_without_counting_anything_twice() {
         let mut s = Sums::default();
-        s.add(100, 150);
-        s.add(140, 200); // began before the last one ended
-        s.add(260, 270);
+        assert_eq!(s.add(100, 150), Some((50, 0)));
+        assert_eq!(s.add(140, 200), Some((50, 0))); // began before the last one ended
+        assert_eq!(s.add(260, 270), Some((10, 60)));
         assert_eq!((s.count, s.busy, s.between, s.longest, s.last), (3, 110, 60, 50, 270));
         // Never written, or nonsense: nothing.
-        s.add(0, 0);
-        s.add(300, 290);
+        assert_eq!(s.add(0, 0), None);
+        assert_eq!(s.add(300, 290), None);
         assert_eq!(s.count, 3);
         // Whole inside the last one.
-        s.add(265, 268);
+        assert_eq!(s.add(265, 268), Some((0, 0)));
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
     }
 }
