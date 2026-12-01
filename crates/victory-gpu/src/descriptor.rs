@@ -908,6 +908,104 @@ pub(crate) fn release_dynamic_all(tables: &[(usize, u32, u32)]) {
     }
 }
 
+/// Whether a list's dynamic slots, once its submission has run
+/// ([`crate::draw::State::tables_done`]), are given back on a thread of their
+/// own, `victory-slots`, not on the thread that finished the submission
+/// (`VICTORY_SLOTS_BESIDE=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs).
+///
+/// Giving them back takes each host heap's lock of its dynamic slots, which
+/// the recording threads take for every fresh table: a range at a time the
+/// submitting thread waited for them on every range. One pass over a list's
+/// ranges under one take of the lock does not shorten the wait (this tree's
+/// `VICTORY_DYN_BLOCKS` measured +1.06 ms a frame; the source measured its
+/// one pass at 3.77 ms a frame against 2.89 a range at a time), because the
+/// lock is held by the threads making the next tables. A thread of its own
+/// does not shorten the wait either: it takes it off the submitting thread.
+/// The source measured giving the slots back at 3.77 -> 2.12 ms a frame of
+/// its landing (RTX 3080).
+///
+/// Slots are only given back later, never reused sooner: a table's slots go
+/// back to its heap's free set by the same call as before
+/// ([`release_dynamic`], or [`release_dynamic_all`] with `VICTORY_DYN_BLOCKS`),
+/// only on another thread. Where the thread cannot take them (none made, or
+/// its queue of 8 lists' ranges full) they go back where they did. A list
+/// dropped or reset gives its slots back on its own thread, as before
+/// (`impl Drop for crate::draw::State`). A title heap that goes away first
+/// waits until the thread has given back all it was handed ([`slots_settled`]),
+/// so no range is given to another heap made at the same address.
+///
+/// From naixue2233 (xue; `VICTORY_TABLES_ASYNC`, on
+/// there), its `release_dynamic_soon`.
+#[cfg(windows)]
+pub(crate) fn slots_beside() -> bool {
+    crate::asked!("VICTORY_SLOTS_BESIDE")
+}
+
+/// Lists' ranges handed to `victory-slots` ([`release_dynamic_soon`]) and not
+/// given back yet.
+#[cfg(windows)]
+static SLOTS_HANDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Hands a list's dynamic slots `ranges` (title heap, first, count) to
+/// `victory-slots` ([`slots_beside`]), made at the first call. `Err` with the
+/// ranges where it cannot take them (no thread, or its queue full): the
+/// caller gives them back itself, as before. Does not wait.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_soon(ranges: Vec<(usize, u32, u32)>) -> Result<(), Vec<(usize, u32, u32)>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    type Ranges = Vec<(usize, u32, u32)>;
+    static QUEUE: std::sync::OnceLock<Option<SyncSender<Ranges>>> = std::sync::OnceLock::new();
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let queue = QUEUE.get_or_init(|| {
+        let (send, get) = sync_channel::<Ranges>(8);
+        let made = std::thread::Builder::new().name("victory-slots".into()).spawn(move || {
+            while let Ok(ranges) = get.recv() {
+                if host::dyn_blocks() {
+                    release_dynamic_all(&ranges);
+                } else {
+                    for &(heap, first, n) in &ranges {
+                        release_dynamic(heap, first, n);
+                    }
+                }
+                SLOTS_HANDED.fetch_sub(1, SeqCst);
+            }
+        });
+        match made {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread for lists' dynamic slots: they go back on the submitting thread (VICTORY_SLOTS_BESIDE)");
+                None
+            }
+        }
+    });
+    let Some(queue) = queue.as_ref() else {
+        return Err(ranges);
+    };
+    // (Counted before it is handed: the thread counts it off after.)
+    SLOTS_HANDED.fetch_add(1, SeqCst);
+    match queue.try_send(ranges) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(back) | TrySendError::Disconnected(back)) => {
+            SLOTS_HANDED.fetch_sub(1, SeqCst);
+            Err(back)
+        }
+    }
+}
+
+/// Waits until `victory-slots` has given back every range handed to it
+/// ([`release_dynamic_soon`]); at once where none is (always so with
+/// [`slots_beside`] off). The caller holds no lock of the heaps'.
+#[cfg(windows)]
+fn slots_settled() {
+    while SLOTS_HANDED.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        std::thread::yield_now();
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -946,6 +1044,9 @@ pub(crate) fn constant_slot(
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
+        // (`VICTORY_SLOTS_BESIDE`: what lists handed to `victory-slots` goes
+        // back first, while this heap is still found by its address.)
+        slots_settled();
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
