@@ -531,7 +531,7 @@ All off; not measured yet.
 
 | Switch | Default | A/B | Source | What it does |
 |---|---|---|---|---|
-| `VICTORY_HEAP_HOOKS` (`_STRICT`) | off | no (load) | upstream 2840358105 | the title's stores into its view heap hooked: the heaps' round reads the slots written, not the opened blocks |
+| `VICTORY_HEAP_HOOKS` (`_STRICT`) | **removed** (`4275911`) | no (load) | upstream 2840358105 | the title's stores into its view heap hooked: launch A/B -0.8 fps (-1.4 to -0.1), and its generated site tables failed the asset policy |
 | `VICTORY_SETTLE_UNLOCKED` | off | yes | 101Leafy 3a943dad3d | `settle_now` waits for what was in the line, without the submission lock |
 | `VICTORY_LAND_WAIT_SPIN` (`_US`, 500) | off | yes | upstream `land.rs` | the landing pools' caller spins before it sleeps |
 | `VICTORY_SHAPE_NUMBERS` | off | yes | HWRT 05054212 | placed views' shape numbers per thread |
@@ -541,6 +541,37 @@ All off; not measured yet.
 Already here under other names: `COPY_SCOPED`; `WAIT_SPIN`'s half for `crate::shadow` (`VICTORY_WIDE_WAIT_SPIN`);
 HWRT's `SHAPES_SEEN` (`VICTORY_SHAPES_LOCAL`) and `mirror_range`; `FRONTS_LEAN` (how `LIST_FRONTS` joins here).
 
+
+## 21. Part 5, the repo watch of 1 Dec, and what chains 15-21 measured (2026-12-01)
+
+In-run results are ms of frame (switch on minus off, against the scene's load); launch results are fps.
+
+| Switch | Default | A/B | Source | Result here |
+|---|---|---|---|---|
+| `VICTORY_SUBMIT_SPLIT` (with `SEND_THREAD`) | off | yes | upstream | -2.07 +- 0.68 (chain 15) |
+| `VICTORY_LIST_FRONTS` | off | yes | VIctory-lap, another fork | -1.10 +- 0.60 |
+| `VICTORY_ASK_HIGHEST` | off | yes | part 3 #23 | -0.71 +- 0.59 |
+| `VICTORY_SHAPE_NUMBERS` | off | yes | HWRT | -0.59 +- 0.70 |
+| `VICTORY_ASK_FIRST` | off | yes | part 3 #23 | -0.54 +- 0.63 |
+| `VICTORY_REFUSED_KEEP` | off | yes | part 3 #16 | -0.35 +- 0.63 |
+| `VICTORY_ONE_WALK` | off | yes | part 4 #5 | -0.89 +- 0.61 alone, +0.69 +- 0.58 with the six above |
+| `VICTORY_SEND_THREAD` | off | yes | upstream | -0.28 +- 0.55 with the six above |
+| `VICTORY_TEXTURE_START_HOT` | on | yes | upstream PR #4509 | +0.83 +- 0.57 on: to turn off |
+| `VICTORY_LIST_BLOCKS`, `CLAMP_NO_UAV`, `TEXTURE_ASK_SCRATCH`, `DEAD_COPIES`, `KEEP_BY_LIST`, `TAKE_LEAN`, `LAND_WAIT_SPIN`, `COPY_RUNS_WIDE`, `PRELUDE_OFF_LINE` | off | yes | parts 3-4 | +2.77, +1.61, +1.11, +0.94, +0.91, +0.53, +0.50, +0.49, +0.14: stay off |
+| `VICTORY_SEND_TAKE_BESIDE`, `SETTLE_UNLOCKED`, `OFF_LINE`, `PRESENT_OFF_LINE`, `RELAY_EACH`, `TABLED_BITS` | off | yes | parts 3-5 | within noise: stay off |
+| `VICTORY_GUARD_REST=500`, `HASH_WIDE`, `LOCK_SPREAD`, `JOIN_PARTS=4`, `SUBMIT_FRAMES=3`, `TITLE_HIGHEST=-1` | as before | launch | parts 4-5, victory-rx580 | -1.2, -0.1, -0.4, -1.4, -0.2, -1.2 fps, none clear: as before |
+| `VICTORY_CBV_IN_PLACE` (+ `DYNAMIC_SLOTS=262144`) | off | launch | this tree | -0.3 fps: off |
+| `VICTORY_FILL_TITLE` | off | yes | vilaris, another fork, victory-rx580 | -0.13 +- 0.58: a picture check (bodies) |
+| `VICTORY_HEAP_ASK_LINES`, `TAKE_BLOCKS` | off | yes | upstream #4653; another fork | +0.06 +- 0.64, -0.39 +- 0.67 (chain 21): the first stays off, the second again on the launcher candidate |
+| `VICTORY_SLOTS_BESIDE`, `FULL_REFUSE_EARLY` | off | yes | naixue2233; upstream #3832 | -0.71 +- 0.70, +0.31 +- 0.66 (CPU +12 ms): the first again on the candidate, the second stays off |
+| `VICTORY_PAGE_MAP_ASIDE` | off | yes | Biskwit | +0.23 +- 0.57, refreshes +0.38 +- 0.33: stays off |
+| `VICTORY_DIGEST_AES`, `QUEUE_HIGH`, `WAIT_RESIDENT=textures` | off | launch | Another fork; upstream #4655, 275044b | -0.2 (-1.9 to 1.5), +0.2 (-1.5 to 1.9), +0.5 (-0.2 to 1.3) fps: the first two stay off, `textures` goes in the launcher candidate |
+| Chain 15's six winners with `SEND_THREAD` together | off | launch | as above | -0.3 fps (-2.7 to 2.1) with preparing -2.7 ms (-3.0 to -2.4): again with more pairs (chain 22) |
+
+The new counters of chain 21: the lists' resets take 7.8-8.4 ms a frame, but only 0.2 ms of it (10 resets) runs off
+`victory-reaper`, and about 220 of the title's resets a frame find the list pristine. Plan item T5 (resets off the
+recording threads) has nothing left to take. About 1,150 tables a frame reach past the host heap's end, spread
+over the title's slots from 393k to 1.2M.
 
 ## Not done, or partial
 

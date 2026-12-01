@@ -8,6 +8,45 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## 1 Dec, later: part 5, constant buffers in place, the repo watch's ten ports, heap hooks removed (2026-12-01)
+
+Ported, built and tested on this PC (RTX 5070, Ryzen 7 7700, Windows 10 19044); measured with in-run A/Bs
+(`VICTORY_AB=23,...`, 900 s) or launch A/Bs (`scripts\ab.ps1`, 150 s, 2-3 pairs). Everything new is off unless the
+table says so. Results that are not in yet say "measuring".
+
+| Commit | Change | Default | Measured here | Source |
+|---|---|---|---|---|
+| `d9ee296f` | Device method 0x218's precompiled compute pipelines made from the title's containers, where the call failed before | on | smoke clean | part 5 |
+| `8c36a9b2` | `VICTORY_LOCK_SPREAD`: descriptor heap slot locks spread by hash | off | launch -0.4 fps (-4.8 to 4.1) | part 5 |
+| `e5eaaa67` | `VICTORY_RELAY_EACH`: the title told as soon as the work ahead of its signal lands | off | in-run +0.09 +- 0.65 ms | part 5 |
+| `7a3ab144` | `VICTORY_TABLED_BITS`: a table's texture slot read without the queue's lock when not queued | off | in-run +0.34 +- 0.69 ms | part 5 |
+| `988c501b`, `e659def7`, `3fbe2c9e`, `49d85641` | `VICTORY_CBV_IN_PLACE`: tables holding a constant buffer view kept in place, the constants read as raw bytes through the view heap (the shader cache keys on it) | off | -0.3 fps with `DYNAMIC_SLOTS=262144` (fresh tables 69 % -> 37 % of those bound; preparing +1.9 ms; a few dropped draws) | this tree, docs/bindless-cbv.md |
+| `d9412816` | Tables past the host heap's end counted by title slot; `DYNAMIC_SLOTS` down to 2^16 with `CBV_IN_PLACE` | diagnostics | - | this tree |
+| `8e5abac6` | `AddressHash`'s wide form ends with a round of the slice's length (its spread test: 897 of 1,024 buckets before) | with `HASH_WIDE` | `HASH_WIDE` launch -0.1 fps (-2.7 to 2.4) | this tree |
+| `49bb46a8` | `VICTORY_FILL_TITLE` switchable in-run | off | in-run -0.13 +- 0.58 ms; the bodies near people to look at | victory-rx580 `rx580/NOTES.md` |
+| `24d4d1b9` | `VICTORY_TITLE_HIGHEST=<-2..2>`: the title's "highest" threads given another priority | unset | launch -1.2 fps (-4.7 to 2.4) at -1 | victory-rx580 `bfe525a7f` |
+| `4275911e` | `VICTORY_HEAP_HOOKS` removed (revert of `5018b9f0`): launch -0.8 fps (-1.4 to -0.1), and its generated site tables failed the asset policy | removed | - | - |
+| `c6aaa24f` | The frame account says how many list resets ran off `victory-reaper`, their time, and the title's Resets that found the list pristine | diagnostics | - | plan T5 |
+| `203ce1fb` | `VICTORY_HEAP_ASK_LINES`: the heaps' round asks the write watch only about the lines its bits do not know | off | in-run +0.06 +- 0.64 ms, CPU +6.6 ms: stays off | upstream PR #4653 (fe909ee1, 101Leafy) |
+| `af715d7f` | `VICTORY_TAKE_BLOCKS`: a card copy that held a page sends only the 4 KiB blocks the title changed (direct path) | off | in-run -0.39 +- 0.67 ms; again on the launcher candidate (chain 22) | NotRexed |
+| `f630f843` | `VICTORY_SLOTS_BESIDE`: lists' dynamic table slots given back on a thread of their own; a heap waits for them before it goes | off | in-run -0.71 +- 0.70 ms; again on the launcher candidate (chain 22) | naixue2233 (xue) |
+| `8ab844df` | Placed copies hand their destination back to COMMON after the copy; a same-buffer copy's source goes back to COMMON before the copy into it | on | checkpoint of merged main against `7ab85fa3`: +0.4 fps (-0.8 to 1.5), CPU -10 ms a frame, no warnings of its own | upstream PR #4589, another fork, TaynanGT, victory-rx580 45d0008ed |
+| `5d1554b4` | `VICTORY_WAIT_RESIDENT=textures`: plain buffers made resident without a wait, textures still waited for | off | launch +0.5 fps (-0.2 to 1.3); in the launcher candidate (chain 22) | upstream 275044b |
+| `8e36381b` | `VICTORY_FULL_REFUSE_EARLY`: on a full card, a placed texture slot with no host copy that cannot be admitted is refused before `VirtualQuery` | off | in-run +0.31 +- 0.66 ms, CPU +12 ms: stays off | upstream PR #3832 (the draw.rs half) |
+| `11710c9d` | `VICTORY_DIGEST_AES`: the texture digest in AES rounds where the processor has AES-NI (read once) | off | launch -0.2 fps (-1.9 to 1.5): stays off | Another fork |
+| `29d96b80` | `VICTORY_QUEUE_HIGH`: the direct queue at high priority and the process in the card's high scheduling class (read once) | off | launch +0.2 fps (-1.5 to 1.9): stays off | upstream PR #4655 |
+| `9c694752` | The pipeline library stamped with the adapter and driver (`host-pipelines.driver`); another driver's library is discarded (`VICTORY_LIBRARY_DRIVER_CHECK=0`: as before) | on | in the same checkpoint (+0.4 fps, -0.8 to 1.5) | Another fork |
+| `f4e84279`, `40462507`, `707f9052`, `d1f8e8a4` | `VICTORY_PAGE_MAP_ASIDE`: the title's page mapping batches mapped by a thread of ours, in order; submissions of every queue stand behind them (held, or in the line), the title's own mapping calls wait for batches over their pages (`VICTORY_PAGE_WAIT_ALL=1`: for all) | off | smoke clean (62 batches a 5 s, at most 1 on its way); in-run +0.23 +- 0.57 ms, refreshes +0.38 ms: stays off | Biskwit/VIctory-reloaded ba4528a, a305f3d, e4a238d, 8184782, 412ee35 (on there from 8b99a1f) |
+| `0cbc6f89` | Three clippy errors where clippy stops first | - | - | - |
+
+Tests: the precompiled index, the wide hash's spread, the highest priority's mapping, the page batches (numbering,
+waits by overlap, a batch over its own pool), the digest's one-bit collisions and avalanche, the 4 KiB take. The
+full victory-gpu suite passed 4 runs of 4 after `d1f8e8a4` (before it the aside tests held other tests'
+submissions: `resource::tests::buffer_data_reaches_the_host_texture` failed in 3 of 4).
+
+Not ported from the repo watch: upstream PR #4635's even present pace (smoothness, not mean fps; it meets the send
+thread's present). Still failing in CI: clippy's older lints in victory-gpu (dead code, manual `is_multiple_of`).
+
 ## Memory over a long run: dead host copies, the heap trim with mimalloc, the slope that levels off (2026-12-01)
 
 Logs of 15-minute runs: private memory rose about 3 GB in the first ten minutes, then levelled off. The idle sweep
