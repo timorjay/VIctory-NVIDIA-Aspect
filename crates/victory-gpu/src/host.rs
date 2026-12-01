@@ -4932,6 +4932,10 @@ impl RelayBack {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    // (Plan M4: the title's signals and bottom-of-pipe writes by shape, and
+    // their wait behind the landings.)
+    #[cfg(feature = "diagnostics")]
+    crate::told::line(frames);
     if !late() {
         return;
     }
@@ -6380,6 +6384,10 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        // (Plan M4: whether this landing wrote anything into title memory
+        // before the title is told; only the relay lands meanwhile.)
+        #[cfg(feature = "diagnostics")]
+        let back_from = COPY_BACK[1].load(Ordering::Relaxed);
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -6442,7 +6450,11 @@ impl Host {
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
-        for item in items {
+        #[cfg(feature = "diagnostics")]
+        let mut told = crate::told::Landing::new(COPY_BACK[1].load(Ordering::Relaxed) != back_from);
+        #[cfg(feature = "diagnostics")]
+        let last_run = items.iter().rposition(|l| matches!(l, Late::Run(_)));
+        for (_i, item) in items.into_iter().enumerate() {
             telling = match item {
                 Late::Run(flight) => {
                     last = flight.number;
@@ -6462,14 +6474,20 @@ impl Host {
                 }
                 Late::Write(at, what, bytes) => {
                     what.write(at as *mut u8, bytes);
+                    #[cfg(feature = "diagnostics")]
+                    told.write(landing.elapsed());
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
                     crate::fence::set(fence as crate::object::This, value);
+                    #[cfg(feature = "diagnostics")]
+                    told.signal(landing.elapsed(), last_run.is_some_and(|r| r > _i));
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
         }
+        #[cfg(feature = "diagnostics")]
+        told.done();
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
@@ -6866,6 +6884,10 @@ impl Host {
                 direct::waited();
             }
             LATE_STATS[11].fetch_add(flights as u64, Ordering::Relaxed);
+            // (Plan M4: the landing's start, once the card is waited for, and
+            // whether it writes anything into title memory.)
+            #[cfg(feature = "diagnostics")]
+            let (mut told_from, back_from) = (std::time::Instant::now(), COPY_BACK[1].load(Ordering::Relaxed));
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
@@ -6911,6 +6933,10 @@ impl Host {
                 }
                 submitting(3, flights);
                 let copying = std::time::Instant::now();
+                #[cfg(feature = "diagnostics")]
+                {
+                    told_from = copying;
+                }
                 let mut seen = std::collections::HashSet::new();
                 let mut back: Vec<Declared> = Vec::new();
                 for item in &items {
@@ -6939,7 +6965,11 @@ impl Host {
             // In the order given: what tells the title the card is done.
             let mut last = 0;
             let mut landed = Vec::new();
-            for item in items {
+            #[cfg(feature = "diagnostics")]
+            let mut told = crate::told::Landing::new(COPY_BACK[1].load(Ordering::Relaxed) != back_from);
+            #[cfg(feature = "diagnostics")]
+            let last_run = items.iter().rposition(|l| matches!(l, Late::Run(_)));
+            for (_i, item) in items.into_iter().enumerate() {
                 match item {
                     Late::Run(flight) => {
                         last = flight.number;
@@ -6951,10 +6981,20 @@ impl Host {
                         }
                         landed.push((flight.lists, flight.order));
                     }
-                    Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Write(at, what, bytes) => {
+                        what.write(at as *mut u8, bytes);
+                        #[cfg(feature = "diagnostics")]
+                        told.write(told_from.elapsed());
+                    }
+                    Late::Signal(fence, value) => {
+                        crate::fence::set(fence as crate::object::This, value);
+                        #[cfg(feature = "diagnostics")]
+                        told.signal(told_from.elapsed(), last_run.is_some_and(|r| r > _i));
+                    }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            told.done();
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
                 bury(last);

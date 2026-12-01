@@ -814,18 +814,29 @@ extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token:
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they return, so it signals at once.
+/// (What the settings hold is not decoded: logged by shape in diagnostics
+/// builds, `crate::told`, plan item M4.)
 extern "system" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
-    _bottom: *const u8,
-    _top: *const u8,
+    bottom: *const u8,
+    top: *const u8,
 ) -> HRESULT {
-    signal(this, fence, value)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::told::signal_called(Some((bottom as usize, top as usize)));
+    let _ = (bottom, top);
+    signal_now(this, fence, value)
 }
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::told::signal_called(None);
+    signal_now(this, fence, value)
+}
+/// The title's [`signal`] and [`signal2_x`].
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }

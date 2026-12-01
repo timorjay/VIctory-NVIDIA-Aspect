@@ -155,6 +155,9 @@ mod watch;
 mod wc;
 #[cfg(windows)]
 mod texback;
+// Fence signals and bottom-of-pipe writes by what they carry, and their wait behind the landing (plan item M4).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+mod told;
 
 #[cfg(windows)]
 pub use host::on_failure;
