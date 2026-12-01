@@ -602,6 +602,14 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
+        // (`VICTORY_SLOTS_BESIDE`: handed to a thread of their own; given
+        // back below, as before, where it cannot take them.)
+        if crate::descriptor::slots_beside() && !self.dynamic.is_empty() {
+            let ranges = std::mem::take(&mut self.dynamic);
+            if let Err(back) = crate::descriptor::release_dynamic_soon(ranges) {
+                self.dynamic = back;
+            }
+        }
         // (`VICTORY_DYN_BLOCKS`: under one take of each heap's lock.)
         if crate::descriptor::host::dyn_blocks() {
             crate::descriptor::release_dynamic_all(&self.dynamic);
