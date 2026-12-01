@@ -19,6 +19,40 @@ use crate::wc::Read;
 /// title memory (so is what is struck from the book).
 const PAGE: usize = 4096;
 
+/// Diagnostics (plan item M5, `VICTORY_CACHED_READS`): the steps of `runs`
+/// that read title memory on the CPU where big declared ranges of cached
+/// GPU-noncoherent memory came back lately (`crate::wc::class`), counted
+/// as [`Host::wc_reads`] counts those that land on what is left on the
+/// card. Nothing waits and nothing is fetched. Refreshes of other copies
+/// are not looked at: what came back is in title memory, and the book does
+/// not say which copy it came from.
+#[cfg(feature = "diagnostics")]
+pub(super) fn cached_reads(runs: &[&HostList]) {
+    if !crate::wc::class::reads_counted() {
+        return;
+    }
+    let Some(flat) = crate::wc::class::back_flat() else {
+        return;
+    };
+    for list in runs {
+        let deferred = list.deferred();
+        for (i, step) in deferred.copies.iter().enumerate() {
+            let (read, from, to) = match step {
+                &Step::Copy(_, src, len) => (Read::Copy, src, src + len),
+                &Step::Fill(_, src, len, _) if !deferred.direct.kept(i) => (Read::Fill, src, src + len),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    (Read::Texture, at, at + len)
+                }
+                Step::Placed(p) if p.source_on_cpu() => (Read::Placed, p.src, p.src + p.len),
+                &Step::Host(_, (from, to)) if from < to => (Read::Host, from, to),
+                _ => continue,
+            };
+            crate::wc::class::seen_in(&flat, read, from, to);
+        }
+    }
+}
+
 impl Host {
     /// Before the steps of `runs` are done, with the submission lock held
     /// (`submitted` its value): the reads among them that land on what is

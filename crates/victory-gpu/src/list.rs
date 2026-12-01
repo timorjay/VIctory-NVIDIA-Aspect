@@ -2559,13 +2559,21 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+/// (`flush` is not decoded: counted by shape in diagnostics builds,
+/// `crate::told`, plan item M4.)
+extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, flags: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::told::write_called(32, flush, flags);
+    let _ = (flush, flags);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
-extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::told::write_called(64, flush, flags);
+    let _ = flush;
     let what = match flags {
         GPU_TIMESTAMP => Written::GpuTimestamp,
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
