@@ -119,10 +119,9 @@ $settings = @{
     # A card copy that held a page sends only the 4 KiB blocks the title changed (another fork): in-run
     # -0.39 +- 0.67 and -0.67 +- 0.69 ms of frame, preparing -2.0 ms (1 Dec).
     VICTORY_TAKE_BLOCKS = '1'
-    # A queue's held parts that are free together prepared as one host submission: one asking of the write watch and
-    # one refresh for them (plan item M3, victory-gpu queue/together.rs). About 17 parts a frame joined, no stale
-    # copies (VICTORY_REFRESH_CHECK=1); in-run -0.41 +- 0.46 and -0.42 +- 0.69 ms of frame, preparing -2.1 ms (1 Dec).
-    VICTORY_JOIN_HELD = '1'
+    # Not VICTORY_JOIN_HELD (plan item M3, -0.4 ms of frame in-run): with it, draws were dropped for want of
+    # dynamic descriptor slots, thousands at loading and 17-28 a frame in play (1 Dec, counted on the tables line),
+    # also with its wait while slots are short. Off until that is fixed.
 }
 # Ray tracing mostly off. The structure builder cannot run on NVIDIA (its 64-lane programs are refused; upstream
 # Marvisak/VIctory pull request 2311), so every ray misses, and the passes that turn misses into light made rooms go
