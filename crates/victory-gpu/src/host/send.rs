@@ -765,12 +765,35 @@ pub(crate) fn sends_copied() {
     engine::wait();
 }
 
+/// Whether the drawing queue's wait for the copy engine's copies of a
+/// submission's sends ([`dma`]) is left out when the copies are known done
+/// already (`VICTORY_SEND_WAIT_SKIP=1`; off by default; with `VICTORY_AB`
+/// naming it, on and off while the title runs).
+///
+/// Every submission whose sends the copy engine copies (27.7 a frame at the
+/// test spot, 1 Dec) put a `Wait` for the engine's fence on the drawing
+/// queue. On Windows 10 without hardware scheduling a wait between queues is
+/// the system scheduler's: the drawing queue's later work goes to the card
+/// once the scheduler has looked at the fence. Where the fence is passed
+/// already when the wait would be put on the queue (the copies are small and
+/// go to the engine while the submission is still being prepared), the wait
+/// orders nothing: the copies are done, and work put on any queue after a
+/// fence was seen passed runs after what the fence stood behind, as for a
+/// copy waited for on the CPU. Then no wait is put on the queue. A fence not
+/// passed yet is waited for on the card, as before.
+///
+/// Counted on [`log`]'s line: waits put on the queue, and those left out.
+pub(super) fn wait_skip() -> bool {
+    crate::asked!("VICTORY_SEND_WAIT_SKIP")
+}
+
 /// Since the last line of [`log`]: bytes and runs copied by the copy
 /// engine, its submissions, waits for it before a CPU side was written and
 /// their microseconds, submissions whose runs the CPU copied because the
 /// engine could not.
-/// (And masked pages sent, [`crate::masked`].)
-static DMA: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// (And masked pages sent, [`crate::masked`]; then the drawing queue's waits
+/// for the engine put on it, and those left out, [`wait_skip`].)
+static DMA: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 /// The frame-rate line of [`dma`], [`one_pass`] and the streamed copy, if
 /// one of them is on.
@@ -797,7 +820,8 @@ pub(super) fn log(frames: f64) {
         "sends by the copy engine per frame (VICTORY_SEND_DMA is {}): {:.1} MB in {:.0} runs, {:.1} submissions, {:.1} waits \
          before a CPU side was written, {:.3} ms, {:.1} submissions copied by the CPU instead; VICTORY_SEND_ONE_PASS is {}, \
          VICTORY_STREAM_COPY is {}; the title's words under flights' writes by mask (VICTORY_UNDER_MASKS is {}): {:.0} masks \
-         of 4 KiB made with {:.0} words, {:.0} sent",
+         of 4 KiB made with {:.0} words, {:.0} sent; the drawing queue's waits for the engine: {:.1} put on it, {:.1} left \
+         out as the copies were done (VICTORY_SEND_WAIT_SKIP is {})",
         if dma() { "on" } else { "off" },
         d[0] / (1 << 20) as f64,
         d[1],
@@ -811,6 +835,9 @@ pub(super) fn log(frames: f64) {
         m[0],
         m[1],
         d[6],
+        d[7],
+        d[8],
+        if wait_skip() { "on" } else { "off" },
     );
 }
 
@@ -1005,7 +1032,8 @@ mod engine {
         DMA[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
-    /// Has `queue` wait for the fence to reach `value`.
+    /// Has `queue` wait for the fence to reach `value`; with [`wait_skip`],
+    /// nothing if it has already.
     ///
     /// # Safety
     /// `queue` is the host's drawing queue, and `sender::drain` was called
@@ -1014,6 +1042,25 @@ mod engine {
         let Some(fence) = FENCE.get() else {
             return Err(windows::core::Error::empty());
         };
+        if wait_skip() {
+            let done = if DONE.load(Ordering::Acquire) >= value {
+                true
+            } else {
+                // SAFETY: our fence.
+                let now = unsafe { fence.0.GetCompletedValue() };
+                // (`u64::MAX`: the device is gone. Not kept as reached; the
+                // wait is left out all the same, as it would not help.)
+                if now != u64::MAX {
+                    DONE.fetch_max(now, Ordering::AcqRel);
+                }
+                now >= value
+            };
+            if done {
+                DMA[8].fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        DMA[7].fetch_add(1, Ordering::Relaxed);
         // SAFETY: the caller's; our fence.
         unsafe { queue.Wait(&fence.0, value) }
     }
