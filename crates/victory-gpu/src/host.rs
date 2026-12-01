@@ -4588,6 +4588,13 @@ fn late_helper() {
 /// [`late_helper`]'s thread was made.
 static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether [`late_helper`]'s thread is there to look at what queues hold
+/// when [`release_beside`] asks it to (`crate::queue`'s page mappings made
+/// aside, which need someone to run what queues held behind a batch).
+pub(crate) fn late_helper_up() -> bool {
+    LATE_HELPER_UP.load(Ordering::Acquire)
+}
+
 /// Has [`late_helper`]'s thread look at what queues hold
 /// (`crate::queue::release_held`), as it does when flights were settled:
 /// whether there is that thread (`VICTORY_RELEASE_BESIDE`).
