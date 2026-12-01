@@ -469,10 +469,10 @@ object), pipeline refusals 14 -> 9 (P5's emitters).
 
 | # | Item | Why now |
 |---|---|---|
-| 1 | The batch, A1, the touched-copies list (`VICTORY_CARD_TOUCHED_LIST`, `bdfc82b`), #3, P12 measured | built |
-| 2 | M3: one write-watch asking for consecutive submissions | 6.6 % of the wall thread |
-| 3 | The heap mirror's round off the submission's path (`SyncedHeaps` wait) | 4.8 % |
-| 4 | `Spread::finish` balance: which callers' last job runs long | 5.7 % |
+| 1 | Constant-buffer tables kept in place (`VICTORY_CBV_IN_PLACE`). Fresh tables fell from 69 % of those bound to 37 % with `DYNAMIC_SLOTS=262144` (no refusals, captures alike), but the launch A/B came out -0.3 fps (preparing +1.9 ms, CPU +16 ms), with a few dropped draws and constants read as zeros where a view had no raw twin. Making fewer tables does not move this frame | measured, off |
+| 2 | Chain 15's winners: held on together in-run, `SEND_THREAD` -0.28 +- 0.55 and `ONE_WALK` +0.69 +- 0.58 ms (off); `TEXTURE_START_HOT` +0.83 +- 0.57 (off). The bundle (`LIST_FRONTS`, `ASK_FIRST`, `ASK_HIGHEST`, `SHAPE_NUMBERS`, `REFUSED_KEEP`, `SUBMIT_SPLIT` with `SEND_THREAD`) against the defaults in a launch A/B | queued (chain 21) |
+| 3 | `FILL_TITLE=1` (12.1 #1): in-run -0.13 +- 0.58 ms, no speed either way; its worth is the picture (bodies near people without `-Quality`), looked at in the player's session (#14) | measured; picture to check |
+| 4 | `TITLE_HIGHEST=-1` (12.1 #2): launch A/B -1.2 fps (-4.7 to 2.4), no gain on 8 cores | measured, off |
 | 5 | mimalloc as the runtime's heap (`1a60ceb`, taken on the user's word) | 4.0 % |
 | 6 | Video memory: what fills 12 GB; P14 (room follows what targets take); pipeline library pruning | low-detail models, refusals, device-loss risk |
 | 7 | Black transparency (glasses, smoke, rain); glossy indoors (P8/P13); blinker lamps; hair; flicker; ghosting | picture, with the research agents' findings |
@@ -507,12 +507,12 @@ frame still refused, the picture washed white with white blocks, +1.0 fps n.s.
 | 2 | Chain 15's in-run winners held on together (`SUBMIT_SPLIT` with `SEND_THREAD`, `LIST_FRONTS`, `ASK_HIGHEST`, `SHAPE_NUMBERS`, `ASK_FIRST`, `REFUSED_KEEP`), `SEND_THREAD` and `ONE_WALK` toggled; `TEXTURE_START_HOT` alone (it was the seventh switch of its run). Then the winners on in the launcher and a checkpoint launch A/B of the bundle | queued (chain 17) |
 | 3 | `FILL_TITLE=1` (victory-rx580, 12.1 #1): small fills the title wrote itself stop waiting for flights (30 ms of a 130 ms frame in this repository's own note; vilaris and another fork turn it on). Made switchable in-run, then an in-run A/B; the bodies near people looked at in the player's session (#14), and whether `-Quality`'s relay and card-step changes are still needed | to do |
 | 4 | `TITLE_HIGHEST` (victory-rx580, 12.1 #2): the title's job threads at "highest" priority lowered (`-1`, `0`) beside `title_priority` in `kernel.rs`; one A/B of each, frame time and stutter | to do |
-| 4b | The repo watch of 1 Dec (12.3), ported off by default by three workers: `PAGE_MAP_ASIDE` (Biskwit, moving 21.9 -> 25.1 fps there), `HEAP_ASK_LINES` (upstream #4653, the heap mirror's asking), `TAKE_BLOCKS` (another fork, -1.69 ms there), `SLOTS_BESIDE` (naixue2233, dynamic slots given back on a thread of their own), `WAIT_RESIDENT=textures` (upstream 275044b), `FULL_REFUSE_EARLY` (upstream #3832), `DIGEST_AES` (another fork), `QUEUE_HIGH` (upstream #4655); then in-run A/Bs two a run | branch (workers) |
+| 4b | The repo watch of 1 Dec (12.3), ported off by default by three workers and merged (`72ca75b`; the aside tests no longer hold other tests' submissions, `d1f8e8a`): `PAGE_MAP_ASIDE` (Biskwit, moving 21.9 -> 25.1 fps there), `HEAP_ASK_LINES` (upstream #4653, the heap mirror's asking), `TAKE_BLOCKS` (another fork, -1.69 ms there), `SLOTS_BESIDE` (naixue2233, dynamic slots given back on a thread of their own), `WAIT_RESIDENT=textures` (upstream 275044b), `FULL_REFUSE_EARLY` (upstream #3832), `DIGEST_AES` (another fork), `QUEUE_HIGH` (upstream #4655); then in-run A/Bs two a run | queued (chain 21) |
 | 5 | The submitting thread's helper join: 17 % of it waits in `refresh_front` (host.rs `wide_each`) for the copies' helpers (`ONE_JOIN` measured +1.09 ms, so not by handing over) | to do |
 | 6 | Wall items: the heap mirror's `SyncedHeaps` wait (4.8 %; `HEAP_HOOKS` was slower, `SUBMIT_SPLIT` aims at it), `safe_copy`, M2 | to do |
 | 7 | `DRAW_MAP` (victory-rx580, 12.1 #5): one frame's draws and dispatches written out, for the recording threads' work below | to do |
 | 8 | D1, D3, T5 (resets off the recording threads), T4, T6, M4-M6, D2 (one view cache across frames and threads), D4; A4 (`PLACED_CACHE` misses, `PLACED_SHARDS`), A5 | to do |
-| 9 | Bindless beyond constant buffers (D5: shaders read one persistent heap), if #1 pays | to do |
+| 9 | Bindless beyond constant buffers (D5: shaders read one persistent heap): #1 did not pay, so its premise is gone | parked |
 | 10 | Hitches: the pipeline book in play, then `victory warm`; the 10 s pipeline wait | to do |
 | 11 | VRAM: `ROOM_REAL`/`ROOM_BY_BLOCKS` in a heavy scene; `SMALL_WHEN_FULL`; repo-watch items XMem one view per page (Marvisak #2425), VIctory-Lite merge stripes | to do |
 | 12 | Memory: the placed-texture records never freed (2-5 MB/min); write-combined buffers committed but barely used (`DEAD_COPIES` measured +0.94 ms: off) | to do |
@@ -598,3 +598,4 @@ code).
 | 2026-12-01 | Chain 16: the part 5 merge and `CBV_IN_PLACE` pushed (`8e5abac`; precompiled pipelines on, smoke clean). Launch A/Bs: `HEAP_HOOKS` slower (-0.8 fps), `GUARD_REST=500`, `HASH_WIDE`, `LOCK_SPREAD`, `JOIN_PARTS` 4, `SUBMIT_FRAMES` 3 no difference; `RELAY_EACH`, `TABLED_BITS` noise in-run. `CBV_IN_PLACE` +0.7 fps n.s.: the CBV tables now fall past the in-place end (13,400 a frame); trying fewer dynamic slots |
 | 2026-12-01 | Section 12 rearranged (speed first, then the player's session, then the rest). Two docs triaged: victory-rx580 (12.1: `FILL_TITLE=1`, `TITLE_HIGHEST`, `DRAW_MAP`, the copy-destination barrier) and the PlayStation prompts brief (12.2) |
 | 2026-12-01 | `HEAP_HOOKS` removed (the player's choice over a policy exception). The repo watch of 00:04-06:04 triaged (12.3): ten items given to three workers in worktrees, off by default |
+| 2026-12-01 | Chain 19: `CBV_IN_PLACE` with 262,144 dynamic slots -0.3 fps (off); `ONE_WALK`, `TEXTURE_START_HOT`, `TITLE_HIGHEST=-1` off; `FILL_TITLE` no speed change (a picture check). The three workers' branches merged and built; tests pass after `d1f8e8a`; clippy's older victory-gpu lints still fail CI |
