@@ -76,6 +76,7 @@ pub(super) struct Work {
     pub(super) syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
     pub(super) barriers: Vec<D3D12_RESOURCE_BARRIER>,
     /// The textures `barriers` names, alive until it is recorded.
+    #[allow(dead_code)] // held, not read
     pub(super) keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
 

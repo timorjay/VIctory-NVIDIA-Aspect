@@ -4488,6 +4488,7 @@ static SMALL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::At
 const COMMITTED: u64 = 64 << 10;
 
 /// [`SMALL`]: count, bytes copied.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn small_copies() -> [u64; 2] {
     SMALL.each_ref().map(|c| c.load(Ordering::Relaxed))
 }

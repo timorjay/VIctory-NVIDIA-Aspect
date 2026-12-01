@@ -10342,6 +10342,7 @@ enum Touch {
     /// The copy is given to shaders.
     Write(usize),
     /// Title memory is written.
+    #[cfg_attr(not(test), allow(dead_code))]
     Title,
     Nothing,
     /// Another part of the submission begins.
@@ -12471,13 +12472,9 @@ impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
     /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_over(texture, state, None, frame)
-    }
-
-    /// LOCAL (port of fxceless): [`Self::present`], with a second
-    /// plane laid over `texture` if there is one (`crate::compose`): its
-    /// texture and its state, which it is left in.
+    /// LOCAL (port of fxceless): with a second plane laid over
+    /// `texture` if there is one (`crate::compose`): its texture and its
+    /// state, which it is left in.
     pub(crate) fn present_over(
         &self,
         texture: &ID3D12Resource,
