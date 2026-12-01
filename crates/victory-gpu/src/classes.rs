@@ -129,7 +129,7 @@ impl Ranges {
 }
 
 #[cfg(feature = "diagnostics")]
-pub(crate) use counted::{Count, add, add_at, asked, forget, line, of};
+pub(crate) use counted::{CLASSES, Count, add, add_at, asked, forget, line, name, of};
 
 #[cfg(feature = "diagnostics")]
 mod counted {
@@ -140,11 +140,17 @@ mod counted {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// How many classes there are.
-    const CLASSES: usize = 7;
+    pub(crate) const CLASSES: usize = 7;
 
     /// The classes' names in the frame line, by [`Class`] as `usize`.
     const NAMES: [&str; CLASSES] =
         ["unknown", "CPU-only", "cached non-coherent", "coherent", "write-combined", "uncached", "GPU read-only"];
+
+    /// The name of the class `class as usize` is `i` of, for other frame
+    /// lines (`crate::flushes`).
+    pub(crate) fn name(i: usize) -> &'static str {
+        NAMES.get(i).copied().unwrap_or("?")
+    }
 
     /// The title's memory by class.
     static RANGES: RwLock<Ranges> = RwLock::new(Ranges::new());

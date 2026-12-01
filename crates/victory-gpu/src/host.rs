@@ -9817,6 +9817,7 @@ fn split_line(frames: f64) {
     crate::watch::hot_log(frames);
     crate::watch::fault_line(frames);
     crate::classes::line(frames);
+    crate::flushes::line(frames);
     crate::watch::reservation_line(frames);
     crate::watch::refused_line(frames);
     crate::shadow::lookup_line(frames);

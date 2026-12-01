@@ -4523,7 +4523,20 @@ thread_local! {
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
+///
+/// Diagnostics: with `VICTORY_FLUSH_VERIFY` what it found is compared with
+/// the title's write-backs since (`crate::flushes`, plan item M2).
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    let written = guard_blocks(start, end);
+    #[cfg(feature = "diagnostics")]
+    if let Some(written) = &written {
+        crate::flushes::asked(start / BLOCK, end.div_ceil(BLOCK), written);
+    }
+    written
+}
+
+/// [`guard`].
+fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the

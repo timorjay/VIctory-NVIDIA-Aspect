@@ -58,6 +58,9 @@ mod census;
 // Title memory by the class its protection asked for; the guards' work per class (plan item M2).
 #[cfg(all(windows, any(test, feature = "diagnostics")))]
 mod classes;
+// The title's write-back loops as the loader records them, against the guards (plan item M2).
+#[cfg(windows)]
+mod flushes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -243,7 +246,9 @@ pub use extents::{
     structures_walked,
 };
 #[cfg(windows)]
-pub use wc::{title_memory_class, title_memory_gpu_read_only, title_memory_protected, title_memory_unprotected};
+pub use flushes::{Drain as FlushDrain, use_records as use_flush_records};
+#[cfg(windows)]
+pub use wc::{title_memory_class,title_memory_gpu_read_only, title_memory_protected, title_memory_unprotected};
 #[cfg(windows)]
 pub use inplace::{PoolCommit, title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view, uma_pool, uma_pool_reserved_slab};
 #[cfg(windows)]
