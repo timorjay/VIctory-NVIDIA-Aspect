@@ -564,6 +564,7 @@ pub(crate) fn beside_line(frames: f64) {
         n[2] / 1e3,
     );
     together::line(frames);
+    crate::host::held_slots_line(frames);
 }
 
 /// Before a submission of ours that is waited for, or a wait for flights by

@@ -208,6 +208,12 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// The dynamic descriptor slots its tables hold until it is let go
+    /// (none for a part of a cut list but its last, which has the state).
+    pub(crate) fn dynamic_slots(&self) -> u64 {
+        self._state.dynamic_slots()
+    }
 }
 
 /// A host list that has run and waits to be used again, the bytes of

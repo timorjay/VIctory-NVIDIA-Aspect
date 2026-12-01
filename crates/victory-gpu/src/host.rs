@@ -3731,6 +3731,13 @@ struct Flight {
     fence: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
+    /// Where each part after the first begins in `order`, if several were
+    /// prepared together ([`Host::execute_parts`]): each is one entry of
+    /// [`Line::landed`] once it lands ([`held::Landed::of`]).
+    parts: Vec<usize>,
+    /// The dynamic descriptor slots its lists' tables hold ([`held::slots_of`]:
+    /// with diagnostics or `VICTORY_JOIN_HELD`, else 0).
+    slots: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
@@ -3770,8 +3777,9 @@ struct Line {
     poke: bool,
     /// Host lists of settled flights, reset and given back outside the
     /// submission lock ([`land`]: a settle may run under a caller's own
-    /// locks).
-    landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    /// locks): an entry a flight, or a part of one of several parts
+    /// ([`held::Landed::of`]), oldest first.
+    landed: Vec<held::Landed>,
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -4266,12 +4274,43 @@ fn joins_asked() -> (usize, usize) {
 /// joined parts need, or while a view heap is short of dynamic slots
 /// (`crate::descriptor::host::slots_short`): joined parts hold their tables'
 /// slots together, and at the title's loading bursts that dropped draws.
+/// Once landed, each part's lists wait out [`bury_lag`] as an entry of their
+/// own, as alone ([`held::Landed::of`]): a joined flight counted as one entry
+/// had made the lag up to eight times the lists, and their slots.
 pub(crate) fn join_held() -> Option<(usize, usize)> {
     if !crate::asked!("VICTORY_JOIN_HELD") || !late() || !refresh_front() || crate::descriptor::host::slots_short() {
         return None;
     }
     let (parts, lists) = joins_asked();
     Some((if parts > 1 { parts } else { 8 }, lists))
+}
+
+/// With [`join_held`]: whether a flight of `parts` parts leaves the largest
+/// view heap room as far as dynamic slots go ([`held::room`]).
+///
+/// It lands once its last part has run, and each of its parts' lists then
+/// waits out [`bury_lag`] as alone ([`held::Landed::of`]). What it holds
+/// longer than its parts sent alone are the lag's oldest entries: each part
+/// of it landing alone would have let one go (to be given back, with its
+/// tables' slots), and they go only when the last lands, at most `parts - 1`
+/// of them, for at most the card's time of the parts behind the first. Those
+/// next to go now stand for them: with their slots taken as gone already,
+/// at least the share of the heap below which it is short
+/// (`crate::descriptor::host::slots_short`) must stay free, else the part is
+/// not joined. (An estimate: what goes next by the time the flight lands
+/// depends on the flights in the air ahead of it, of the same frames' size.)
+/// The lag's entries count their slots with diagnostics or the switch
+/// ([`held::slots_of`]); with none counted, there is room.
+pub(crate) fn join_room(parts: usize) -> bool {
+    if parts <= 1 {
+        return true;
+    }
+    let delayed: u64 = {
+        let line = line();
+        let from = line.landed.len().saturating_sub(bury_lag() as usize);
+        line.landed[from..].iter().take(parts - 1).map(|l| l.slots).sum()
+    };
+    crate::descriptor::with_view_heap(|h| h.dynamic_free()).is_none_or(|(free, dynamic)| held::room(delayed, free, dynamic))
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
@@ -4513,6 +4552,13 @@ fn threads_line(frames: f64) {
     );
 }
 
+/// For the frame line (`crate::queue`'s `beside_line`): the dynamic slots
+/// lists sent ahead hold, in the air and landed ([`held::line`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn held_slots_line(frames: f64) {
+    held::line(frames);
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
@@ -4522,7 +4568,10 @@ pub(crate) fn settle_for_fence() {
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
+/// a queue does for the lists it ran (`crate::list::recycle`): all but the
+/// newest [`bury_lag`] entries of [`Line::landed`], a part of the title's
+/// submissions each, whether it went alone or with others
+/// ([`held::Landed::of`]).
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
@@ -4532,6 +4581,13 @@ fn land() {
     if landed.is_empty() {
         return;
     }
+    let landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = landed
+        .into_iter()
+        .map(|l| {
+            held::given(&l);
+            (l.lists, l.order)
+        })
+        .collect();
     // On the reaper thread ([`reaper`]): the lists have run; nothing else
     // holds them.
     let landed = match reaper() {
@@ -5073,6 +5129,8 @@ mod direct;
 mod fetch_runs;
 // The dot letters of the overlay and the numbers panel.
 mod font;
+// Landed lists waiting out the bury lag, and the dynamic slots lists sent ahead hold.
+mod held;
 pub(crate) mod indirects;
 mod lane;
 mod lazy;
@@ -6520,7 +6578,7 @@ impl Host {
                         own.landed();
                     }
                     crate::land::spent(crate::land::stat::RB_DONE, done_from);
-                    landed.push((flight.lists, flight.order));
+                    landed.extend(held::Landed::of(flight.lists, flight.order, &flight.parts, flight.slots));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -6813,6 +6871,8 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let (joined, slots) = (!parts.is_empty(), held::slots_of(&lists));
+        held::flying(joined, slots);
         let most = {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges);
@@ -6824,6 +6884,8 @@ impl Host {
                 fence: *target,
                 lists,
                 order,
+                parts: parts.to_vec(),
+                slots,
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
@@ -6873,6 +6935,8 @@ impl Host {
                 fence: *target,
                 lists: Vec::new(),
                 order: Vec::new(),
+                parts: Vec::new(),
+                slots: 0,
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
@@ -7033,7 +7097,7 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
-                        landed.push((flight.lists, flight.order));
+                        landed.extend(held::Landed::of(flight.lists, flight.order, &flight.parts, flight.slots));
                     }
                     Late::Write(at, what, bytes) => {
                         what.write(at as *mut u8, bytes);

@@ -2163,7 +2163,10 @@ fn slots_short_now() {
 /// that would hold more slots at once waits for them then
 /// (`VICTORY_JOIN_HELD`: a joined submission keeps every part's lists, and
 /// their tables' slots, until the last part lands; at the title's loading
-/// bursts that left draws without slots and dropped them).
+/// bursts that left draws without slots and dropped them, though most of
+/// those were held by the landed lists waiting out `VICTORY_BURY_LAG`, a
+/// joined flight counted as one entry until each part became one,
+/// `crate::host`'s `held::Landed::of`).
 pub(crate) fn slots_short() -> bool {
     let at = SHORT_AT.load(std::sync::atomic::Ordering::Relaxed);
     at != 0 && crate::host::coarse_ms().saturating_sub(at) < 1000
@@ -2639,6 +2642,12 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The dynamic slots free now, and how many the heap has (none in a
+    /// sampler heap).
+    pub(crate) fn dynamic_free(&self) -> (u32, u32) {
+        (self.free.load(std::sync::atomic::Ordering::Relaxed), self.dynamic)
     }
 
     /// The GPU address of the table of element strides by title slot (view
