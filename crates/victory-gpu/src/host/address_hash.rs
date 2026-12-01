@@ -47,7 +47,7 @@ pub(crate) fn narrow(mut state: u64, bytes: &[u8]) -> u64 {
 
 /// `bytes` taken eight a round (little-endian words), the remainder (one to
 /// seven bytes) in one more round with its length in the top byte, which
-/// its bytes never reach.
+/// its bytes never reach, and a last round of the slice's length.
 #[inline]
 pub(crate) fn wide_bytes(mut state: u64, bytes: &[u8]) -> u64 {
     let mut words = bytes.chunks_exact(8);
@@ -62,7 +62,11 @@ pub(crate) fn wide_bytes(mut state: u64, bytes: &[u8]) -> u64 {
         w[..rest.len()].copy_from_slice(rest);
         state = mix(state, u64::from_le_bytes(w) ^ ((rest.len() as u64) << 56));
     }
-    state
+    // One more round, of the length: a last word whose low bits are all
+    // alike (records 64 apart) left the low bits, a table's buckets, too
+    // little mixed (897 of 1,024 buckets for 4,096 keys, against some 1,005
+    // at random).
+    mix(state, bytes.len() as u64)
 }
 
 #[cfg(test)]
@@ -116,7 +120,7 @@ mod tests {
         }
         assert_eq!(narrow(0x1234_5678, &bytes), state);
         assert_eq!(narrow(42, &[]), 42);
-        assert_eq!(wide_bytes(42, &[]), 42);
+        assert_eq!(wide_bytes(42, &[]), mix(42, 0));
     }
 
     /// Whole words are a round each, in order: two words are not the same
@@ -128,7 +132,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&a.to_le_bytes());
         bytes.extend_from_slice(&b.to_le_bytes());
-        assert_eq!(wide_bytes(5, &bytes), mix(mix(5, a), b));
+        assert_eq!(wide_bytes(5, &bytes), mix(mix(mix(5, a), b), 16));
         let mut swapped = Vec::new();
         swapped.extend_from_slice(&b.to_le_bytes());
         swapped.extend_from_slice(&a.to_le_bytes());
