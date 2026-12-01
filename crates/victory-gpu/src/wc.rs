@@ -125,6 +125,9 @@ pub fn title_memory_protected(at: usize, len: usize, protect: u32, reserved: boo
     if at == 0 || len == 0 {
         return;
     }
+    // Its class, for the guards' counts by class (plan item M2).
+    #[cfg(feature = "diagnostics")]
+    crate::classes::asked(at, len, protect);
     let (from, to) = (at as u64, at.saturating_add(len) as u64);
     if reserved {
         let mut all = RESERVED.write().unwrap_or_else(|e| e.into_inner());
@@ -182,6 +185,8 @@ pub fn title_memory_unprotected(at: usize, len: usize) {
         CHANGES.fetch_add(1, Ordering::Release);
     }
     drop(regions);
+    #[cfg(feature = "diagnostics")]
+    crate::classes::forget(from, to);
     if ANY_GPU_READ_ONLY.load(Ordering::Relaxed) {
         // (A release of an allocation not in `RESERVED`: the part that
         // begins there, as for the regions.)
@@ -199,6 +204,21 @@ pub fn title_memory_unprotected(at: usize, len: usize) {
             true
         });
     }
+}
+
+/// The title split a placeholder and asked for `[at, at + len)` with the
+/// console protection `protect`: its class of memory, for the guards' counts
+/// by class (`crate::classes`, plan item M2; diagnostics builds). Nothing
+/// else changes: such parts stay out of [`REGIONS`] (see `XMemVirtualAlloc`'s
+/// placeholder path), and those the GPU only reads are told by
+/// [`title_memory_gpu_read_only`].
+pub fn title_memory_class(at: usize, len: usize, protect: u32) {
+    #[cfg(feature = "diagnostics")]
+    if at != 0 && len != 0 {
+        crate::classes::asked(at, len, protect);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (at, len, protect);
 }
 
 /// The title split a placeholder and asked for `[at, at + len)` with a
