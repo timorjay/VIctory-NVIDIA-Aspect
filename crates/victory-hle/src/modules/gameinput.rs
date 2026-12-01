@@ -1,8 +1,10 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A focused window also has a mouse. A poll thread records changes
-//! and runs device callbacks on connect and disconnect.
+//! (host slots 0-3), and PlayStation pads read straight from HID take the
+//! slots XInput leaves empty ([`playstation`]: DualShock 4, DualSense,
+//! DualSense Edge; `VICTORY_DUALSENSE`); while none is connected, the
+//! keyboard drives one stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is
+//! a device of its own too. A focused window also has a mouse. A poll thread
+//! records changes and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,6 +22,52 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+
+// DualShock 4, DualSense and DualSense Edge over USB or Bluetooth, read from
+// HID without Steam Input or DS4Windows.
+mod playstation;
+
+/// Stops the motors of the PlayStation pads read over HID, before the
+/// process ends (XInput pads stop by themselves when it does).
+pub(crate) fn stop_rumble() {
+    #[cfg(windows)]
+    if playstation::stop_rumble() {
+        // Their readers send it with their next report.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A HID device present: its vendor and product ids, and whether it is
+/// connected over Bluetooth ([`hid_devices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HidDevice {
+    pub(crate) vendor: u16,
+    pub(crate) product: u16,
+    pub(crate) bluetooth: bool,
+}
+
+/// The HID devices present now, listed and asked their ids on the calling
+/// thread, each opened with no access rights and shared reading and writing
+/// (a pad Steam Input or DS4Windows holds still answers). For the button
+/// prompts' choice (`super::prompts`), which cannot wait for the
+/// PlayStation pads' scan thread.
+#[cfg(windows)]
+pub(crate) fn hid_devices() -> Vec<HidDevice> {
+    playstation::devices()
+}
+
+/// No HID devices off Windows.
+#[cfg(not(windows))]
+pub(crate) fn hid_devices() -> Vec<HidDevice> {
+    Vec::new()
+}
+
+/// The model of a PlayStation pad this module reads (DualShock 4, its
+/// wireless adapter, DualSense, DualSense Edge), by vendor and product id;
+/// `None` for any other device.
+pub(crate) fn playstation_model(vendor: u16, product: u16) -> Option<&'static str> {
+    playstation::model(vendor, product)
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -1272,10 +1320,17 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         previous_cursor: Option<(i32, i32)>,
         mouse: MouseState,
+        /// This poll's pads: XInput's, and PlayStation pads in the slots it
+        /// left empty.
+        pads: [Option<PadState>; PADS],
+        /// The PlayStation pad (its connection id) in each slot; `None` for
+        /// XInput's pad or an empty slot.
+        hid_slots: [Option<u64>; PADS],
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        /// XInput's pad in `slot`.
+        fn xinput(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1286,21 +1341,42 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
+            Some(convert(&state.Gamepad))
+        }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // All four slots are read with the first: XInput's pads, then
+            // the PlayStation pads read over HID in the slots XInput left
+            // empty (`VICTORY_DUALSENSE`: 0 none, 1 also beside XInput's,
+            // else only while XInput lists none).
+            if slot == 0 {
+                let xinput = std::array::from_fn(|slot| self.xinput(slot));
+                self.pads = super::playstation::slots(
+                    super::playstation::mode(),
+                    xinput,
+                    &mut self.hid_slots,
+                    super::playstation::pads,
+                );
+            }
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            let mut pad = self.pads[slot];
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             #[cfg(any(feature = "diagnostics", feature = "harness"))]
-            if slot == 0 {
+            if slot == 0
+                && let Some(pad) = pad.as_mut()
+            {
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
                 }
             }
-            Some(pad)
+            pad
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1367,6 +1443,12 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // A slot a PlayStation pad has is one XInput left empty: its
+            // reader sends the pad an output report with these speeds.
+            if let Some(id) = self.hid_slots[slot] {
+                super::playstation::rumble(id, low, high);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,

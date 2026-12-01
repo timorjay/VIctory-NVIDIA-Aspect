@@ -30,6 +30,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+// Xbox or PlayStation button prompts (VICTORY_PROMPTS).
+pub mod prompts;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;

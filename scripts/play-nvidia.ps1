@@ -23,6 +23,8 @@
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
 #                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{VICTORY_PANEL='1'}
+#                  Button prompts: -More @{VICTORY_PROMPTS='playstation'} forces PlayStation prompts, and 'xbox' the
+#                  game's own (default 'auto': PlayStation when a DualShock 4 or DualSense is connected at the start).
 # -Warm            do not start the title: make the host pipelines earlier runs drew with (`victory warm --used`)
 #                  with these same settings, so the driver's cache has them before the next run of a new build
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -122,6 +124,11 @@ $settings = @{
     # Not VICTORY_JOIN_HELD (plan item M3, -0.4 ms of frame in-run): with it, draws were dropped for want of
     # dynamic descriptor slots, thousands at loading and 17-28 a frame in play (1 Dec, counted on the tables line),
     # also with its wait while slots are short. Off until that is fixed.
+    # Button prompts (victory-hle prompts.rs): PlayStation ones (cross, circle, square, triangle, L1/L2/R1/R2, the
+    # touchpad) when a DualShock 4, DualSense or DualSense Edge is connected as the game first reads its prompts, a few
+    # seconds after the start, else the game's own Xbox ones. Handed over at the read; the game's files stay as they
+    # are, and no frame does any more work. 'playstation' or 'xbox' fixes the choice.
+    VICTORY_PROMPTS = 'auto'
 }
 # Ray tracing mostly off. The structure builder cannot run on NVIDIA (its 64-lane programs are refused; upstream
 # Marvisak/VIctory pull request 2311), so every ray misses, and the passes that turn misses into light made rooms go

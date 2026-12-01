@@ -1671,6 +1671,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // A zlib-only read of a file may be the title's button prompt movie
+    // (VICTORY_PROMPTS): `prompts::at_read` looks at what it inflated.
+    let prompts = options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB;
     SOURCE.with_borrow_mut(|source_buffer| {
         PACKED.with_borrow_mut(|packed_buffer| {
             let done = (|| {
@@ -1690,7 +1693,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                     Some(tables) => bcpack::decode(bc, source, out, tables)
                         .map(|()| out.len())
                         .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-                    None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+                    None => {
+                        let n = inflate(source, out).map_err(|hr| fail(hr, "zlib"))?;
+                        if prompts {
+                            super::prompts::at_read(&mut out[..n]);
+                        }
+                        Ok(n)
+                    }
                 })
             })();
             keep_small(source_buffer);
