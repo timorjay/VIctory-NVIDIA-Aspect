@@ -89,7 +89,10 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 extern "system" fn completed_called(this: This) -> u64 {
     let value = completed(this);
     #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::polled(this as usize, value);
+    {
+        crate::timeline::polled(this as usize, value);
+        crate::cardwait::polled(this as usize, value);
+    }
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
@@ -116,7 +119,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             if crate::host::warming::fence_exact() || crate::queue::release_beside() {
                 crate::queue::release_held(false);
             }
+            let waiting = std::time::Instant::now();
             crate::host::warming::fence_waits(|| fence.value.load(Ordering::Acquire) >= value);
+            crate::cardwait::blocking(waiting.elapsed().as_micros() as u64);
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
@@ -129,6 +134,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return E_NOTIMPL;
     }
     waiters.push((value, event as usize));
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::cardwait::event_asked(this as usize, value, event as usize);
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -138,6 +145,12 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    // (Noted before the events are set: a wait they end finds when.)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let set: Vec<usize> = waiters.iter().filter(|&&(wanted, _)| wanted <= value).map(|&(_, event)| event).collect();
+        crate::cardwait::reached(this as usize, value, &set);
+    }
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {

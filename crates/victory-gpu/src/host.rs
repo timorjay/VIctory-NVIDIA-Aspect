@@ -4034,6 +4034,7 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
+    crate::cardwait::settled(why == WHY_FENCE, us);
     let (named, refused) = std::mem::take(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()));
     let (key, at) = match (why, named) {
         (WHY_READ | WHY_STALE, Some(named)) => named,
@@ -5139,6 +5140,8 @@ mod font;
 mod held;
 pub(crate) mod indirects;
 mod lane;
+// VICTORY_FRAME_LATENCY.
+pub(crate) mod latency;
 mod lazy;
 pub(crate) mod merge;
 // The send thread's part of a late submission beyond its calls (VICTORY_SUBMIT_SPLIT).
@@ -6569,7 +6572,7 @@ impl Host {
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let mut told = crate::told::Landing::new(COPY_BACK[1].load(Ordering::Relaxed) != back_from);
+        let mut told = crate::told::Landing::new(COPY_BACK[1].load(Ordering::Relaxed) != back_from, landing);
         #[cfg(feature = "diagnostics")]
         let last_run = items.iter().rposition(|l| matches!(l, Late::Run(_)));
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
@@ -7094,7 +7097,7 @@ impl Host {
             let mut last = 0;
             let mut landed = Vec::new();
             #[cfg(feature = "diagnostics")]
-            let mut told = crate::told::Landing::new(COPY_BACK[1].load(Ordering::Relaxed) != back_from);
+            let mut told = crate::told::Landing::new(COPY_BACK[1].load(Ordering::Relaxed) != back_from, told_from);
             #[cfg(feature = "diagnostics")]
             let last_run = items.iter().rposition(|l| matches!(l, Late::Run(_)));
             #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
@@ -12473,7 +12476,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, latency::flags())
             };
             match resized {
                 Ok(()) => {
@@ -12610,7 +12613,7 @@ impl Host {
             }
             let mut showing = crate::timeline::span("the host's Present");
             if !handed {
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                let _ = crate::cardwait::presenting(false, || p.swap_chain.Present(0, DXGI_PRESENT(0)));
             }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
@@ -12654,11 +12657,13 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: latency::flags().0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            latency::made(&swap_chain);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

@@ -240,6 +240,32 @@ mod at {
 /// to by the thread that lands flights (or a settle), not per draw.
 static LANDED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
+/// `VICTORY_PAD_TELL_US=<us>` (0, the default; with `VICTORY_AB` naming it,
+/// its value or 200, and 0, phase by phase): a probe, not a change. Every
+/// landing spins so long on the thread that lands before it tells the title
+/// anything (after the copy-back, before the read-backs, the bottom-of-pipe
+/// values and the fence signals), as the critical-path research proposed for
+/// the relay (`docs/cpu-research/12-critical-path.md` 2.3). Against the pad
+/// the frame grows by the pad times the landings a frame the title's chain
+/// waits for: flat, telling the title sooner buys nothing (as
+/// `VICTORY_RELAY_EACH` measured: noise); a slope, it does, and the
+/// `crate::cardwait` line says by what the title waits.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn pad_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("VICTORY_PAD_TELL_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    match crate::ab::pick("VICTORY_PAD_TELL_US") {
+        Some(true) if us == 0 => 200,
+        Some(true) => us,
+        Some(false) => 0,
+        None => us,
+    }
+}
+
+/// Since the last line: landings padded, microseconds spun.
+#[cfg(all(windows, feature = "diagnostics"))]
+static PADDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// One landing's telling of the title, counted as it goes.
 pub(crate) struct Landing {
     /// Whether it wrote anything into title memory before telling.
@@ -248,7 +274,26 @@ pub(crate) struct Landing {
 }
 
 impl Landing {
-    pub(crate) fn new(back: bool) -> Landing {
+    /// A landing that began at `began` (`crate::cardwait`: the events its
+    /// signals set were set by it).
+    pub(crate) fn new(back: bool, began: std::time::Instant) -> Landing {
+        #[cfg(windows)]
+        crate::cardwait::landing(Some(began));
+        #[cfg(not(windows))]
+        let _ = began;
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            let us = pad_us();
+            if us > 0 {
+                let _pad = crate::timeline::span("landing: a delay before telling the title (VICTORY_PAD_TELL_US)");
+                let spun = std::time::Instant::now();
+                while spun.elapsed().as_micros() < u128::from(us) {
+                    std::hint::spin_loop();
+                }
+                PADDED[0].fetch_add(1, Ordering::Relaxed);
+                PADDED[1].fetch_add(spun.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
         Landing { back, any: false }
     }
 
@@ -278,6 +323,13 @@ impl Landing {
     }
 }
 
+impl Drop for Landing {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        crate::cardwait::landing(None);
+    }
+}
+
 /// `shapes` as the frame line shows them, per frame.
 fn shown(shapes: &[(u64, u64)], more: u64, frames: f64, name: impl Fn(u64) -> String) -> String {
     let mut parts: Vec<String> = shapes.iter().map(|&(key, n)| format!("{} {:.1}", name(key), n as f64 / frames)).collect();
@@ -290,6 +342,20 @@ fn shown(shapes: &[(u64, u64)], more: u64, frames: f64, name: impl Fn(u64) -> St
 /// The frame line's part: per frame, the calls by shape and the landings'
 /// telling.
 pub(crate) fn line(frames: f64) {
+    // (The title's threads waiting for the card: told when they are.)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        crate::cardwait::line(frames);
+        let [n, us] = PADDED.each_ref().map(|p| p.swap(0, Ordering::Relaxed) as f64);
+        if n > 0.0 {
+            tracing::info!(
+                "landings delayed before telling the title, per frame (VICTORY_PAD_TELL_US {} us now): {:.1} landings, {:.2} ms",
+                pad_us(),
+                n / frames,
+                us / 1000.0 / frames
+            );
+        }
+    }
     let plain = SIGNALS.take();
     let (signal2, signal2_more) = SIGNAL2.take();
     let (w32, w32_more) = WRITES32.take();

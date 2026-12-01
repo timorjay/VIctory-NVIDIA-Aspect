@@ -42,6 +42,9 @@ mod test_agility {
 }
 
 mod ambient;
+// The title's threads waiting for the card, by what they wait with, and frames in flight (VICTORY_CARD_WAITS).
+#[cfg(windows)]
+pub mod cardwait;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "harness", not(feature = "diagnostics")))]

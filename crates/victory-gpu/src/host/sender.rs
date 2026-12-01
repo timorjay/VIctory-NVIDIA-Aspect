@@ -211,7 +211,7 @@ impl Job {
             Job::Present(present) => {
                 let _presenting = crate::timeline::span("the host's Present (VICTORY_PRESENT_OFF_LINE)");
                 // SAFETY: our swap chain; nobody else calls it meanwhile.
-                let _ = unsafe { present.0.Present(0, DXGI_PRESENT(0)) };
+                let _ = crate::cardwait::presenting(true, || unsafe { present.0.Present(0, DXGI_PRESENT(0)) });
                 PRESENTS[1].fetch_add(1, Ordering::AcqRel);
             }
             Job::Lists(job) => {

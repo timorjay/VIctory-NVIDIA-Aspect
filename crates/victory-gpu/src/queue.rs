@@ -620,6 +620,7 @@ pub(crate) fn queued() -> u64 {
 #[cfg(windows)]
 pub(crate) fn present_flown(number: u64) {
     behind::flown(number);
+    crate::cardwait::present_flown(number);
 }
 
 /// For the frame-rate line.
@@ -855,6 +856,9 @@ fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    // (Diagnostics: from here until the fence is set, the title's signal is in flight.)
+    #[cfg(windows)]
+    crate::cardwait::signalled(fence as usize, value);
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);

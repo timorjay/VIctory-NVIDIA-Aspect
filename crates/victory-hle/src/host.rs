@@ -81,10 +81,11 @@ impl HostPolicy {
                 return Some(ours);
             }
         }
-        // With a timeline asked for, what threads wait with is wrapped.
+        // With a timeline asked for, what threads wait with is wrapped; with
+        // VICTORY_CARD_WAITS=1 their waits on objects (around the timeline's).
         #[cfg(all(windows, feature = "diagnostics"))]
         if let ImportSymbol::Name { name, .. } = symbol {
-            return Some(victory_gpu::timeline::import(name, address));
+            return Some(victory_gpu::cardwait::import(name, victory_gpu::timeline::import(name, address)));
         }
         Some(address)
     }
