@@ -128,23 +128,72 @@ impl Ranges {
     }
 }
 
+/// Whom an asking of the guards is for: a host copy of a buffer or texture
+/// (the default), a shader-visible descriptor heap placed in title memory
+/// (`watch`'s `Tracked`), or the pages of title memory the translated
+/// shaders read by raw address (`crate::memory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asker {
+    Copy,
+    Heap,
+    Raw,
+}
+
+/// Why blocks were made read-only, as the frame line counts them per
+/// class: for a host copy whose range begins in the same class; for one
+/// whose range begins in another class (it reaches into this one); for a
+/// descriptor heap; for raw-address pages; as other views of a page an
+/// asking takes (`alias`); for none of these (made read-only outside an
+/// asking).
+const WAYS: usize = 6;
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+const WAY_NAMES: [&str; WAYS] = [
+    "a copy at its address",
+    "a copy begun in memory of another class",
+    "a descriptor heap",
+    "raw-address pages",
+    "other views of a page a copy takes",
+    "none known",
+];
+
+/// The [`WAYS`] index of blocks of `class` made read-only by an asking for
+/// `who` of a range beginning in memory of class `range` (`None`: outside an
+/// asking), or (`alias`) as other views of a page an asking takes.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn way(who: Asker, range: Option<Class>, class: Class, alias: bool) -> usize {
+    match (alias, who, range) {
+        (true, _, _) => 4,
+        (false, _, None) => 5,
+        (false, Asker::Heap, Some(_)) => 2,
+        (false, Asker::Raw, Some(_)) => 3,
+        (false, Asker::Copy, Some(range)) => usize::from(range != class),
+    }
+}
+
 #[cfg(feature = "diagnostics")]
-pub(crate) use counted::{Count, add, add_at, asked, forget, line, of};
+pub(crate) use counted::{CLASSES, Count, add, add_at, asked, asker, forget, line, name, of, range, shut_by};
 
 #[cfg(feature = "diagnostics")]
 mod counted {
-    use super::{Class, Ranges, of_protection};
+    use super::{Asker, Class, Ranges, WAY_NAMES, WAYS, of_protection, way};
     use crate::striped::Striped;
     use std::cell::Cell;
     use std::sync::RwLock;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// How many classes there are.
-    const CLASSES: usize = 7;
+    pub(crate) const CLASSES: usize = 7;
 
     /// The classes' names in the frame line, by [`Class`] as `usize`.
     const NAMES: [&str; CLASSES] =
         ["unknown", "CPU-only", "cached non-coherent", "coherent", "write-combined", "uncached", "GPU read-only"];
+
+    /// The name of the class `class as usize` is `i` of, for other frame
+    /// lines (`crate::flushes`).
+    pub(crate) fn name(i: usize) -> &'static str {
+        NAMES.get(i).copied().unwrap_or("?")
+    }
 
     /// The title's memory by class.
     static RANGES: RwLock<Ranges> = RwLock::new(Ranges::new());
@@ -206,11 +255,56 @@ mod counted {
         /// Blocks opened under the guards' lock (faults that went that way,
         /// and our own writes).
         Unguarded,
+        /// Of the faults, those on a block whose page the title shows at
+        /// other addresses too, guarded together with them
+        /// (`watch`'s `ALIASED`).
+        AliasFaults,
     }
 
-    const COUNTS: usize = 7;
+    const COUNTS: usize = 8;
 
     static COUNTERS: [[Striped; COUNTS]; CLASSES] = [const { [const { Striped::new() }; COUNTS] }; CLASSES];
+
+    /// Blocks made read-only, by class and by [`way`].
+    static SHUT_BY: [[Striped; WAYS]; CLASSES] = [const { [const { Striped::new() }; WAYS] }; CLASSES];
+
+    thread_local! {
+        /// Who this thread's asking of the guards is for, and the class of
+        /// the range it asks about (`None`: not inside an asking).
+        static ASKER: Cell<(Asker, Option<Class>)> = const { Cell::new((Asker::Copy, None)) };
+    }
+
+    /// While it lives, this thread's askings are for `who` ([`asker`]).
+    pub(crate) struct Asking((Asker, Option<Class>));
+
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            ASKER.set(self.0);
+        }
+    }
+
+    /// This thread asks the guards for `who` until what it returns is
+    /// dropped.
+    pub(crate) fn asker(who: Asker) -> Asking {
+        let was = ASKER.get();
+        ASKER.set((who, was.1));
+        Asking(was)
+    }
+
+    /// This thread asks the guards about a range that begins at `start`
+    /// until what it returns is dropped.
+    pub(crate) fn range(start: usize) -> Asking {
+        let was = ASKER.get();
+        ASKER.set((was.0, Some(of(start))));
+        Asking(was)
+    }
+
+    /// `blocks` blocks of `class` were made read-only: for this thread's
+    /// asking, or (`alias`) as other views of a page an asking takes.
+    pub(crate) fn shut_by(class: Class, blocks: u64, alias: bool) {
+        let (who, range) = ASKER.get();
+        SHUT_BY[class as usize][way(who, range, class, alias)].add(blocks);
+    }
 
     pub(crate) fn add(class: Class, what: Count, n: u64) {
         COUNTERS[class as usize][what as usize].add(n);
@@ -228,18 +322,29 @@ mod counted {
         let mut parts = Vec::new();
         for (i, name) in NAMES.iter().enumerate() {
             let c: [u64; COUNTS] = std::array::from_fn(|k| COUNTERS[i][k].take());
-            if c.iter().all(|&n| n == 0) {
+            let by: [u64; WAYS] = std::array::from_fn(|k| SHUT_BY[i][k].take());
+            if c.iter().chain(&by).all(|&n| n == 0) {
                 continue;
             }
+            let ways = by
+                .iter()
+                .zip(WAY_NAMES)
+                .filter(|(n, _)| **n != 0)
+                .map(|(&n, way)| format!("{way} {:.0}", per(n)))
+                .collect::<Vec<_>>()
+                .join(", ");
             parts.push(format!(
-                "{name}: {:.0} faults, {:.2} ms in the handler, {:.0} opened without the lock ({:.0} blocks), {:.0} made \
-                 read-only ({:.0} blocks), {:.0} blocks opened under the lock",
+                "{name}: {:.0} faults ({:.0} of them on pages shown elsewhere too), {:.2} ms in the handler, {:.0} \
+                 opened without the lock ({:.0} blocks), {:.0} made read-only ({:.0} blocks; for {}), {:.0} blocks \
+                 opened under the lock",
                 per(c[Count::Faults as usize]),
+                per(c[Count::AliasFaults as usize]),
                 per(c[Count::FaultNs as usize]) / 1e6,
                 per(c[Count::Opens as usize]),
                 per(c[Count::Opened as usize]),
                 per(c[Count::Shuts as usize]),
                 per(c[Count::Shut as usize]),
+                if ways.is_empty() { "nothing" } else { ways.as_str() },
                 per(c[Count::Unguarded as usize]),
             ));
         }
@@ -253,6 +358,22 @@ mod counted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_blocks_were_made_read_only() {
+        let cpu = Class::Cpu;
+        // A copy over CPU-only memory, or one reaching into it from a GPU class.
+        assert_eq!(way(Asker::Copy, Some(cpu), cpu, false), 0);
+        assert_eq!(way(Asker::Copy, Some(Class::Noncoherent), cpu, false), 1);
+        assert_eq!(way(Asker::Copy, Some(Class::Unknown), cpu, false), 1);
+        // A descriptor heap, raw-address pages, whatever class the range begins in.
+        assert_eq!(way(Asker::Heap, Some(cpu), cpu, false), 2);
+        assert_eq!(way(Asker::Raw, Some(Class::Coherent), cpu, false), 3);
+        // Other views of a page taken, for any asker; and outside an asking.
+        assert_eq!(way(Asker::Raw, Some(cpu), cpu, true), 4);
+        assert_eq!(way(Asker::Copy, None, cpu, true), 4);
+        assert_eq!(way(Asker::Copy, None, cpu, false), 5);
+    }
 
     #[test]
     fn protections_by_class() {

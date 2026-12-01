@@ -39,6 +39,10 @@ pub use victory_gpu::replay;
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 
+// The title's write-back loops the loader records (VICTORY_FLUSH_SITES, plan item M2).
+#[cfg(windows)]
+pub use victory_gpu::use_flush_records;
+
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 

@@ -153,6 +153,39 @@ fn land_sent() -> bool {
     crate::asked!("VICTORY_MEMORY_LAND_SENT")
 }
 
+/// Whether a page in memory the title asked for without GPU access (CPU-only,
+/// console protection `0x4`: `crate::classes`) is given no place here
+/// (`VICTORY_RAW_NOT_CPU_ONLY=1`; off by default; read once, at the first
+/// page looked at; builds with diagnostics, where the class map is kept).
+///
+/// Why: the guards' line (plan item M2) found 206 write faults and 2.7 ms in
+/// the handler a frame on CPU-only memory. Every page held here is asked of
+/// the guards once a frame or in turn (`bring`), and a view page asked is
+/// guarded: each frame the title writes it, a fault. The pages come from what
+/// shaders name by raw address (root constants taken for addresses among
+/// them) and from the pages they found empty (`take_faults`: up to 128 a
+/// frame and 2,048 in all), which may lie anywhere. The console gives its
+/// GPU no access to memory asked for without the GPU's access bits, so a
+/// shader's pointer into CPU-only memory is one gone astray, or a constant
+/// taken for an address; turned down, it reads zeros here, as a pointer
+/// outside the title's memory does, the page is not asked of the guards for
+/// it, and nothing is copied.
+///
+/// What it risks: a class gone stale (the title's own `VirtualProtect` is not
+/// seen: `crate::classes`) leaves a page the card does read at zeros. Read
+/// once, not with `VICTORY_AB`: pages placed while it was off stay held. The
+/// report line says how many pages held lie in CPU-only memory either way:
+/// with it off, that is what this would leave out.
+#[cfg(feature = "diagnostics")]
+fn not_cpu_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_NOT_CPU_ONLY").is_some_and(|v| v == "1"))
+}
+
+/// Pages [`not_cpu_only`] turned down since the last report.
+#[cfg(feature = "diagnostics")]
+static CPU_ONLY_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// With [`land_sent`]: the copies and whole pages of them stored at
 /// submissions, for the submission to refresh after its steps. Apart from the
 /// mutex: the submitting thread drains it without taking that.
@@ -416,6 +449,19 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
+        // Memory the title asked for without GPU access, with
+        // `VICTORY_RAW_NOT_CPU_ONLY` ([`not_cpu_only`]).
+        #[cfg(feature = "diagnostics")]
+        if not_cpu_only() && crate::classes::of(at) == crate::classes::Class::Cpu {
+            self.refused.insert(page);
+            self.stats.unknown += 1;
+            CPU_ONLY_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        // (What the guards make read-only for these pages is counted apart:
+        // `crate::classes::shut_by`.)
+        #[cfg(feature = "diagnostics")]
+        let _raw = crate::classes::asker(crate::classes::Asker::Raw);
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
@@ -646,7 +692,11 @@ impl Memory {
             return;
         }
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let raw = crate::classes::asker(crate::classes::Asker::Raw);
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        #[cfg(feature = "diagnostics")]
+        drop(raw);
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -778,6 +828,8 @@ impl Memory {
         let stamp = place_taken()
             .then(|| {
                 let (start, end) = ((page * PAGE) as usize, ((page + 1) * PAGE) as usize);
+                #[cfg(feature = "diagnostics")]
+                let _raw = crate::classes::asker(crate::classes::Asker::Raw);
                 crate::watch::asked(start, end).or_else(|| crate::watch::writes(start, end, true))
             })
             .flatten()
@@ -1005,6 +1057,20 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        // Plan item M2: why CPU-only memory is guarded (see `not_cpu_only`).
+        #[cfg(feature = "diagnostics")]
+        {
+            let cpu = |page: u64| crate::classes::of((page * PAGE) as usize) == crate::classes::Class::Cpu;
+            let held = self.pages.keys().filter(|&&page| cpu(page)).count();
+            tracing::info!(
+                "title memory by address: {held} of the {} pages held lie in memory the title asked for without GPU access \
+                 (CPU-only; each is asked of the guards, and guarded if a view); {:.1} pages a frame turned down there \
+                 (VICTORY_RAW_NOT_CPU_ONLY {})",
+                self.pages.len(),
+                CPU_ONLY_REFUSED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames,
+                if not_cpu_only() { "on" } else { "off" },
+            );
+        }
         // (Only once the builder's calls named a length: `VICTORY_RT_NATIVE`.)
         if crate::extents::active() {
             tracing::info!(

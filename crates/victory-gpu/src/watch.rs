@@ -2547,6 +2547,9 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
+        // (Counted apart by the guards' line: `crate::classes::shut_by`.)
+        #[cfg(feature = "diagnostics")]
+        let _heap = crate::classes::asker(crate::classes::Asker::Heap);
         let pages = if heap_ask_lines() { writes_by_lines(from, to) } else { writes(from, to, true).map(|(_, pages)| pages) };
         let Some(pages) = pages else {
             return Vec::new();
@@ -3107,9 +3110,11 @@ fn protects(what: usize, n: u64) {
 
 /// Counts a write fault of the title's code on a guarded block, and its time
 /// in the handler, when dropped: in all, and by the class of the memory at
-/// the faulting address (`crate::classes`, plan item M2).
+/// the faulting address (`crate::classes`, plan item M2); and whether the
+/// block's page was guarded with its other views ([`ALIASED`], as the fault
+/// found it).
 #[cfg(feature = "diagnostics")]
-struct FaultTimed(std::time::Instant, usize);
+struct FaultTimed(std::time::Instant, usize, bool);
 
 #[cfg(feature = "diagnostics")]
 impl Drop for FaultTimed {
@@ -3120,6 +3125,9 @@ impl Drop for FaultTimed {
         let class = crate::classes::of(self.1);
         crate::classes::add(class, crate::classes::Count::Faults, 1);
         crate::classes::add(class, crate::classes::Count::FaultNs, ns);
+        if self.2 {
+            crate::classes::add(class, crate::classes::Count::AliasFaults, 1);
+        }
     }
 }
 
@@ -4523,7 +4531,24 @@ thread_local! {
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
+///
+/// Diagnostics: with `VICTORY_FLUSH_VERIFY` what it found is compared with
+/// the title's write-backs since (`crate::flushes`, plan item M2).
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    // (What it makes read-only is counted by the class the range begins in,
+    // `crate::classes::shut_by`.)
+    #[cfg(feature = "diagnostics")]
+    let _range = crate::classes::range(start);
+    let written = guard_blocks(start, end);
+    #[cfg(feature = "diagnostics")]
+    if let Some(written) = &written {
+        crate::flushes::asked(start / BLOCK, end.div_ceil(BLOCK), written);
+    }
+    written
+}
+
+/// [`guard`].
+fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -4907,7 +4932,9 @@ fn alias_change(g: &mut Guards, first: usize, last: usize) -> bool {
         #[cfg(feature = "diagnostics")]
         {
             protects(8, (last - first) as u64);
-            crate::classes::add_at(first * BLOCK, crate::classes::Count::Shut, (last - first) as u64);
+            let class = crate::classes::of(first * BLOCK);
+            crate::classes::add(class, crate::classes::Count::Shut, (last - first) as u64);
+            crate::classes::shut_by(class, (last - first) as u64, true);
         }
         return true;
     }
@@ -4957,6 +4984,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             crate::classes::add(class, crate::classes::Count::Shuts, 1);
             if done {
                 crate::classes::add(class, crate::classes::Count::Shut, (to - from) as u64);
+                crate::classes::shut_by(class, (to - from) as u64, false);
             }
         }
         // Read-only by our hand, and nothing opened them since (`SHUT`).
@@ -6376,7 +6404,8 @@ pub(crate) fn install() {
         let block = at / BLOCK;
         // (Counted and timed when the handler is done with it: `fault_line`.)
         #[cfg(feature = "diagnostics")]
-        let _timed = (ours.is_none() && PROTECTED.any(block, block + 1)).then(|| FaultTimed(entered, at));
+        let _timed =
+            (ours.is_none() && PROTECTED.any(block, block + 1)).then(|| FaultTimed(entered, at, ALIASED.any(block, block + 1)));
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
