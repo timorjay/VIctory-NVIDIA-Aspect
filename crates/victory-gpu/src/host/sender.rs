@@ -94,6 +94,8 @@ impl Lists {
             let _ = unsafe { host.queue.Signal(&host.fence, self.value) };
             fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})"));
         }
+        #[cfg(feature = "diagnostics")]
+        card_time::sending(&self.calls);
         // SAFETY: closed lists; the fence is the host's.
         let signalled = unsafe {
             for call in &self.calls {

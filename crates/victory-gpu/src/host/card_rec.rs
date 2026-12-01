@@ -323,7 +323,7 @@ impl SyncList {
                 if let Err(e) = self.wait(&host.queue) {
                     fail(format_args!("the sends' copies could not be waited for ({e})"));
                 }
-                host.queue.ExecuteCommandLists(&[Some(list)])
+                card_time::execute(&host.queue, card_time::SYNC, &[Some(list)])
             },
             Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
         }

@@ -1061,6 +1061,10 @@ mod engine {
             }
         }
         DMA[7].fetch_add(1, Ordering::Relaxed);
+        // (The card's timeline names the wait behind the next batch; a wait
+        // left out above is not one.)
+        #[cfg(feature = "diagnostics")]
+        crate::host::card_time::queue_waited();
         // SAFETY: the caller's; our fence.
         unsafe { queue.Wait(&fence.0, value) }
     }
