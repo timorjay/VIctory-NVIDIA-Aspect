@@ -558,6 +558,17 @@ pub(crate) fn bind_line(frames: f64) {
              converted {halves:.0}, reaching past the host heap's end {past:.0}; kept in place with a constant buffer view \
              {in_place:.0} (VICTORY_CBV_IN_PLACE)"
         );
+        let at: Vec<String> = PAST_AT
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                let n = n.take() as f64 / frames;
+                (n >= 0.5).then(|| format!("{}k {n:.0}", (i << 17) / 1000))
+            })
+            .collect();
+        if !at.is_empty() {
+            tracing::info!("tables past the host heap's end per frame, by the title slot they reach from (131,072 a step): {}", at.join(", "));
+        }
     }
     if kept + made > 0.0 {
         tracing::info!(
@@ -4520,6 +4531,8 @@ impl State {
             };
             if index >= host.count() {
                 fresh.push(u.slot);
+                #[cfg(feature = "diagnostics")]
+                PAST_AT[(index >> 17).min(PAST_AT.len() as u32 - 1) as usize].add(1);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5736,6 +5749,13 @@ static DIRECT: [crate::striped::Striped; 2] = [const { crate::striped::Striped::
 /// constant buffer view kept in place (`VICTORY_CBV_IN_PLACE`).
 #[cfg(feature = "diagnostics")]
 static FRESH_WHY: [crate::striped::Striped; 5] = [const { crate::striped::Striped::new() }; 5];
+
+/// Tables made afresh for reaching past the host heap's end since the last
+/// frame line, by the title slot their used view lies at, in steps of 2^17
+/// (the last step: all past it): how far fewer dynamic slots would keep them
+/// in place, and how many lie past the host's 1,000,000 views.
+#[cfg(feature = "diagnostics")]
+static PAST_AT: [crate::striped::Striped; 12] = [const { crate::striped::Striped::new() }; 12];
 
 /// Constant buffer views in tables made afresh since the last frame line, by
 /// their title address: 256-byte aligned (the host's rule), 16 only, other.

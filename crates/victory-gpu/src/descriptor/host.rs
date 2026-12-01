@@ -2084,7 +2084,11 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
         static CAPPED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         return *CAPPED.get_or_init(|| {
             let asked = std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok());
-            let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, null / 2);
+            // With `VICTORY_CBV_IN_PLACE` the tables made afresh for their
+            // constant buffer views (two thirds of them) need none, and fewer
+            // slots leave more of the title's in place: down to 2^16 asked.
+            let least = if cbv::on() { DYNAMIC >> 2 } else { DYNAMIC };
+            let slots = asked.unwrap_or(DYNAMIC).clamp(least, null / 2);
             if slots != DYNAMIC {
                 tracing::warn!(slots, title_in_place = null - slots, "LOCAL dynamic descriptor slots on a capped view heap");
             }
