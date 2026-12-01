@@ -1998,6 +1998,10 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
                 crate::barrier_census::sync(flags, control);
+                // Timing only: `VICTORY_BARRIER_TEST=syncs` (bit 2).
+                if crate::copystat::barrier_test() & 4 != 0 {
+                    return;
+                }
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
