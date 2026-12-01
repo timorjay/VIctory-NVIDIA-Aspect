@@ -2369,6 +2369,10 @@ extern "system" fn execute_indirect(
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
+    // Dropped on purpose before it recorded anything (a skipped shader, the
+    // structure builder off): counted under its reason already.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut dropped_early = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2377,7 +2381,12 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_quiet(this, |list, s| {
-            if !s.drops_early() {
+            let early = s.drops_early();
+            #[cfg(feature = "diagnostics")]
+            {
+                dropped_early = early;
+            }
+            if !early {
                 may_record(this);
             }
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
@@ -2394,6 +2403,12 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (With `VICTORY_DROPS_QUICK`: not the lock of the signatures seen, for
+    // each of the ray-tracing list's some thousand a frame.)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if dropped_early && crate::pipeline::drops_quick() {
+        return;
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
