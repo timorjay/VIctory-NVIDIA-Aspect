@@ -121,6 +121,10 @@ $settings = @{
     # A card copy that held a page sends only the 4 KiB blocks the title changed (another fork): in-run
     # -0.39 +- 0.67 and -0.67 +- 0.69 ms of frame, preparing -2.0 ms (1 Dec).
     VICTORY_TAKE_BLOCKS = '1'
+    # The title's recording threads (the frame's wall): a list's table view found by its place, not hashed again
+    # (LISTED_PLACE), and one list call in 16 timed instead of every one (RECORD_SAMPLED). Same draws either way. In-run
+    # (1 Dec): frame -0.82 +- 0.74 and -0.09 +- 0.69 ms, recording threads' time -5.6 and -6.3 ms, CPU -11 and -13 ms.
+    VICTORY_LISTED_PLACE = '1'; VICTORY_RECORD_SAMPLED = '1'
     # Not VICTORY_JOIN_HELD (plan item M3, -0.4 ms of frame in-run): with it, draws were dropped for want of
     # dynamic descriptor slots, thousands at loading and 17-28 a frame in play (1 Dec, counted on the tables line),
     # also with its wait while slots are short. Off until that is fixed.
