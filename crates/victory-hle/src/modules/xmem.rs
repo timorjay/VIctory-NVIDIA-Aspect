@@ -154,6 +154,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // Asked of addresses a view in our books alone shows
     // (`VICTORY_SOFT_VIEWS`): as if the view were mapped.
     if !base.is_null() {
+        // After the GPU's page-mapping copies asked for before, which may
+        // map over or from these addresses (`VICTORY_PAGE_MAP_ASIDE`).
+        victory_gpu::queue::pages_aside_settled_over(&[(base as u64, (base as u64).saturating_add(size as u64))]);
         materialize_for(base as usize, size, Touch::TitleCall);
     }
     let (lowest, highest) = address_range(flags);
@@ -1085,6 +1088,9 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    // The GPU's page-mapping copies asked for before may map these pages
+    // (`VICTORY_PAGE_MAP_ASIDE`): after them.
+    victory_gpu::queue::pages_aside_settled();
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
     let mut table = page_table_mut();
@@ -1796,6 +1802,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // The GPU's page-mapping copies asked for before may map over or from
+    // these addresses (`VICTORY_PAGE_MAP_ASIDE`): after them, before any lock.
+    victory_gpu::queue::pages_aside_settled_over(&[(base as u64, base.saturating_add(n.saturating_mul(PAGE)) as u64)]);
     let _timed = Timed::begin(n);
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
@@ -1881,6 +1890,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
         if wanted.iter().all(|w| w.0 % PAGE == 0) {
+            // As in `XMemMapPhysicalPages` (which the calls below go through).
+            let spans: Vec<(u64, u64)> = wanted.iter().map(|w| (w.0 as u64, w.0.saturating_add(PAGE) as u64)).collect();
+            victory_gpu::queue::pages_aside_settled_over(&spans);
             return scatter(&wanted).into();
         }
     }
@@ -3463,6 +3475,13 @@ fn placeholders_changed(at: usize, size: usize, kind: u32) {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // After the GPU's page-mapping copies asked for before, which may map
+    // from or over this memory (`VICTORY_PAGE_MAP_ASIDE`; all of them when
+    // the size is not given).
+    match size {
+        0 => victory_gpu::queue::pages_aside_settled(),
+        _ => victory_gpu::queue::pages_aside_settled_over(&[(address as u64, (address as u64).saturating_add(size as u64))]),
+    }
     // A view in our books alone there (`VICTORY_SOFT_VIEWS`) is a view to the
     // title (whose calls on it then fail as they did), not the placeholder
     // the host has.

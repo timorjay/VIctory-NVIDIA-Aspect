@@ -5839,7 +5839,9 @@ static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// uses a page of it just then, which the title never gave up, faulted
 /// ("reserved, never committed", or read-only for the moment between our
 /// forgetting a guarded block and its unmapping). It waits here instead.
-/// Memory that is not there with no change under way is not waited for.
+/// Memory that is not there with no change under way is not waited for,
+/// unless page mappings made aside are on their way
+/// (`VICTORY_PAGE_MAP_ASIDE`): after them.
 fn came_back(at: usize, write: bool) -> bool {
     let there = || {
         if !write {
@@ -5849,7 +5851,7 @@ fn came_back(at: usize, write: bool) -> bool {
         open(&mut guards(), at, at + 1) != 0 || writable(at)
     };
     let before = changes();
-    if there() || again_after_change(before, there) {
+    if there() || again_after_change(before, there) || (crate::queue::pages_settled_for_fault() && there()) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }

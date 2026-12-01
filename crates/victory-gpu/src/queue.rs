@@ -8,6 +8,8 @@ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+mod aside;
+#[cfg(windows)]
 mod behind;
 
 const QUEUE_IIDS: [Iid; 4] = [
@@ -56,6 +58,9 @@ enum Held {
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
     Signal(usize, u64),
+    /// The page mappings made aside up to this batch are done
+    /// ([`aside`], `VICTORY_PAGE_MAP_ASIDE`).
+    Pages(u64),
 }
 
 /// The queues that hold something (their addresses).
@@ -353,10 +358,17 @@ pub(crate) fn release_held(all: bool) {
                         break;
                     }
                     Some(Held::Value(wait)) if !all && !value_met(wait) => break,
+                    Some(&Held::Pages(number)) if !all && !aside::mapped(number) => break,
                     Some(_) => {}
                 }
                 match held.remove(0) {
                     Held::Wait(..) => {}
+                    // Never passed: what follows may read the pages. Forced
+                    // at a present, it is waited for here (the thread that
+                    // maps takes none of the locks held here).
+                    Held::Pages(number) => {
+                        aside::until(number, aside::Wait::Queue);
+                    }
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -664,6 +676,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Page mappings made aside and not done yet (`VICTORY_PAGE_MAP_ASIDE`):
+        // this submission, of whatever queue, comes after them, as it would
+        // after the title's call that mapped them in place ([`aside`]).
+        if !this.is_null()
+            && let Some(asked) = aside::pending()
+        {
+            pages_behind(this, asked);
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -1265,9 +1285,11 @@ const PAGE: u64 = 64 << 10;
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// submission has run. With `VICTORY_PAGE_MAP_ASIDE=1`, by a thread of ours
+/// after the call has returned, and the queue's work after the call stands
+/// behind it ([`aside`]).
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -1285,15 +1307,30 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    // Aside: the queue can stand behind the batch (in the line of a thread
+    // of ours, or in what it holds, with a thread to look at it when the
+    // batch is done).
+    #[cfg(windows)]
+    let made_aside = !this.is_null() && aside::wanted() && (behind::on() || crate::host::late_helper_up());
+    #[cfg(not(windows))]
+    let (made_aside, _) = (false, this);
+    // Mapped here: after those still on their way aside (switched off since,
+    // or a batch over its own pool, below).
+    #[cfg(windows)]
+    if !made_aside {
+        aside::settled(aside::Wait::AtOnce);
+    }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
+    let gather = many.is_some() || made_aside;
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
+    let mut add = |to: u64, from: u64, len: u64| {
+        if gather {
             gathered.push((to, from, len));
             true
+        } else {
+            map(to, from, len)
         }
-        None => map(to, from, len),
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1307,23 +1344,104 @@ extern "system" fn copy_page_mappings(
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
+                0 if inside(r.count) => add(at, source, len),
+                1 if inside(1) => (0..u64::from(r.count)).all(|k| add(at + k * PAGE, source, PAGE)),
+                2 => add(at, 0, len),
                 3 => true,
                 _ => false,
             };
             at += len;
         }
     }
-    if let Some(many) = many {
-        ok &= many(&gathered);
+    // Aside, unless a page it maps over is in the pool it maps from: the
+    // pages come from the pool when the thread maps them, not when asked.
+    #[cfg(windows)]
+    if made_aside {
+        if aside::clear_of(&gathered, pool, u64::from(pool_pages) * PAGE) {
+            if !ok {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping asked for pages outside its pool"));
+            }
+            let number = aside::send(gathered);
+            pages_behind(this, number);
+            return S_OK;
+        }
+        aside::settled(aside::Wait::AtOnce);
+    }
+    match many {
+        Some(many) => ok &= many(&gathered),
+        // Gathered to go aside, and mapped here after all.
+        None if gather => ok &= gathered.iter().all(|&(to, from, len)| map(to, from, len)),
+        None => {}
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// Queue `this` stands behind the page mappings made aside up to batch
+/// `number` ([`aside`]): in the line of [`behind`], or in what it holds,
+/// where the signals, waits and submissions given to it later go behind.
+#[cfg(windows)]
+fn pages_behind(this: This, number: u64) {
+    if behind::on() {
+        behind::pages(this, number);
+        return;
+    }
+    lock(&queue(this).held).push(Held::Pages(number));
+    let mapped = {
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&(this as usize)) {
+            waiting.push(this as usize);
+        }
+        // (Read under the lock: the thread that maps takes it after the
+        // batch is done, [`pages_moved`], so one of the two sees the other.)
+        aside::mapped(number)
+    };
+    if mapped {
+        release_after_call();
+    }
+}
+
+/// A batch of page mappings made aside is done ([`aside`]): what queues stand
+/// at is looked at, by the line's thread or by the thread that settles
+/// flights. Never on the thread that maps: a present may wait for its next
+/// batch with the lock of [`release_held`] held.
+#[cfg(windows)]
+fn pages_moved() {
+    behind::wake();
+    let holding = !lock(&WAITING).is_empty();
+    if holding {
+        crate::host::release_beside();
+    }
+}
+
+/// A fault on title memory that was not there (`crate::watch`): waits for
+/// the page mappings made aside on their way (`VICTORY_PAGE_MAP_ASIDE`), if
+/// any, as long as they move on; whether there were any.
+#[cfg(windows)]
+pub(crate) fn pages_settled_for_fault() -> bool {
+    aside::settled(aside::Wait::Fault)
+}
+
+/// For a mapping call of the title's own whose pages are not known
+/// (`XMemFreePhysicalPages`, the `VirtualFree` of a whole allocation):
+/// returns once the page mappings made aside before it
+/// (`VICTORY_PAGE_MAP_ASIDE`) are done, so that each batch maps the pages it
+/// was asked for and the title's change comes after it. At once with none
+/// on their way.
+#[cfg(windows)]
+pub fn pages_aside_settled() {
+    aside::settled(aside::Wait::TitleMap);
+}
+
+/// [`pages_aside_settled`] for a mapping call of the title's own over
+/// `spans` (`[start, end)` addresses).
+#[cfg(windows)]
+pub fn pages_aside_settled_over(spans: &[(u64, u64)]) {
+    aside::settled_over(spans);
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

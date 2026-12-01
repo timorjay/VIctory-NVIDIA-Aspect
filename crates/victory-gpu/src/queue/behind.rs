@@ -34,7 +34,10 @@
 //!   at what it stands at again ([`wake`], and every millisecond).
 //! - Map pages (`CopyPageMappingsBatchX`): at once, as before, where the lists
 //!   on the card may be reading them too; the bytes of uploads were read when
-//!   the lists were recorded.
+//!   the lists were recorded. With `VICTORY_PAGE_MAP_ASIDE=1` a thread of ours
+//!   maps them after the call, and the queue, and every submission made
+//!   meanwhile, stands behind them in the line ([`Job::Pages`],
+//!   `super::aside`).
 //! - Ask for something that has to see earlier submissions done (a read-back,
 //!   a fence waited for without an event): [`drain`] first.
 //! - Release a texture or a view's memory: what is retired waits for what is
@@ -538,6 +541,10 @@ enum Job {
     Wait(usize, u64),
     /// A part of a submission waits for a memory value.
     Value(crate::list::ValueWait),
+    /// The queue waits for the page mappings made aside up to this batch
+    /// (`super::aside`). Never passed unmet: forced at a present, it is
+    /// waited for.
+    Pages(u64),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
@@ -561,6 +568,7 @@ unsafe impl Send for Job {}
 enum Ask {
     Wait(usize, u64),
     Value(crate::list::ValueWait),
+    Pages(u64),
     Lists(Recordings),
 }
 
@@ -571,6 +579,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
+            &Job::Pages(number) => Some(Ask::Pages(number)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
@@ -604,6 +613,7 @@ impl Work for Job {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
             Ask::Value(wait) => super::value_met(wait),
+            &Ask::Pages(number) => super::aside::mapped(number),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
     }
@@ -639,6 +649,11 @@ impl Work for Job {
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    return Err(next);
+                }
+            }
+            &Job::Pages(number) => {
+                if !super::aside::mapped(number) {
                     return Err(next);
                 }
             }
@@ -729,6 +744,8 @@ impl Work for Job {
             Job::Signal(..) => "the line: a signal",
             _ => "the line: a wait that is met",
         });
+        // (A batch of page mappings is waited for, not passed: below.)
+        let forced = forced && !matches!(self, Job::Pages(..));
         if forced {
             STATS[FORCED].fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -739,6 +756,11 @@ impl Work for Job {
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
+            // Met, or forced at a present: what follows in its queue may read
+            // the pages.
+            Job::Pages(number) => {
+                super::aside::until(number, super::aside::Wait::Queue);
+            }
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
@@ -1218,6 +1240,13 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 pub(super) fn wait(this: This, fence: This, value: u64) {
     let always = crate::fence::completed(fence) < value;
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
+}
+
+/// Queue `this` stands until the page mappings made aside up to batch
+/// `number` are done (`super::aside`): nothing if it has nothing in the line
+/// and they are.
+pub(super) fn pages(this: This, number: u64) {
+    LANE.push_behind(this as usize, !super::aside::mapped(number), Job::Pages(number), || {});
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
