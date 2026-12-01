@@ -5138,6 +5138,8 @@ mod font;
 mod held;
 pub(crate) mod indirects;
 mod lane;
+// VICTORY_FRAME_LATENCY.
+pub(crate) mod latency;
 mod lazy;
 pub(crate) mod merge;
 // The send thread's part of a late submission beyond its calls (VICTORY_SUBMIT_SPLIT).
@@ -12457,7 +12459,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, latency::flags())
             };
             match resized {
                 Ok(()) => {
@@ -12636,11 +12638,13 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: latency::flags().0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            latency::made(&swap_chain);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

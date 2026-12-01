@@ -32,7 +32,8 @@
 //!   flights to land (`crate::host`'s `relay_wait`; those of a blocking
 //!   fence wait are in the line above only);
 //! - [`Why::Present`]: the host's `Present`, which DXGI holds while the
-//!   frames queued reach the swap chain's frame latency (3), on the title's
+//!   frames queued reach the swap chain's frame latency (3; or
+//!   `VICTORY_FRAME_LATENCY`, whose wait is timed with it), on the title's
 //!   thread; [`Why::PresentOffLine`]: on the send thread, with
 //!   `VICTORY_PRESENT_OFF_LINE` (it holds the submissions handed over behind
 //!   it, not the title).
@@ -51,7 +52,8 @@
 //!   to the back buffer has not landed: the frames the card and the relay
 //!   still have.
 
-// (What a build without diagnostics keeps is the calls' places.)
+// (What a build without diagnostics keeps is the calls' places and the
+// frame latency's wait.)
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 #[cfg(feature = "diagnostics")]
@@ -324,12 +326,14 @@ pub(crate) fn settled(fence: bool, us: u64) {
     let _ = (fence, us);
 }
 
-/// The host's `Present`, `present`, timed as the title's ([`Why::Present`])
-/// or, `off_line`, the send thread's.
+/// The host's `Present`, `present`, after the wait of the swap chain's frame
+/// latency (`VICTORY_FRAME_LATENCY`, `crate::host::latency`); timed, both, as
+/// the title's ([`Why::Present`]) or, `off_line`, the send thread's.
 #[inline]
 pub(crate) fn presenting<T>(off_line: bool, present: impl FnOnce() -> T) -> T {
     #[cfg(feature = "diagnostics")]
     let began = Instant::now();
+    crate::host::latency::wait();
     let done = present();
     #[cfg(feature = "diagnostics")]
     add(if off_line { Why::PresentOffLine } else { Why::Present }, began.elapsed().as_micros() as u64);
@@ -518,7 +522,7 @@ pub(crate) fn line(frames: f64) {
          {:.2} ms of it after the landing that told them had begun; by the presents between the signal waited for and \
          the ask: not on a queue yet {:.2} ms, the same frame {:.2}, 1 {:.2}, 2 {:.2}, 3 or more {:.2}; spins on fence values \
          {:.2} ms in {:.1}; blocking fence waits {:.2} ms in {:.1}; settles {:.2} ms in {:.1}; the host's Present {:.2} ms \
-         (send thread {:.2}). Frames in flight: {:.1} queue signals told a frame, {:.2} ms after the title's Signal \
+         (send thread {:.2}){}. Frames in flight: {:.1} queue signals told a frame, {:.2} ms after the title's Signal \
          ({:.2} presents later, at most {:.0}); at a present sent ahead {:.2} frames not landed (at most {:.0})",
         event[1],
         event[0],
@@ -537,6 +541,7 @@ pub(crate) fn line(frames: f64) {
         settle[0],
         present[1],
         off_line[1],
+        crate::host::latency::frames().map_or(String::new(), |n| format!(", the swap chain's frame latency {n} (VICTORY_FRAME_LATENCY)")),
         told[0] / frames,
         mean(told[1], told[0]) / 1000.0,
         mean(told[2], told[0]),
