@@ -8,7 +8,7 @@ use super::*;
 use crate::shadow::Shadow;
 
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
-/// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
+/// of descriptor tables (`Step::Fill` with slots of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
 /// submission that depend on them. Only with the relay's second stage
 /// (`relay_exact`).
@@ -28,10 +28,11 @@ use crate::shadow::Shadow;
 /// What is done: a list of ours goes to the card in front of the
 /// submission's lists, in the same call. It copies the bytes read from the
 /// host copy that the flights write into a buffer of ours, and from there
-/// to the destination's host copy (a copy), or the fill's descriptor slot
-/// is pointed at that buffer (a fill; the slot is the fill's alone, the
+/// to the destination's host copy (a copy), or the fill's descriptor slots
+/// are pointed at that buffer (a fill; the slots are the fill's alone, the
 /// root signatures say such descriptors are volatile, and the list that
-/// names it has not gone to the card).
+/// names them has not gone to the card). A fill has several slots where
+/// views of the same bytes share it ([`FillTo::Slots`]).
 ///
 /// Why that is the value the CPU would have read after the wait. After the
 /// wait title memory holds, for every byte read, what the title wrote, or
@@ -254,8 +255,35 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
+    /// The descriptor slots that show the fill's memory, and nothing else
+    /// does (title heap, slot), in the order the views were made: each is
+    /// made to show our buffer instead. Two or more, where views of the same
+    /// bytes in one list share the fill (`VICTORY_CBV_ONCE_CARD`,
+    /// `HostList::constants_held`); one slot alone stays a [`FillTo::Slot`],
+    /// with nothing to allocate.
+    ///
+    /// Ported from another fork (GPL-3.0), where
+    /// `Slot` became `Slots` for every fill.
+    Slots(Vec<(usize, u32)>),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
+}
+
+/// Where the card puts the bytes of a fill it takes, in order: one op for
+/// each slot that shows them, or the buffer; all at the fill's one place in
+/// the buffer between, so the bytes are read once. (another fork's `fill_tos`
+/// returns them as a list; here they are handed out one by one, nothing
+/// allocated for the 3,000-11,000 fills of a frame.)
+fn fill_tos(to: &FillTo, mut each: impl FnMut(To)) {
+    match to {
+        &FillTo::Slot(heap, index) => each(To::Slot(heap, index)),
+        FillTo::Slots(slots) => {
+            for &(heap, index) in slots {
+                each(To::Slot(heap, index));
+            }
+        }
+        FillTo::Buffer(buffer) => each(To::Buffer(buffer.clone())),
+    }
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -789,12 +817,13 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
+/// `f` of where the bytes of the fill that is `step` (its list by address,
+/// its place in it) go, if the card can give them; under that list's lock
+/// (nothing cloned: a fill's slots may be many).
+fn fill_to<R>(runs: &[&HostList], step: (usize, usize), f: impl FnOnce(&FillTo) -> R) -> Option<R> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
     match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
+        Step::Fill(_, _, _, Some(to)) => Some(f(to)),
         _ => None,
     }
 }
@@ -807,6 +836,9 @@ struct Op {
     at: u64,
     level: u32,
     to: To,
+    /// A slot of a fill after its first ([`FillTo::Slots`]): the fill and
+    /// its bytes are the first op's, and counted there.
+    again: bool,
 }
 
 enum To {
@@ -1070,11 +1102,25 @@ impl Host {
                     held.retain(|&(s, l), _| !meet((s, s + l), (dst, dst + len)));
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
-                },
+                _ => {
+                    // One op for each slot of the fill, all reading its one
+                    // place (another fork).
+                    fill_to(runs, steps[i], |fill| {
+                        let mut again = false;
+                        fill_tos(fill, |to| {
+                            ops.push(Op {
+                                from: (from.clone(), src),
+                                len,
+                                at,
+                                level,
+                                to,
+                                again,
+                            });
+                            again = true;
+                        });
+                    });
+                    continue;
+                }
             };
             ops.push(Op {
                 from: (from, src),
@@ -1082,6 +1128,7 @@ impl Host {
                 at,
                 level,
                 to,
+                again: false,
             });
         }
         timed.part(1);
@@ -1184,10 +1231,12 @@ impl Host {
             None
         };
         timed.part(3);
+        // (Fills and their bytes once each, however many slots show them.)
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
-        DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
+        let fills = ops.iter().filter(|op| !op.again).count() - copies;
+        DONE[0].fetch_add(fills as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
-        DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        DONE[2].fetch_add(ops.iter().filter(|op| !op.again).map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -1227,7 +1276,7 @@ static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 fn noted(ops: &[Op]) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Default::default);
-    for op in ops {
+    for op in ops.iter().filter(|op| !op.again) {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
             To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
@@ -1366,6 +1415,25 @@ mod tests {
         // Ends that meet a boundary: no gap.
         let exact: Vec<_> = (0..3u64).map(|i| ('a', 1, i * 256, i * 256, 256)).collect();
         assert_eq!(join_reads(exact), [('a', 0, 0, 768)]);
+    }
+
+    /// The slots [`fill_tos`] hands out for `to`, in order.
+    fn slots_of(to: &FillTo) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        fill_tos(to, |to| match to {
+            To::Slot(heap, index) => out.push((heap, index)),
+            _ => panic!("a slot fill went somewhere else"),
+        });
+        out
+    }
+
+    /// (another fork) A fill several slots show re-points each of them, in
+    /// the order the views were made, not only the first: the others would
+    /// read scratch memory nothing filled. One slot alone is one op.
+    #[test]
+    fn a_fill_shown_by_several_slots_points_every_one_at_its_bytes() {
+        assert_eq!(slots_of(&FillTo::Slots(vec![(7, 1), (7, 2), (9, 1)])), [(7, 1), (7, 2), (9, 1)]);
+        assert_eq!(slots_of(&FillTo::Slot(7, 3)), [(7, 3)]);
     }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
