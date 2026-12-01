@@ -189,7 +189,9 @@ fn find_newer() {
         let placed: Vec<(u64, usize, u64, bool)> = entries
             .into_iter()
             .map(|(at, r)| {
-                // SAFETY: placed resources are kept for the run.
+                // SAFETY: placed resources are kept for the run, or
+                // (`super::shells`) freed minutes after they left the map
+                // these were copied from.
                 let res = unsafe { &*(r as *const super::Resource) };
                 (at, r, res.host.used.load(Relaxed), !super::fills(&res.desc))
             })

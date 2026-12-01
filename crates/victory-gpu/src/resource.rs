@@ -22,6 +22,10 @@ pub(crate) mod dead;
 /// `VICTORY_BLOCK_DRAIN`: idle host copies in drained texture blocks let go.
 #[cfg(windows)]
 mod drain;
+/// `VICTORY_PLACED_SHELLS`: placed textures without a host copy for minutes
+/// let go.
+#[cfg(windows)]
+pub(crate) mod shells;
 
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
@@ -1301,6 +1305,12 @@ struct Hosted {
     /// Not shrunk again before this (`crate::host::now_ms`): it grew back
     /// lately.
     keep_until: std::sync::atomic::AtomicU64,
+    /// Host copies made for it since it was made ([`hosted`]).
+    copies: std::sync::atomic::AtomicU32,
+    /// [`shells`]: since when (`crate::host::moment`; 0: not looked at yet)
+    /// it has been without a host copy, and its count of copies then.
+    shell_since: std::sync::atomic::AtomicU64,
+    shell_copies: std::sync::atomic::AtomicU32,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2373,6 +2383,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        // Under `made`'s lock: [`shells`] reads it there too.
+        r.host.copies.fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -3044,6 +3056,8 @@ fn eviction_room() -> u64 {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    // Its thread, once `VICTORY_PLACED_SHELLS` is on.
+    shells::start();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -4075,6 +4089,9 @@ fn hand_out_resource(
             shrunk: std::sync::atomic::AtomicBool::new(false),
             woken: std::sync::atomic::AtomicBool::new(false),
             keep_until: std::sync::atomic::AtomicU64::new(0),
+            copies: std::sync::atomic::AtomicU32::new(0),
+            shell_since: std::sync::atomic::AtomicU64::new(0),
+            shell_copies: std::sync::atomic::AtomicU32::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4320,7 +4337,9 @@ pub(crate) extern "system" fn create_at_address(
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address);
 /// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
+/// ([`let_go_idle`]) and made again on the next use. With
+/// `VICTORY_PLACED_SHELLS=1` a resource that has had no host copy for
+/// minutes leaves the map and is freed some minutes later ([`shells`]).
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -4349,7 +4368,8 @@ pub(crate) fn placed_same_memory() -> [u64; 2] {
     let entries: Vec<(u64, usize)> =
         PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&(at, _), &r)| (at, r)).collect();
     let made = |r: usize| {
-        // SAFETY: placed resources are kept for the run.
+        // SAFETY: placed resources are kept for the run, or (`shells`)
+        // freed minutes after they left the map this was copied from.
         let r = unsafe { &*(r as *const Resource) };
         r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(host, _)| host.bytes)
     };
@@ -4508,10 +4528,17 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
         (h >> 54) as usize
     });
+    // Answers remembered before [`shells`] took textures out of the map
+    // are not taken (read before the map is asked, as the answer is kept).
+    let epoch = shells::epoch();
     if let Some(slot) = slot {
         let hit = RECENT_PLACED.with(|r| {
             let r = r.borrow();
-            r.get(slot).copied().flatten().filter(|e| e.0 == address && e.1 == *desc).map(|e| e.2)
+            r.get(slot)
+                .copied()
+                .flatten()
+                .filter(|e| e.0 == address && e.1 == *desc && e.3 == epoch)
+                .map(|e| e.2)
         });
         if let Some(r) = hit {
             #[cfg(feature = "diagnostics")]
@@ -4528,7 +4555,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             if cache.is_empty() {
                 cache.resize(1 << 10, None);
             }
-            cache[slot] = Some((address, *desc, r as usize));
+            cache[slot] = Some((address, *desc, r as usize, epoch));
         });
     }
     found
@@ -4543,14 +4570,17 @@ pub(crate) static PLACED_LOOKS: [crate::striped::Striped; 3] = [const { crate::s
 
 thread_local! {
     /// This thread's recent [`texture_at`] answers, by (address, the
-    /// description as the title wrote it), direct-mapped.
-    static RECENT_PLACED: std::cell::RefCell<Vec<Option<(u64, [u32; 14], usize)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// description as the title wrote it), direct-mapped, with
+    /// [`shells::epoch`] when each was found.
+    static RECENT_PLACED: std::cell::RefCell<Vec<Option<(u64, [u32; 14], usize, u64)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether [`texture_at`] answers from a cache of the thread's own before the
 /// global map (`VICTORY_PLACED_CACHE=0`: the map every time). The map only
 /// ever gains entries (a placed texture's resource lives as long as the
-/// process), so an answer once found stays right. Each texture a draw reads
+/// process), so an answer once found stays right; with
+/// `VICTORY_PLACED_SHELLS` it loses some, and the answers found before that
+/// are not taken ([`shells::epoch`]). Each texture a draw reads
 /// went through the map's one mutex, from five recording threads at once
 /// (list review RC-1; recording is the title's critical path).
 /// Diagnostics: `VICTORY_AB=<s>,VICTORY_PLACED_CACHE`.

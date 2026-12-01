@@ -71,6 +71,13 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// The object's reference count now (another thread may change it at once).
+#[cfg(windows)]
+pub(crate) fn references(this: This) -> u32 {
+    // SAFETY: `this` is one of our objects, not freed yet.
+    unsafe { &*this }.refs.load(Ordering::Acquire)
+}
+
 /// Increments the reference count only if the object still has live references.
 pub(crate) fn add_ref_alive(this: This) -> bool {
     // SAFETY: `this` is one of our objects, not freed yet.

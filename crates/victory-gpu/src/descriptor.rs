@@ -2157,6 +2157,13 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Whether slots wait for the host copy of texture `resource`
+/// ([`WAITING`]): `crate::resource::shells` leaves such a texture be.
+#[cfg(windows)]
+pub(crate) fn waits_for(resource: usize) -> bool {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&resource)
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -2164,6 +2171,13 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    // Most textures have no entry (placed ones never do: their views are
+    // named whole): asked under the readers' lock first, as the writer's
+    // stops every recording thread that reads the table. (An entry made
+    // for a resource while it is being freed was a stale one either way.)
+    if !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
