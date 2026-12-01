@@ -74,6 +74,17 @@ impl Sony {
     }
 }
 
+/// The model of a pad we read, by vendor and product id, for the log;
+/// `None` for anything else.
+pub(super) fn model(vendor: u16, product: u16) -> Option<&'static str> {
+    Some(match (Sony::of(vendor, product)?, product) {
+        (_, 0x0DF2) => "DualSense Edge",
+        (_, DONGLE) => "DualShock 4 wireless adapter",
+        (Sony::DualShock4, _) => "DualShock 4",
+        (Sony::DualSense, _) => "DualSense",
+    })
+}
+
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
 /// eighths, 8 and above centred.
 fn hat(value: u8) -> u32 {
@@ -255,7 +266,7 @@ pub(super) fn rumble_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{pads, rumble, stop_rumble};
+pub(super) use host::{devices, pads, rumble, stop_rumble};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -808,6 +819,57 @@ mod host {
         None
     }
 
+    /// Every HID device present now, with its vendor and product ids and
+    /// whether it is on Bluetooth, asked on the calling thread (the scan
+    /// thread may not have run yet, or not at all: it starts only once
+    /// XInput lists no pad). Each is opened with no access rights and
+    /// shared reading and writing, which is enough to ask its ids and works
+    /// for a pad Steam Input or DS4Windows holds; nothing is read from or
+    /// sent to it. A few tens of milliseconds.
+    pub(in super::super) fn devices() -> Vec<super::super::HidDevice> {
+        hid_paths()
+            .into_iter()
+            .filter_map(|path| {
+                let mut name = path.clone();
+                name.push(0);
+                // SAFETY: a terminated path; no security attributes or
+                // template.
+                let handle = unsafe {
+                    CreateFileW(
+                        name.as_ptr(),
+                        0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+                let mut attributes = HIDD_ATTRIBUTES {
+                    Size: size_of::<HIDD_ATTRIBUTES>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: an open device and room for its attributes; the
+                // handle is ours and closed right after.
+                let known = unsafe {
+                    let known = HidD_GetAttributes(handle, &mut attributes);
+                    CloseHandle(handle);
+                    known
+                };
+                // The Bluetooth HID service in the path, as the scan reads it.
+                let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+                known.then(|| super::super::HidDevice {
+                    vendor: attributes.VendorID,
+                    product: attributes.ProductID,
+                    bluetooth: lower.contains("{00001124-"),
+                })
+            })
+            .collect()
+    }
+
     /// The device paths of the HID devices present, without terminators.
     fn hid_paths() -> Vec<Vec<u16>> {
         let mut paths = Vec::new();
@@ -1153,6 +1215,13 @@ mod tests {
         assert_eq!(Sony::of(0x054C, 0x0BA0), Some(Sony::DualShock4));
         assert_eq!(Sony::of(0x054C, 0x0268), None); // DualShock 3
         assert_eq!(Sony::of(0x045E, 0x0B12), None);
+        // The models the prompts' log names.
+        assert_eq!(model(0x054C, 0x0CE6), Some("DualSense"));
+        assert_eq!(model(0x054C, 0x0DF2), Some("DualSense Edge"));
+        assert_eq!(model(0x054C, 0x09CC), Some("DualShock 4"));
+        assert_eq!(model(0x054C, 0x0BA0), Some("DualShock 4 wireless adapter"));
+        assert_eq!(model(0x054C, 0x0268), None);
+        assert_eq!(model(0x045E, 0x0B12), None);
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then

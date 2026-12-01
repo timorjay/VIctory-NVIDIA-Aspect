@@ -37,6 +37,38 @@ pub(crate) fn stop_rumble() {
     }
 }
 
+/// A HID device present: its vendor and product ids, and whether it is
+/// connected over Bluetooth ([`hid_devices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HidDevice {
+    pub(crate) vendor: u16,
+    pub(crate) product: u16,
+    pub(crate) bluetooth: bool,
+}
+
+/// The HID devices present now, listed and asked their ids on the calling
+/// thread, each opened with no access rights and shared reading and writing
+/// (a pad Steam Input or DS4Windows holds still answers). For the button
+/// prompts' choice (`super::prompts`), which cannot wait for the
+/// PlayStation pads' scan thread.
+#[cfg(windows)]
+pub(crate) fn hid_devices() -> Vec<HidDevice> {
+    playstation::devices()
+}
+
+/// No HID devices off Windows.
+#[cfg(not(windows))]
+pub(crate) fn hid_devices() -> Vec<HidDevice> {
+    Vec::new()
+}
+
+/// The model of a PlayStation pad this module reads (DualShock 4, its
+/// wireless adapter, DualSense, DualSense Edge), by vendor and product id;
+/// `None` for any other device.
+pub(crate) fn playstation_model(vendor: u16, product: u16) -> Option<&'static str> {
+    playstation::model(vendor, product)
+}
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
