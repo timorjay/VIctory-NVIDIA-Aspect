@@ -442,11 +442,37 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// The priority the title's "highest" threads are given instead
+/// (`VICTORY_TITLE_HIGHEST=<-2..2>`; unset: as the title sets it).
+///
+/// The title runs six or seven job threads at "highest" that keep looking
+/// for work; where they take every core, the threads that record and submit
+/// the frame (ours, at normal) wait for them. On a 6-core i5 that froze the
+/// frame for 2-17 s, and `-1` took the frozen log lines from 22 of 32 to 0 of
+/// 300 (bymsec/victory-rx580 `bfe525a7f`, `rx580/NOTES.md`; written anew here).
+fn title_highest() -> Option<i32> {
+    static GIVEN: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *GIVEN.get_or_init(|| {
+        let given = std::env::var("VICTORY_TITLE_HIGHEST").ok()?.trim().parse::<i32>().ok()?.clamp(-2, 2);
+        tracing::info!(given, "the title's highest threads run at {given} (VICTORY_TITLE_HIGHEST)");
+        Some(given)
+    })
+}
+
+/// `asked` with the title's "highest" (2) given as `highest`, if any.
+fn highest_as(asked: i32, highest: Option<i32>) -> i32 {
+    const HIGHEST: i32 = 2;
+    match highest {
+        Some(given) if asked == HIGHEST => given,
+        _ => asked,
+    }
+}
+
+/// [`title_priority`], [`title_highest`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = if as_set { priority } else { highest_as(title_priority(priority), title_highest()) };
     if crate::fast::asked!("VICTORY_HLE_FAST_THREAD") {
         return given::set(thread, priority, |thread, priority| {
             // SAFETY: as below.
@@ -936,6 +962,14 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// `VICTORY_TITLE_HIGHEST` changes the title's "highest" only.
+    #[test]
+    fn only_the_highest_threads_are_given_another_priority() {
+        let given: Vec<i32> = [-1, 0, 1, 2, 15].into_iter().map(|p| highest_as(p, Some(-1))).collect();
+        assert_eq!(given, [-1, 0, 1, -1, 15]);
+        assert_eq!(highest_as(2, None), 2);
     }
 
     #[test]
