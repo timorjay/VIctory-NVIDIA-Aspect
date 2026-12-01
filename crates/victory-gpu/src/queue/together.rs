@@ -61,7 +61,11 @@
 //! What differs from a part sent alone: nothing on the card (same calls,
 //! same order, same host queue). The lists of a joined part wait in the
 //! held entries for the part in front to be prepared, which they did before
-//! as well, under the same lock.
+//! as well, under the same lock. The host submission lands once, when its
+//! last part has run; then each part's lists wait out `VICTORY_BURY_LAG` as
+//! an entry of their own, as alone (`crate::host`'s `held::Landed::of`;
+//! counted as one entry, a joined flight made the lag up to eight times the
+//! lists, and their tables' dynamic slots, and draws found none).
 //!
 //! `VICTORY_REFRESH_CHECK=1` finds host copies left stale, if any.
 

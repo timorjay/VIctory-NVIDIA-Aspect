@@ -3731,8 +3731,10 @@ struct Flight {
     fence: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
-    /// Several parts prepared together ([`Host::execute_parts`]).
-    joined: bool,
+    /// Where each part after the first begins in `order`, if several were
+    /// prepared together ([`Host::execute_parts`]): each is one entry of
+    /// [`Line::landed`] once it lands ([`held::Landed::of`]).
+    parts: Vec<usize>,
     /// The dynamic descriptor slots its lists' tables hold ([`held::slots_of`]:
     /// with diagnostics only, else 0).
     slots: u64,
@@ -3775,7 +3777,8 @@ struct Line {
     poke: bool,
     /// Host lists of settled flights, reset and given back outside the
     /// submission lock ([`land`]: a settle may run under a caller's own
-    /// locks).
+    /// locks): an entry a flight, or a part of one of several parts
+    /// ([`held::Landed::of`]), oldest first.
     landed: Vec<held::Landed>,
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
@@ -4271,6 +4274,9 @@ fn joins_asked() -> (usize, usize) {
 /// joined parts need, or while a view heap is short of dynamic slots
 /// (`crate::descriptor::host::slots_short`): joined parts hold their tables'
 /// slots together, and at the title's loading bursts that dropped draws.
+/// Once landed, each part's lists wait out [`bury_lag`] as an entry of their
+/// own, as alone ([`held::Landed::of`]): a joined flight counted as one entry
+/// had made the lag up to eight times the lists, and their slots.
 pub(crate) fn join_held() -> Option<(usize, usize)> {
     if !crate::asked!("VICTORY_JOIN_HELD") || !late() || !refresh_front() || crate::descriptor::host::slots_short() {
         return None;
@@ -4534,7 +4540,10 @@ pub(crate) fn settle_for_fence() {
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
+/// a queue does for the lists it ran (`crate::list::recycle`): all but the
+/// newest [`bury_lag`] entries of [`Line::landed`], a part of the title's
+/// submissions each, whether it went alone or with others
+/// ([`held::Landed::of`]).
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
@@ -6541,7 +6550,7 @@ impl Host {
                         own.landed();
                     }
                     crate::land::spent(crate::land::stat::RB_DONE, done_from);
-                    landed.extend(held::Landed::of(flight.lists, flight.order, flight.joined, flight.slots));
+                    landed.extend(held::Landed::of(flight.lists, flight.order, &flight.parts, flight.slots));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -6847,7 +6856,7 @@ impl Host {
                 fence: *target,
                 lists,
                 order,
-                joined,
+                parts: parts.to_vec(),
                 slots,
                 card: sent.card,
                 back: sent.back,
@@ -6898,7 +6907,7 @@ impl Host {
                 fence: *target,
                 lists: Vec::new(),
                 order: Vec::new(),
-                joined: false,
+                parts: Vec::new(),
                 slots: 0,
                 card: sent.card,
                 back: sent.back,
@@ -7060,7 +7069,7 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
-                        landed.extend(held::Landed::of(flight.lists, flight.order, flight.joined, flight.slots));
+                        landed.extend(held::Landed::of(flight.lists, flight.order, &flight.parts, flight.slots));
                     }
                     Late::Write(at, what, bytes) => {
                         what.write(at as *mut u8, bytes);
