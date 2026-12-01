@@ -679,7 +679,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Page mappings made aside and not done yet (`VICTORY_PAGE_MAP_ASIDE`):
         // this submission, of whatever queue, comes after them, as it would
         // after the title's call that mapped them in place ([`aside`]).
+        // (Looked at only once a mapping call has sent a batch aside: the
+        // module's own tests keep batches on their way without one.)
         if !this.is_null()
+            && SENT_ASIDE.load(Ordering::Relaxed)
             && let Some(asked) = aside::pending()
         {
             pages_behind(this, asked);
@@ -1362,6 +1365,7 @@ extern "system" fn copy_page_mappings(
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping asked for pages outside its pool"));
             }
+            SENT_ASIDE.store(true, Ordering::Relaxed);
             let number = aside::send(gathered);
             pages_behind(this, number);
             return S_OK;
@@ -1380,6 +1384,12 @@ extern "system" fn copy_page_mappings(
     }
     S_OK
 }
+
+/// Whether a mapping call of the title's has sent a batch aside
+/// ([`aside`]): until then a submission does not look for batches on their
+/// way.
+#[cfg(windows)]
+static SENT_ASIDE: AtomicBool = AtomicBool::new(false);
 
 /// Queue `this` stands behind the page mappings made aside up to batch
 /// `number` ([`aside`]): in the line of [`behind`], or in what it holds,
