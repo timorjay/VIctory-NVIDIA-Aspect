@@ -4850,7 +4850,7 @@ impl State {
                 if list_views
                     && shown.is_none()
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index, hold)
+                    && let Some((mut listed, place)) = host.make_listed(recording, words, index, hold)
                 {
                     let kind = entries()
                         .find(|u| u.table_offset_dwords / 8 == k)
@@ -4863,7 +4863,7 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
+                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words, place) {
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
@@ -4884,7 +4884,7 @@ impl State {
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
+                        crate::descriptor::host::note_listed(recording, words, place, listed);
                     }
                     continue;
                 }
