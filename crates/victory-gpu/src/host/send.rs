@@ -1014,6 +1014,9 @@ mod engine {
         let Some(fence) = FENCE.get() else {
             return Err(windows::core::Error::empty());
         };
+        // (The card's timeline names the wait behind the next batch.)
+        #[cfg(feature = "diagnostics")]
+        crate::host::card_time::queue_waited();
         // SAFETY: the caller's; our fence.
         unsafe { queue.Wait(&fence.0, value) }
     }

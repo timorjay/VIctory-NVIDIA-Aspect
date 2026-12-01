@@ -196,7 +196,7 @@ impl Host {
                 // send of title bytes so far is ahead of this fetch.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 sender::drain();
-                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                card_time::execute(&self.queue, card_time::FETCH, &[Some(list.cast()?)]);
                 let after = *order;
                 drop(order);
                 self.card_sent();

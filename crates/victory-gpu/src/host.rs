@@ -5124,6 +5124,8 @@ pub(crate) mod awake;
 mod beside;
 mod card_steps;
 mod card_rec;
+// The card's own time by batch and pass (VICTORY_GPU_TIMELINE; off).
+mod card_time;
 mod card_table;
 // A title write forgets only the copies refreshed ahead it touches (VICTORY_COPY_SCOPED; on).
 mod copy_scoped;
@@ -5915,7 +5917,7 @@ impl Host {
                                 fail(format_args!("the sends' copies could not be waited for ({e})"));
                             }
                             // SAFETY: a closed list of ours.
-                            unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
+                            unsafe { card_time::execute(&self.queue, card_time::SYNC, &[Some(list)]) };
                         }
                         Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
                     }
@@ -6391,7 +6393,7 @@ impl Host {
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 // Every flight in the line is on the queue (`sender`).
                 sender::drain();
-                self.queue.ExecuteCommandLists(&lists);
+                card_time::execute(&self.queue, card_time::FETCH, &lists);
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -6743,7 +6745,7 @@ impl Host {
                     }
                     list.Close()?;
                     sender::drain();
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    card_time::execute(&self.queue, card_time::FETCH, &[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -7555,6 +7557,8 @@ impl Host {
         pad();
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
+        #[cfg(feature = "diagnostics")]
+        let compare_at = card_time::around(self, &mut lists, &mut firsts, compare_at, runs, own.is_some());
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -8804,6 +8808,10 @@ impl HostList {
     pub(crate) fn used_pipeline(&self, name: &str) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
+            #[cfg(feature = "diagnostics")]
+            if pipelines.is_empty() {
+                card_time::first(self, name);
+            }
             pipelines.insert(name.to_owned());
         }
     }
@@ -12067,7 +12075,10 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
-        crate::copystat::presented();
+        {
+            crate::copystat::presented();
+            card_time::presented();
+        }
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -12558,6 +12569,8 @@ impl Host {
                 transition(&back, back_state, D3D12_RESOURCE_STATE_PRESENT),
             ]);
             copy.close();
+            #[cfg(feature = "diagnostics")]
+            let _ours = card_time::ours("the present's copy, overlay and panel");
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);

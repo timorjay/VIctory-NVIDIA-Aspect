@@ -857,7 +857,7 @@ impl Job {
         let recorded = unsafe { self.record(kit) };
         match recorded {
             // SAFETY: a closed list of ours.
-            Ok(list) => unsafe { host.queue.ExecuteCommandLists(&[Some(list)]) },
+            Ok(list) => unsafe { super::card_time::execute(&host.queue, super::card_time::MERGE, &[Some(list)]) },
             Err(e) => {
                 // SAFETY: our queue and fence.
                 let _ = unsafe { host.queue.Signal(&kit.fence, self.value) };
