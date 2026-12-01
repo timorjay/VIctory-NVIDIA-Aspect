@@ -28,6 +28,10 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 // Small upload and shared buffers (plan item 7a).
 pub(crate) mod small;
 
+// Sparse texture blocks drained (`VICTORY_BLOCK_DRAIN`), and what the
+// blocks hold.
+pub(crate) mod drain;
+
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
@@ -49,6 +53,8 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// free then too ([`small::room`]).
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+    // Sparse blocks marked for draining, or unmarked (`VICTORY_BLOCK_DRAIN`).
+    drain::tick(memory);
     let ms = block_idle_ms();
     if ms > 0 {
         // The blocks made ahead stay ([`ahead`]), and [`SPARE`] at least.
@@ -242,6 +248,11 @@ struct Block<B> {
     since: u64,
     /// Since when it has held no piece (ms; `u64::MAX`: it holds some).
     empty_since: u64,
+    /// Since when it is drained: no new piece is cut from it (ms; 0: it is
+    /// not; [`drain`]).
+    draining: u64,
+    /// Not drained again before this (ms; [`drain`]).
+    drain_rest: u64,
 }
 
 struct Pool<B> {
@@ -299,6 +310,7 @@ impl<B: Clone> Pool<B> {
             let mut best: Option<(usize, (bool, u64))> = None;
             for (i, block) in self.blocks.iter().enumerate() {
                 if let Some(block) = block
+                    && block.draining == 0
                     && ripe.is(block)
                     && block.free.fits(len, align)
                 {
@@ -314,6 +326,7 @@ impl<B: Clone> Pool<B> {
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
+                    && block.draining == 0
                     && ripe.is(block)
                     && let Some(start) = block.free.take(len, align)
                 {
@@ -323,9 +336,13 @@ impl<B: Clone> Pool<B> {
             }
         }
         if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            // The one that has been there the longest (not a drained one).
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.as_ref().filter(|b| b.draining == 0).map(|b| (b.made, i)))
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
@@ -367,7 +384,16 @@ impl<B: Clone> Pool<B> {
         };
         let size = self.block();
         let now = crate::host::now_ms();
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), used_to: 0, made, since: now, empty_since: now });
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(size),
+            used_to: 0,
+            made,
+            since: now,
+            empty_since: now,
+            draining: 0,
+            drain_rest: 0,
+        });
         i
     }
 
@@ -440,6 +466,11 @@ impl<B: Clone> Pool<B> {
                     any = true;
                     if block.empty_since == u64::MAX {
                         block.empty_since = now;
+                    }
+                    // Drained: done, before it can go ([`drain`]).
+                    if block.draining != 0 {
+                        block.draining = 0;
+                        drain::emptied(piece.block);
                     }
                 }
             }
@@ -530,6 +561,13 @@ pub(crate) fn memory() -> [u64; 2] {
         staging.blocks() as u64 * (size >> 20)
     };
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), staging]
+}
+
+/// For the memory line: the texture blocks by what they hold
+/// ([`Pool::occupancy`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn occupancy() -> [u64; 12] {
+    lock(&TEXTURES).occupancy()
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped;
@@ -747,6 +785,8 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    /// The texture's address, which [`drain`] keeps its block by.
+    texture: usize,
 }
 
 struct Methods([*const (); 3]);
@@ -784,6 +824,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            drain::gone(gone.texture);
             lock(&TEXTURES).give(gone.piece, now());
         }
         left
@@ -812,14 +853,20 @@ fn made_now(texture: &ID3D12Resource) {
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        texture: texture.as_raw() as usize,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
         if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
+            // under a texture that may be alive; nor drained ([`drain`]).
+            drain::gone(texture.as_raw() as usize);
             std::mem::forget(object);
         }
     }
@@ -880,6 +927,8 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            // (Noted before the texture can go: its going takes it out.)
+            drain::made_in(made.as_raw() as usize, piece.block);
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]

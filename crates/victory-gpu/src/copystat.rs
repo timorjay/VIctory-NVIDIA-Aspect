@@ -902,6 +902,33 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        // What the texture blocks hold: the free bytes of a block that holds
+        // a piece are the card's memory in use all the same.
+        let o = crate::pool::occupancy();
+        let drained: Vec<u64> = crate::pool::drain::DRAINED.iter().map(|d| d.load(Relaxed)).collect();
+        tracing::info!(
+            "memory, texture blocks by what they hold: {} empty ({:.0} MB), {} a quarter or less ({:.0} MB free in \
+             them), {} to a half ({:.0} MB free), {} to three quarters ({:.0} MB free), {} more ({:.0} MB free); \
+             drained (VICTORY_BLOCK_DRAIN): {} marked now ({:.0} MB free in them), since the start {} marked, {} \
+             emptied, {} given up, {} host copies let go {:.0} MB",
+            o[0],
+            mb(o[1]),
+            o[2],
+            mb(o[3]),
+            o[4],
+            mb(o[5]),
+            o[6],
+            mb(o[7]),
+            o[8],
+            mb(o[9]),
+            o[10],
+            mb(o[11]),
+            drained[0],
+            drained[1],
+            drained[2],
+            drained[3],
+            mb(drained[4]),
+        );
         let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
         tracing::info!(
             "memory, small buffers in blocks (VICTORY_SMALL_BUFFER_POOL): {uploads} MB of blocks of upload buffers ({uploads_held} MB held by buffers), {shared} MB of blocks of shared buffers ({shared_held} MB held)"
