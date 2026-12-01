@@ -130,6 +130,10 @@ $settings = @{
     # (LISTED_PLACE), and one list call in 16 timed instead of every one (RECORD_SAMPLED). Same draws either way. In-run
     # (1 Dec): frame -0.82 +- 0.74 and -0.09 +- 0.69 ms, recording threads' time -5.6 and -6.3 ms, CPU -11 and -13 ms.
     VICTORY_LISTED_PLACE = '1'; VICTORY_RECORD_SAMPLED = '1'
+    # An indirect execution's own work cut where it changes nothing: a batched call skips the window bookkeeping, a mesh
+    # call looks for a launch stage only with MESH_LAUNCH on (INDIRECT_LEAN, 79f620aa). In-run (1 Dec, 33 phases): frame
+    # -0.22 +- 0.14 ms, CPU -6.4 ms.
+    VICTORY_INDIRECT_LEAN = '1'
     # Not VICTORY_JOIN_HELD (plan item M3, -0.4 ms of frame in-run): with it, draws were dropped for want of
     # dynamic descriptor slots, thousands at loading and 17-28 a frame in play (1 Dec, counted on the tables line),
     # also with its wait while slots are short. Off until that is fixed.
