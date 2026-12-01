@@ -3106,15 +3106,20 @@ fn protects(what: usize, n: u64) {
 }
 
 /// Counts a write fault of the title's code on a guarded block, and its time
-/// in the handler, when dropped.
+/// in the handler, when dropped: in all, and by the class of the memory at
+/// the faulting address (`crate::classes`, plan item M2).
 #[cfg(feature = "diagnostics")]
-struct FaultTimed(std::time::Instant);
+struct FaultTimed(std::time::Instant, usize);
 
 #[cfg(feature = "diagnostics")]
 impl Drop for FaultTimed {
     fn drop(&mut self) {
+        let ns = self.0.elapsed().as_nanos() as u64;
         protects(0, 1);
-        protects(1, self.0.elapsed().as_nanos() as u64);
+        protects(1, ns);
+        let class = crate::classes::of(self.1);
+        crate::classes::add(class, crate::classes::Count::Faults, 1);
+        crate::classes::add(class, crate::classes::Count::FaultNs, ns);
     }
 }
 
@@ -3431,6 +3436,9 @@ fn open_unlocked(block: usize) -> bool {
         if done {
             protects(3, (changed.1 - changed.0) as u64);
             protects(4, (changed.1 - changed.0 - 1) as u64);
+            let class = crate::classes::of(changed.0 * BLOCK);
+            crate::classes::add(class, crate::classes::Count::Opens, 1);
+            crate::classes::add(class, crate::classes::Count::Opened, (changed.1 - changed.0) as u64);
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -4887,6 +4895,7 @@ fn alias_change(g: &mut Guards, first: usize, last: usize) -> bool {
         tally(8, ns);
         protects(7, 1);
         protects(10, ns);
+        crate::classes::add_at(first * BLOCK, crate::classes::Count::Shuts, 1);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         for block in first..last {
@@ -4896,7 +4905,10 @@ fn alias_change(g: &mut Guards, first: usize, last: usize) -> bool {
             crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
         }
         #[cfg(feature = "diagnostics")]
-        protects(8, (last - first) as u64);
+        {
+            protects(8, (last - first) as u64);
+            crate::classes::add_at(first * BLOCK, crate::classes::Count::Shut, (last - first) as u64);
+        }
         return true;
     }
     if done {
@@ -4941,6 +4953,11 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             protects(7, 1);
             protects(10, ns);
             protects(if done { 8 } else { 15 }, if done { (to - from) as u64 } else { 1 });
+            let class = crate::classes::of(from * BLOCK);
+            crate::classes::add(class, crate::classes::Count::Shuts, 1);
+            if done {
+                crate::classes::add(class, crate::classes::Count::Shut, (to - from) as u64);
+            }
         }
         // Read-only by our hand, and nothing opened them since (`SHUT`).
         if done {
@@ -5124,6 +5141,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         tally(8, started.elapsed().as_nanos() as u64);
         protects(11, blocks.len() as u64);
         protects(12, blocks.len() as u64);
+        crate::classes::add_at(blocks[0] * BLOCK, crate::classes::Count::Unguarded, blocks.len() as u64);
     }
 }
 
@@ -6358,7 +6376,7 @@ pub(crate) fn install() {
         let block = at / BLOCK;
         // (Counted and timed when the handler is done with it: `fault_line`.)
         #[cfg(feature = "diagnostics")]
-        let _timed = (ours.is_none() && PROTECTED.any(block, block + 1)).then(|| FaultTimed(entered));
+        let _timed = (ours.is_none() && PROTECTED.any(block, block + 1)).then(|| FaultTimed(entered, at));
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.

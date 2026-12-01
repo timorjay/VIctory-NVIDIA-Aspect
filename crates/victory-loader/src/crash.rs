@@ -240,7 +240,8 @@ fn clwb_len(code: &[u8]) -> Option<usize> {
 /// An exception costs about a microsecond and the title writes back whole
 /// buffers this way while it loads, so the loop is done in one: `clwb` has
 /// nothing to do on the PC, `base` ends past `limit` as the last pass leaves it.
-struct ClwbLoop {
+/// (`crate::flush_sites` counts these loops in the title's code.)
+pub(crate) struct ClwbLoop {
     base: u8,
     limit: u8,
     /// Bytes from `clwb` to the instruction after `jbe`.
@@ -260,7 +261,7 @@ fn clwb_loop_end(base: u64, limit: u64) -> Option<u64> {
     (end > limit).then_some(end)
 }
 
-fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
+pub(crate) fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
     // clwb [base]: 66 [40|41] 0f ae, ModRM mod 00, reg 6, no SIB or displacement.
     let (rex, at) = match code.get(1)? {
         0x40 | 0x41 => (code[1], 2),
