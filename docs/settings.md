@@ -505,6 +505,12 @@ Also in, off by default:
   (`VICTORY_THREAD_METER=0`: not), each kind of sampler the title asks for, and a
   warning when the pipeline library nears NVIDIA's shader-code heap.
   `VICTORY_AB` can now switch `VICTORY_REAPER` and `VICTORY_WIDE_SPIN` too.
+- `VICTORY_AB=keys,<switch>[,<switch>[,<switch>]]` (diagnostics builds): for
+  picture checks in a played session, F5, F6 and F7 flip the first, second and
+  third switch (any `VICTORY_AB` can switch), with the title's window in front.
+  All start off. With `VICTORY_OVERLAY=1` the box's last line says which are
+  on (`PIPES 0  AB F5:1 F6:0`); the log names each flip (`A/B key F5: ... on`)
+  and gives each state's frame times as an A/B phase.
 - `VICTORY_CAPTURE_TRIGGER=<file>` (diagnostics builds): the next frame is
   captured when that file appears, as with F9; `VICTORY_CAPTURE_POWERS_UNTIL=<n>`
   leaves out the powers of two above frame n. `scripts\autotest.ps1` uses both.

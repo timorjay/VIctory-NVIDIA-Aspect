@@ -93,6 +93,9 @@ pub(super) struct Numbers {
     pub(super) dropped: f64,
     /// Host pipelines queued and not made yet (`crate::pipeline::making`).
     pub(super) making: u64,
+    /// With `VICTORY_AB=keys,...` (diagnostics): whether the switch F5, F6,
+    /// F7 flips is on (`crate::ab::keyed`); `None`: no such switch.
+    pub(super) keyed: [Option<bool>; 3],
 }
 
 /// `v`, made a number the box can show: not below 0, nor NaN.
@@ -140,7 +143,17 @@ fn text(n: &Numbers, memory: Option<[u64; 4]>) -> [String; ROWS as usize] {
             }
             None => "VRAM -".to_owned(),
         },
-        format!("PIPELINES BEING MADE {}", count(n.making as f64)),
+        if n.keyed.iter().any(Option::is_some) {
+            let keys: String = n
+                .keyed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, on)| on.map(|on| format!(" F{}:{}", 5 + i, u8::from(on))))
+                .collect();
+            format!("PIPES {}  AB{keys}", count(n.making as f64))
+        } else {
+            format!("PIPELINES BEING MADE {}", count(n.making as f64))
+        },
     ]
 }
 
@@ -537,6 +550,7 @@ mod tests {
             draws: v,
             dropped: v,
             making,
+            keyed: [None; 3],
         }
     }
 
@@ -568,15 +582,17 @@ mod tests {
                     Some([11 * gb, 10 * gb, 16 * gb, gb / 3]),
                     Some([u64::MAX; 4]),
                 ] {
-                    for line in text(&numbers(v, making), memory) {
-                        assert!(
-                            line.len() <= COLUMNS as usize,
-                            "{line:?} is longer than {COLUMNS}"
-                        );
-                        assert!(
-                            line.bytes().all(drawable),
-                            "{line:?} has a character without a picture"
-                        );
+                    for keyed in [[None; 3], [Some(true), Some(false), Some(true)], [Some(false), None, None]] {
+                        for line in text(&Numbers { keyed, ..numbers(v, making) }, memory) {
+                            assert!(
+                                line.len() <= COLUMNS as usize,
+                                "{line:?} is longer than {COLUMNS}"
+                            );
+                            assert!(
+                                line.bytes().all(drawable),
+                                "{line:?} has a character without a picture"
+                            );
+                        }
                     }
                 }
             }
@@ -591,6 +607,7 @@ mod tests {
             draws: 3412.4,
             dropped: 0.0,
             making: 123,
+            keyed: [None; 3],
         };
         let gb = 1u64 << 30;
         let memory = Some([11 * gb + gb / 2, 5 * gb + gb / 5, 16 * gb, gb / 3]);
@@ -604,6 +621,8 @@ mod tests {
             ]
         );
         assert_eq!(text(&n, None)[2], "VRAM -");
+        let keyed = Numbers { keyed: [Some(true), Some(false), None], ..n };
+        assert_eq!(text(&keyed, None)[3], "PIPES 123  AB F5:1 F6:0");
     }
 
     #[test]

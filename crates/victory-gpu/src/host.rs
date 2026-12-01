@@ -11948,7 +11948,11 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         if overlay::on() {
             let making = crate::pipeline::making();
-            self.overlay = Some(overlay::Numbers { fps, ms, draws, dropped, making });
+            #[cfg(feature = "diagnostics")]
+            let keyed = crate::ab::keyed();
+            #[cfg(not(feature = "diagnostics"))]
+            let keyed = [None; 3];
+            self.overlay = Some(overlay::Numbers { fps, ms, draws, dropped, making, keyed });
         }
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
