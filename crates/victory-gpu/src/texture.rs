@@ -374,6 +374,20 @@ fn partial() -> bool {
     crate::asked!("VICTORY_TEXTURE_PARTIAL")
 }
 
+/// Whether a texture whose row of layout blocks is wider than 512 KiB (a
+/// 4096-wide texture of 64 KiB blocks: about 2 MB) is detiled a band of
+/// about 256 KiB of block columns at a time over the rows of a block,
+/// instead of a whole row at a time, which let a block's cache lines go
+/// before the next row came back to them (`VICTORY_DETILE_BANDS=1`; off by
+/// default; also by `VICTORY_AB`, from the next texture detiled).
+/// `victory_formats::texture::Layout::walk_bands`; the bytes are the same
+/// either way (its test compares both orders over many layouts). 1.1-2.4x
+/// the detiling's speed on 4096-square layouts in the source
+/// (trustno1-coder/VIctory-NVIDIA PR #4545).
+fn detile_bands() -> bool {
+    crate::asked!("VICTORY_DETILE_BANDS")
+}
+
 /// Whether a new staging buffer lies in CPU write-back memory (the shared
 /// buffers' custom heap, `D3D12_CPU_PAGE_PROPERTY_WRITE_BACK`,
 /// `D3D12_MEMORY_POOL_L0`) instead of the upload heap, which is
@@ -2794,6 +2808,9 @@ impl Staging {
 
     /// [`Staging::detile`] on the PC, into `room`.
     fn detile_here(&self, room: &StagingMemory, tiled: &[u8]) {
+        // (A plain read when it is what it was: an A/B's turn reaches the
+        // next texture detiled.)
+        victory_formats::texture::set_detile_bands(detile_bands());
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.

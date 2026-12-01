@@ -709,7 +709,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, Part::default())
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, Part::default(), bands())
     }
 
     /// [`Layout::detile`] of a part of the subresource ([`Part`]): a band of
@@ -726,7 +726,7 @@ impl Layout {
         depth_pitch: usize,
         part: Part<'_>,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, part)
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, part, bands())
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -739,10 +739,13 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, Part::default())
+        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, Part::default(), bands())
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
+    /// `bands`: the tiled modes a band of block columns at a time
+    /// ([`Layout::walk_bands`], with its pass and in-cache sizes), else a
+    /// whole row at a time.
     #[allow(clippy::too_many_arguments)]
     fn walk<const DETILE: bool>(
         &self,
@@ -753,6 +756,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
         part: Part<'_>,
+        bands: Option<Bands>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
@@ -846,6 +850,12 @@ impl Layout {
             self.walk_written(src, dst, m, first, (y0, y1), row_pitch, depth_pitch, &runs, written);
             return Ok(());
         }
+        if let Some(bands) = bands
+            && !linear
+        {
+            self.walk_bands::<DETILE>(src, dst, m, first, (y0, y1), row_pitch, depth_pitch, (body, last), chunk_size, bands);
+            return Ok(());
+        }
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -873,6 +883,91 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    /// [`Layout::walk`] of a tiled mode with [`Bands`] (`VICTORY_DETILE_BANDS`):
+    /// the same copies, each once and to the same place, in another order.
+    /// A whole row at a time, a row of 64 KiB blocks of a wide texture is
+    /// about 2 MB (4096 elements of 4 bytes, 128 rows), so a block's cache
+    /// lines were evicted before the next row came back to them. Here a row
+    /// of blocks larger than [`Bands::in_cache`] is walked a band of block
+    /// columns at a time (about [`Bands::pass`] bytes of blocks), over all of
+    /// the rows of a block, before the next band; a smaller one keeps the row
+    /// order. No two (row, run) copies overlap, so the order is free: the
+    /// result is byte-identical either way (tested over many layouts, both
+    /// directions). The equal runs are copied by their chunk number in the
+    /// row (4 bytes to read a copy instead of a 24-byte run), 4-byte runs
+    /// (3D textures of 1- and 2-byte elements) by a fixed-size copy as 8, 16
+    /// and 32 are.
+    ///
+    /// Source: trustno1-coder/VIctory-NVIDIA PR #4545 by Alilou92 (its
+    /// `walk`, b7149af7), here beside the row order rather than instead of it,
+    /// and over [`Part::rows`]'s bands of rows too.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_bands<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        (y0, y1): (u32, u32),
+        row_pitch: usize,
+        depth_pitch: usize,
+        (body, last): (&[(usize, usize, usize)], &[(usize, usize, usize)]),
+        chunk_size: Option<usize>,
+        bands: Bands,
+    ) {
+        let n = self.desc.element_bytes as usize;
+        let [bw, bh, _] = self.block;
+        let bh = bh.max(1);
+        // The equal runs as chunk numbers. Runs of a size without a
+        // fixed-size copy keep the byte ranges.
+        let chunks = chunk_size.filter(|size| matches!(size, 4 | 8 | 16 | 32)).and_then(|size| {
+            let index = body.iter().map(|&(offset, ..)| u32::try_from(offset / size).ok()).collect::<Option<Vec<u32>>>()?;
+            Some((size, index))
+        });
+        // Runs a pass: those of about `pass` bytes of block columns.
+        let band_bytes = u64::from(m.pitch) * u64::from(bh) * n as u64;
+        let group = match chunk_size {
+            Some(size) if band_bytes > bands.in_cache && size > 0 => {
+                let columns = (bands.pass >> self.alignment.trailing_zeros()).max(1) as usize;
+                (columns * bw as usize * n / size).max(1)
+            }
+            _ => body.len().max(1),
+        };
+        for z in 0..m.depth {
+            let (s, inner) = self.split(first + z);
+            let base = u64::from(s) * self.slice_size + m.offset;
+            let linear_slice = z as usize * depth_pitch;
+            for top in (y0..y1).step_by(bh as usize) {
+                let rows = top..(top + bh).min(y1);
+                for (g, runs) in body.chunks(group).enumerate() {
+                    let first_run = g * group;
+                    for y in rows.clone() {
+                        let linear_row = linear_slice + (y - y0) as usize * row_pitch;
+                        let tiled_row = (base + self.row(m, y, inner)) as usize;
+                        match &chunks {
+                            Some((size, index)) if tiled_row.is_multiple_of(*size) => {
+                                let index = &index[first_run..][..runs.len()];
+                                let at = linear_row + first_run * size;
+                                match size {
+                                    4 => copy_chunks::<4, DETILE>(src, dst, index, tiled_row, at),
+                                    8 => copy_chunks::<8, DETILE>(src, dst, index, tiled_row, at),
+                                    16 => copy_chunks::<16, DETILE>(src, dst, index, tiled_row, at),
+                                    _ => copy_chunks::<32, DETILE>(src, dst, index, tiled_row, at),
+                                }
+                            }
+                            _ => copy_runs::<0, DETILE>(src, dst, runs, tiled_row, linear_row),
+                        }
+                    }
+                }
+                for y in rows {
+                    let linear_row = linear_slice + (y - y0) as usize * row_pitch;
+                    let tiled_row = (base + self.row(m, y, inner)) as usize;
+                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                }
+            }
+        }
     }
 
     /// [`Layout::walk`]'s detiling with [`Part::written`]: an element is
@@ -969,6 +1064,41 @@ pub struct Part<'a> {
     pub written: Option<&'a dyn Fn(u64, u64) -> bool>,
 }
 
+/// How [`Layout::walk_bands`] cuts a wide row of blocks.
+#[derive(Clone, Copy, Debug)]
+struct Bands {
+    /// Bytes of blocks a pass over the rows of a block (at least one block).
+    pass: u64,
+    /// A row of blocks of at most this many bytes is copied a whole row at a
+    /// time, as before.
+    in_cache: u64,
+}
+
+/// The sizes of the source: about 256 KiB a pass, so small blocks don't pay
+/// the per-group cost on every row; rows of blocks up to 512 KiB fit in the
+/// cache anyway.
+const BANDS: Bands = Bands { pass: 256 << 10, in_cache: 512 << 10 };
+
+/// `VICTORY_DETILE_BANDS` as the runtime last set it ([`set_detile_bands`]).
+static DETILE_BANDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`Layout::detile`], [`Layout::detile_part`] and [`Layout::tile`]
+/// walk wide rows of blocks a band of block columns at a time
+/// ([`Layout::walk_bands`]); off by default (whole rows, as before). The
+/// output is the same either way; for a switch that may change while the
+/// title runs (an A/B), set at each texture's detiling.
+pub fn set_detile_bands(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (Read first: the threads that detile set it each time, mostly to what it is.)
+    if DETILE_BANDS.load(Relaxed) != on {
+        DETILE_BANDS.store(on, Relaxed);
+    }
+}
+
+fn bands() -> Option<Bands> {
+    DETILE_BANDS.load(std::sync::atomic::Ordering::Relaxed).then_some(BANDS)
+}
+
 fn copy_run<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
@@ -1009,6 +1139,33 @@ fn copy_runs<const N: usize, const DETILE: bool>(
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
             tiled[(tiled_row + offset) / N] = *input;
+        }
+    }
+}
+
+/// [`Layout::walk_bands`]: equal runs of `N` bytes, contiguous in linear
+/// memory from `linear`, by their chunk number in the row (`tiled_row` a
+/// multiple of `N`). Seen as arrays, only the tiled chunk needs a bounds
+/// check per copy. (trustno1-coder/VIctory-NVIDIA PR #4545.)
+fn copy_chunks<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    index: &[u32],
+    tiled_row: usize,
+    linear: usize,
+) {
+    let row = tiled_row / N;
+    if DETILE {
+        let tiled = &src.as_chunks::<N>().0[row..];
+        let out = dst[linear..][..index.len() * N].as_chunks_mut::<N>().0;
+        for (out, &i) in out.iter_mut().zip(index) {
+            *out = tiled[i as usize];
+        }
+    } else {
+        let tiled = &mut dst.as_chunks_mut::<N>().0[row..];
+        let input = src[linear..][..index.len() * N].as_chunks::<N>().0;
+        for (input, &i) in input.iter().zip(index) {
+            tiled[i as usize] = *input;
         }
     }
 }
@@ -1927,5 +2084,128 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A layout for [`banded_walks_are_byte_identical_to_whole_rows`]: any
+    /// mode [`Layout::walk`] copies without XOR, any element size, odd sizes,
+    /// mips and tails, arrays, 3D, block-compressed; now and then a wide one.
+    fn random_layout(seed: &mut u64) -> Option<Desc> {
+        let swizzles = [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ];
+        let swizzle = swizzles[(noise(seed) % swizzles.len() as u64) as usize];
+        let n = 1u32 << (noise(seed) % 5);
+        let (width, height) = if noise(seed).is_multiple_of(20) {
+            (1024 + (noise(seed) % 3073) as u32, 1 + (noise(seed) % 24) as u32)
+        } else {
+            (1 + (noise(seed) % 200) as u32, 1 + (noise(seed) % 96) as u32)
+        };
+        let mut d = desc(width, height, 1, n, swizzle);
+        match noise(seed) % 6 {
+            0 => {
+                d.dimension = Dimension::Tex3d;
+                d.width = d.width.min(96);
+                d.height = d.height.min(64);
+                d.depth = 1 + (noise(seed) % 24) as u32;
+            }
+            1 => d.depth = 2 + (noise(seed) % 2) as u32,
+            _ => {}
+        }
+        if n >= 8 && noise(seed).is_multiple_of(4) {
+            d.block = 4;
+        }
+        let largest = d.width.max(d.height).max(if d.dimension == Dimension::Tex3d { d.depth } else { 1 });
+        d.mips = 1 + (noise(seed) % u64::from(32 - largest.leading_zeros())) as u32;
+        Layout::new(&d).ok().map(|_| d)
+    }
+
+    /// [`Layout::walk_bands`] gives, byte for byte, what the row order gives,
+    /// both ways (detiling into padded rows over what they held, tiling into
+    /// a texture over what it held), whole subresources and bands of rows
+    /// ([`Part::rows`]): over [`part_cases`], wide layouts where the source's
+    /// sizes cut the rows (4096 and 2048 elements of 64 KiB blocks), and
+    /// 1,200 random layouts, each with the source's sizes and with bands of
+    /// one block column and of three blocks cut from every row.
+    #[test]
+    fn banded_walks_are_byte_identical_to_whole_rows() {
+        let mut seed = 0x0bad_5eed_d00d_f00d;
+        let mut cases = part_cases();
+        cases.push(desc(4096, 128, 1, 4, Swizzle::SW_64KB_S));
+        cases.push(desc(4096, 256, 3, 4, Swizzle::SW_64KB_D));
+        cases.push(Desc { block: 4, ..desc(4096, 4096, 1, 16, Swizzle::SW_64KB_D) });
+        cases.push(desc(2048, 70, 2, 16, Swizzle::SW_64KB_D));
+        cases.push(desc(4096, 33, 1, 1, Swizzle::SW_64KB_S));
+        cases.push(Desc { dimension: Dimension::Tex3d, depth: 64, ..desc(256, 256, 1, 1, Swizzle::SW_64KB_S) });
+        cases.push(Desc { dimension: Dimension::Tex3d, depth: 64, ..desc(256, 256, 1, 2, Swizzle::SW_4KB_S) });
+        let mut random = 0;
+        while random < 1200 {
+            if let Some(d) = random_layout(&mut seed) {
+                cases.push(d);
+                random += 1;
+            }
+        }
+        let mut banded_rows = 0u64;
+        for d in cases {
+            let l = Layout::new(&d).unwrap();
+            let configs =
+                [BANDS, Bands { pass: 0, in_cache: 0 }, Bands { pass: 3 * l.alignment, in_cache: 0 }];
+            let size = l.size as usize;
+            let k = noise(&mut seed) | 1;
+            let tiled: Vec<u8> = (0..size as u64).map(|i| (i.wrapping_mul(k) >> 29) as u8).collect();
+            let n = d.element_bytes as usize;
+            let slices = if d.dimension == Dimension::Tex3d { 1 } else { d.depth };
+            for slice in 0..slices {
+                for (mip, m) in l.mips.iter().enumerate() {
+                    let mip = mip as u32;
+                    let row = m.width as usize * n + (noise(&mut seed) % 9) as usize;
+                    let plane = row * m.height as usize + (noise(&mut seed) % 5) as usize;
+                    let len = plane * m.depth as usize;
+                    let whole = Part::default();
+                    // Detiling, over rows that held something else.
+                    let mut old = vec![0xcc; len];
+                    l.walk::<true>(&tiled, &mut old, mip, slice, row, plane, whole, None).unwrap();
+                    for bands in configs {
+                        let mut new = vec![0xcc; len];
+                        l.walk::<true>(&tiled, &mut new, mip, slice, row, plane, whole, Some(bands)).unwrap();
+                        assert!(new == old, "detile {d:?} mip {mip} slice {slice} {bands:?}");
+                    }
+                    // A band of rows of its own.
+                    if m.depth == 1 && m.height > 1 {
+                        let from = (noise(&mut seed) % u64::from(m.height)) as u32;
+                        let to = from + 1 + (noise(&mut seed) % u64::from(m.height - from)) as u32;
+                        let rows = Part { rows: Some((from, to)), written: None };
+                        let band = (to - from) as usize * row;
+                        let mut old = vec![0x3c; band];
+                        l.walk::<true>(&tiled, &mut old, mip, slice, row, band, rows, None).unwrap();
+                        for bands in configs {
+                            let mut new = vec![0x3c; band];
+                            l.walk::<true>(&tiled, &mut new, mip, slice, row, band, rows, Some(bands)).unwrap();
+                            assert!(new == old, "band {from}..{to} {d:?} mip {mip} slice {slice} {bands:?}");
+                        }
+                    }
+                    // Tiling, over a texture that held something else.
+                    let linear: Vec<u8> = (0..len as u64).map(|i| (i.wrapping_mul(k ^ 0xa5a5) >> 31) as u8).collect();
+                    let mut old = tiled.clone();
+                    l.walk::<false>(&linear, &mut old, mip, slice, row, plane, whole, None).unwrap();
+                    for bands in configs {
+                        let mut new = tiled.clone();
+                        l.walk::<false>(&linear, &mut new, mip, slice, row, plane, whole, Some(bands)).unwrap();
+                        assert!(new == old, "tile {d:?} mip {mip} slice {slice} {bands:?}");
+                    }
+                    let band_bytes = u64::from(m.pitch) * u64::from(l.block[1]) * n as u64;
+                    if d.swizzle != Swizzle::LINEAR && band_bytes > BANDS.in_cache {
+                        banded_rows += 1;
+                    }
+                }
+            }
+        }
+        // The source's own sizes cut some rows here, not only the small ones.
+        assert!(banded_rows >= 5, "{banded_rows} subresources cut with the source's sizes");
     }
 }
