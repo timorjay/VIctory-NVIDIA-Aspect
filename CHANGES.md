@@ -8,6 +8,27 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## 1 Dec, late: part 7, the recording threads, JOIN_HELD's slots, PGO, CI green (2026-12-01)
+
+The frame is set by the title's five command-list recording threads (each ~28 ms a frame in our list calls, 54,000
+calls a frame); the submitting thread waits 31 % of its samples since part 6. Same PC and method as part 6; in-run
+A/Bs are now also fitted against the recording threads' list-call time (all five, about +-4-5 ms). Against the build
+of the player's 30 Nov session (`98ee5d5d`), main measured +1.5 fps (-1.6 to 4.5), preparing -7.7 ms (-9.4 to -5.9),
+4 pairs.
+
+| Commit | Change | Default | Measured here | Source |
+|---|---|---|---|---|
+| `233d77cb` | `JOIN_HELD`'s fix: the bury lag counted landed flights, so a joined flight of up to 8 parts held up to 8 times the lists and their tables' dynamic slots; a joined flight now waits it out a part each, no part is joined that would leave a view heap short, and a line counts the slots held | with `JOIN_HELD` (off) | 0 dropped draws; but in-run +1.47 +- 0.62 ms of frame without the drops (preparing -2.73): `JOIN_HELD` off for good | this tree |
+| `d2f78e06` | The recording threads, round 1: a list's table view found by its place, not hashed again (`VICTORY_LISTED_PLACE`); one list call in 16 timed (`VICTORY_RECORD_SAMPLED`); root SRV/UAV views refreshed through the map's own reference | on in the launcher (`8ae8bedb`); the last always | two in-run runs: frame -0.82/+0.44 and -0.09/-0.05 ms, list-call time -5.6/-3.3 and -6.3/-5.3 ms, CPU -11/+1 and -13/-19 ms | this tree |
+| `d3ffe077` | `VICTORY_VIEWS_BY_RESOURCE`: buffer views kept per thread by host copy and description, copied on a hit | off | 28 % hits (10,000 copied, 25,800 made over evicted ones a frame); frame +1.12 +- 0.65 ms: off | this tree |
+| `463fc78a` | Round 2: retirements counted in striped slots; a fresh table's readers kept in a small vector (no allocation per draw); `VICTORY_LISTED_CONSTANTS` (constant-view slots skip the view set); `VICTORY_CBV_COPY_ONE` (constant views made in a ring and copied with their table) | the first two always; the switches off | `CBV_COPY_ONE` frame +0.09 +- 0.54, list-call time -4.4 +- 5.3, CPU -8 ms (being confirmed); `LISTED_CONSTANTS` +0.22, +2.0: off | this tree |
+| `752efc10` | CI's clippy passes with and without `--all-features`: mechanical fixes, dead code cfg-gated or removed (`Host::present`, `resource::hold`), targeted allows with reasons | - | all tests pass | - |
+| - | PGO: a 300 s training run with the instrumented build, the build with its profile against the same commit built plainly | not taken | -2.1 fps (-3.1 to -1.1), preparing +2.5 ms | - |
+
+Also: the overlay's DROPPED (about 400 a frame) is the ray-tracing work skipped on purpose, not missing picture. The
+`replay` integration test fails in its own setup before and after; `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`
+can fail under a loaded full test run (a timing test; it passes alone).
+
 ## 1 Dec, evening: part 6, the winners in the launcher, the sorted list's ports, PlayStation prompts (2026-12-01)
 
 Built and tested on this PC (RTX 5070, Ryzen 7 7700, Windows 10 19044); in-run A/Bs are ms of frame (`VICTORY_AB=23,...`,

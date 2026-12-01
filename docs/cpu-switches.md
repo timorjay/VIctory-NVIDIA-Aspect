@@ -594,6 +594,20 @@ now sets `SUBMIT_SPLIT`, `SEND_THREAD`, `LIST_FRONTS`, `ASK_HIGHEST`, `ASK_FIRST
 | `VICTORY_PLACED_POOL` | off | yes | upstream #4319 | only with `PLACED_SNAPSHOT` (off): not measured |
 | `VICTORY_FLUSH_SITES`, `FLUSH_VERIFY`, `RAW_NOT_CPU_ONLY` | off | load / yes / load | plan M2 | the title's write-backs miss 79 of 168 blocks a frame the guards catch: no switch to take |
 
+## 23. Part 7: the recording threads (2026-12-01)
+
+Each of the title's five recording threads spends ~28 ms a frame in our list calls. In-run results: frame ms; the
+second figure is the five threads' list-call ms a frame ("recording per frame" line).
+
+| Switch | Default | A/B | Source | Result here |
+|---|---|---|---|---|
+| `VICTORY_LISTED_PLACE` | on (launcher) | yes | this tree | -0.82 / -5.6, then +0.44 / -3.3 |
+| `VICTORY_RECORD_SAMPLED` | on (launcher) | yes | this tree | -0.09 / -6.3, then -0.05 / -5.3 (CPU -13, -19 ms) |
+| `VICTORY_VIEWS_BY_RESOURCE` | off | yes | this tree | +1.12 / +3.4 (28 % hits): off |
+| `VICTORY_CBV_COPY_ONE` | off | yes | this tree | +0.09 / -4.4 (CPU -8): being confirmed |
+| `VICTORY_LISTED_CONSTANTS` | off | yes | this tree | +0.22 / +2.0: off |
+| `VICTORY_JOIN_HELD` (fixed) | off | yes | plan M3 | +1.47 (preparing -2.73) without the dropped draws: off |
+
 ## Not done, or partial
 
 - **Fourth round:**
