@@ -11,6 +11,8 @@ use crate::resource::PAGEABLE_IIDS;
 mod aside;
 #[cfg(windows)]
 mod behind;
+#[cfg(windows)]
+mod together;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -162,12 +164,19 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    // With `VICTORY_JOIN_HELD`, lists that run at once while parts follow
+    // are prepared with the parts free now ([`together`]), below.
+    let mut folded = None;
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order);
+        if first < lists.len() && together::folds() {
+            folded = Some((taken, order));
+        } else {
+            host.execute_late(taken, order);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -196,9 +205,30 @@ fn submit_cut(this: This, lists: &[This]) {
         }
         {
             let mut held = lock(&queue(this).held);
+            // Another call's came in between (the queue held nothing when
+            // `first` was found): they run at once, as without the switch.
+            let ahead = match folded.take() {
+                Some((taken, order)) if !held.is_empty() => {
+                    host.execute_late(taken, order);
+                    None
+                }
+                ahead => ahead,
+            };
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push(Held::Run(taken, order));
+            }
+            // In front of the parts, as [`release_held`] runs a part: under
+            // the queue's lock, so that no other thread's look sends a part
+            // before them.
+            if let Some((taken, order)) = ahead {
+                together::folded();
+                let (lists, order, joined) = together::take(&mut held, taken, order);
+                if joined.is_empty() {
+                    host.execute_late(lists, order);
+                } else {
+                    host.execute_parts(lists, order, &joined);
+                }
             }
         }
         let mut waiting = lock(&WAITING);
@@ -394,23 +424,30 @@ pub(crate) fn release_held(all: bool) {
                         // Diagnostics: the part behind this one stands at
                         // waits that are met already, so the two could have
                         // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
+                        // each range shaders write compared once). Counted
+                        // below, if it was not joined after all.
                         #[cfg(feature = "diagnostics")]
-                        {
+                        let could_join = {
                             let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
+                            waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
                                 && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
+                        };
+                        let mut joined = 0;
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            host.execute_late(lists, order);
+                            // until they are settled. With
+                            // `VICTORY_JOIN_HELD`, with the parts behind
+                            // that are free now ([`together`]).
+                            let (lists, order, parts) = together::take(&mut held, lists, order);
+                            joined = parts.len();
+                            if parts.is_empty() {
+                                host.execute_late(lists, order);
+                            } else {
+                                host.execute_parts(lists, order, &parts);
+                            }
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
@@ -428,9 +465,16 @@ pub(crate) fn release_held(all: bool) {
                                 crate::list::recycle(lists, &order);
                             }
                         }
+                        #[cfg(feature = "diagnostics")]
+                        if could_join && joined == 0 {
+                            crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                        }
                         if all {
+                            // (Parts joined count as they would have alone.)
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
+                            crate::copystat::add(crate::copystat::C::Forced, 1 + joined as u64);
+                            #[cfg(not(feature = "diagnostics"))]
+                            let _ = joined;
                             static ONCE: AtomicBool = AtomicBool::new(false);
                             if !ONCE.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
@@ -519,6 +563,7 @@ pub(crate) fn beside_line(frames: f64) {
         n[1],
         n[2] / 1e3,
     );
+    together::line(frames);
 }
 
 /// Before a submission of ours that is waited for, or a wait for flights by

@@ -4251,6 +4251,23 @@ fn joins_asked() -> (usize, usize) {
     (parts, lists)
 }
 
+/// With `VICTORY_JOIN_HELD=1` (off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs): how many parts and lists a queue's held
+/// parts that are free together make into one host submission, on the
+/// thread that looks at what queues hold (`crate::queue`'s `together`), as
+/// [`joins`] does on the line's. `VICTORY_JOIN_PARTS` and
+/// `VICTORY_JOIN_LISTS` (8 parts if the first is 1). `None` (each part
+/// alone, as before) without submissions sent ahead ([`late`]) or without
+/// everything refreshed in front of the steps ([`refresh_front`]), which
+/// joined parts need.
+pub(crate) fn join_held() -> Option<(usize, usize)> {
+    if !crate::asked!("VICTORY_JOIN_HELD") || !late() || !refresh_front() {
+        return None;
+    }
+    let (parts, lists) = joins_asked();
+    Some((if parts > 1 { parts } else { 8 }, lists))
+}
+
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
