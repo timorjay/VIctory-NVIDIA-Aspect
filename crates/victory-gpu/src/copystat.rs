@@ -476,6 +476,74 @@ mod command_tests {
 }
 
 #[cfg(test)]
+mod sampler_tests {
+    use super::{RECORD_ONE_IN, Sampler};
+
+    /// `calls` list calls whose times come in the pattern `times`, the
+    /// timed ones (`Sampler::begins`) counted as `recorded` counts them:
+    /// (calls counted, time counted), and those not counted yet.
+    fn run(times: &[u64], calls: usize, seed: u64) -> (u64, u64, u64) {
+        let mut sampler = Sampler::NEW;
+        let (mut counted, mut time) = (0, 0);
+        for i in 0..calls {
+            if sampler.begins(|| seed) {
+                let weight = sampler.weight();
+                counted += weight;
+                time += times[i % times.len()] * weight;
+            }
+        }
+        (counted, time, sampler.skipped)
+    }
+
+    #[test]
+    fn every_call_is_counted() {
+        let (counted, _, left) = run(&[10], 100_000, 7);
+        assert_eq!(counted + left, 100_000);
+        assert!(left < 16 * RECORD_ONE_IN, "{left}");
+    }
+
+    #[test]
+    fn one_call_in_sixteen_is_timed() {
+        let mut sampler = Sampler::NEW;
+        let timed = (0..1_600_000).filter(|_| sampler.begins(|| 0x1234_5678)).count();
+        let expected = 1_600_000 / RECORD_ONE_IN as usize;
+        assert!(timed.abs_diff(expected) < expected / 50, "{timed} timed, {expected} expected");
+    }
+
+    /// A draw's calls in a pattern sixteen long, one of them long: the
+    /// estimate is the time of all of them (a choice every sixteenth call
+    /// would find the long one always or never).
+    #[test]
+    fn a_pattern_of_calls_is_estimated_whole() {
+        let mut times = [200u64; 16];
+        times[5] = 20_000;
+        times[11] = 3_000;
+        let calls = 8_000_000;
+        let whole: u64 = (0..calls).map(|i| times[i % 16]).sum();
+        for seed in [1, 0xdead_beef, 0x9E37_79B9_7F4A_7C15] {
+            let (counted, time, left) = run(&times, calls, seed);
+            assert_eq!(counted + left, calls as u64);
+            let off = (time as f64 - whole as f64).abs() / whole as f64;
+            assert!(off < 0.03, "seed {seed:#x}: {time} against {whole} ({:.1} % off)", off * 100.0);
+        }
+    }
+
+    /// Calls timed for other reasons (a timeline, the first after a present)
+    /// count for themselves and the calls not timed before them.
+    #[test]
+    fn a_call_timed_anyway_takes_the_calls_before_it() {
+        let mut sampler = Sampler::NEW;
+        let mut skipped = 0;
+        while !sampler.begins(|| 99) {
+            skipped += 1;
+        }
+        assert_eq!(sampler.weight(), skipped + 1);
+        // Timed without asking the sampler: itself alone.
+        assert_eq!(sampler.weight(), 1);
+    }
+}
+
+#[cfg(test)]
 mod own_tests {
     use super::{block_class, owned};
     use std::sync::atomic::Ordering::Relaxed;
@@ -1113,20 +1181,113 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
-/// A list call on this thread that began at `started` has returned.
+/// Whether a thread times one list call in [`RECORD_ONE_IN`], chosen at
+/// random, and counts the time of each it times for the calls it did not
+/// time since the one before (`VICTORY_RECORD_SAMPLED=1`; off by default;
+/// with `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// Every list call of the title's (a draw, a dispatch, a root argument, a
+/// barrier: everything `crate::list` takes through its `with_state`) read
+/// the clock as it began and again as it returned, for the recording line's
+/// "list calls ... ms", the busiest threads' and the panel's, and added
+/// both to shared counters: on the title's recording threads, which set the
+/// frame, `RtlQueryPerformanceCounter` was 1.2 % of the samples by itself
+/// and `Instant::now` 0.7 % (1 Dec).
+///
+/// Diagnostics only: nothing a list records, binds or draws reads these
+/// counts. They become an estimate: chosen at random, a timed call's time
+/// times the calls it stands for is, on average, the time of those calls,
+/// whatever order the title's calls come in (a choice every sixteenth call
+/// would time the same call of a draw's sixteen every time); the calls
+/// themselves are counted, all of them. Every call is timed while a
+/// timeline is recorded (it shows each), and the first after a present
+/// (the line's wait from the present to the first list call).
+fn record_sampled() -> bool {
+    crate::asked!("VICTORY_RECORD_SAMPLED")
+}
+
+/// With [`record_sampled`], one list call in this many is timed.
+const RECORD_ONE_IN: u64 = 16;
+
+/// Which list calls a thread times ([`record_sampled`]).
+#[derive(Clone, Copy)]
+struct Sampler {
+    /// Calls not timed since the last one timed.
+    skipped: u64,
+    /// The state of the choice (xorshift; 0: not begun).
+    state: u64,
+}
+
+impl Sampler {
+    const NEW: Sampler = Sampler { skipped: 0, state: 0 };
+
+    /// A call begins: whether it is timed (one in [`RECORD_ONE_IN`] at
+    /// random). `seed`: the choice's first state, asked once.
+    fn begins(&mut self, seed: impl FnOnce() -> u64) -> bool {
+        let mut x = if self.state == 0 { seed() | 1 } else { self.state };
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        let timed = (x >> 32) % RECORD_ONE_IN == 0;
+        if !timed {
+            self.skipped += 1;
+        }
+        timed
+    }
+
+    /// A timed call returned: the calls its time is counted for (itself,
+    /// and those not timed since the one timed before it).
+    fn weight(&mut self) -> u64 {
+        std::mem::take(&mut self.skipped) + 1
+    }
+}
+
+thread_local! {
+    /// This thread's [`Sampler`].
+    static SAMPLER: std::cell::Cell<Sampler> = const { std::cell::Cell::new(Sampler::NEW) };
+}
+
+/// A list call begins on this thread: when, if it is timed ([`recorded`]
+/// then, as it returns). Every call is, but with [`record_sampled`].
+#[inline]
+pub(crate) fn record_begins() -> Option<std::time::Instant> {
+    if !record_sampled() || crate::timeline::on() || !RECORDED_SINCE.load(Relaxed) {
+        return Some(std::time::Instant::now());
+    }
+    let timed = SAMPLER.with(|s| {
+        let mut sampler = s.get();
+        let timed = sampler.begins(|| u64::from(thread_id()).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        s.set(sampler);
+        timed
+    });
+    timed.then(std::time::Instant::now)
+}
+
+/// A list call on this thread that began at `started` has returned
+/// ([`record_begins`]).
 pub(crate) fn recorded(started: std::time::Instant) {
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
     crate::timeline::called(took);
-    add(C::RecordCalls, 1);
-    add(C::RecordNs, ns);
+    // (The calls its time stands for: itself, but with `record_sampled`.)
+    let weight = SAMPLER.with(|s| {
+        let mut sampler = s.get();
+        let weight = sampler.weight();
+        s.set(sampler);
+        weight
+    });
+    let all = ns.saturating_mul(weight);
+    add(C::RecordCalls, weight);
+    add(C::RecordNs, all);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
     }
+    let ns = all;
     OURS.with(|o| o.set(o.get() + ns));
     let (unsent, calls) = UNSENT.with(|u| u.get());
-    let (unsent, calls) = (unsent + ns, calls + 1);
+    let (unsent, calls) = (unsent + ns, calls + weight);
     // By thread, a couple of milliseconds at a time.
     if unsent < 2_000_000 {
         UNSENT.with(|u| u.set((unsent, calls)));
