@@ -669,6 +669,46 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     }
 }
 
+/// After a copy at its place: its destination back to the common state, then
+/// [`wait_for_all`].
+///
+/// The host copy starts the call in the common state (buffers decay to it
+/// between `ExecuteCommandLists` calls), and the copy promoted it to
+/// `COPY_DEST`. That is a write state: it holds to the end of the call, and a
+/// buffer in a promoted write state is not promoted again. A root view of the
+/// host copy later in the list (the indirect clamp, a batch) and a copy out of
+/// it ([`HostList::place_constant`], a later copy at its place) used it in a
+/// state it could not take: the debug layer's message 538, "COPY_DEST
+/// (promoted from COMMON state) ... invalid for use as a root shader
+/// resource", counted 369,094 times in one run on an RTX 5070
+/// (another fork). Back in the common state, each later use
+/// promotes it as the first one did.
+///
+/// Only the destination: the source of a copy out of another host copy is
+/// left as the copy promoted it. Read states promoted within one call are
+/// combined (`COPY_SOURCE` with a vertex or constant buffer's read before
+/// it), so a barrier that names `COPY_SOURCE` as the state before does not
+/// match what the buffer is in (message 527), and a read state takes further
+/// reads by promotion anyway. Within one host copy the source side is given
+/// back before the copy into it ([`HostList::place_copy`]).
+///
+/// Sources: trustno1-coder/VIctory-NVIDIA #4589 by gnostic-snakes (its second
+/// commit 18438462: the destination only), another fork by
+/// NotRexed, after TaynanGT by Taynan Piza (from Belobug
+/// #425 by MamaLeVrai), and bymsec/victory-rx580 45d0008e
+/// (`VICTORY_COPY_DEST_FIX` there). Always on: one transition a copy, each
+/// copy already behind a full wait.
+///
+/// # Safety
+/// An open list; a live buffer the list's last command copied into.
+unsafe fn dest_back_to_common(host: &Host, list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource) {
+    // SAFETY: the caller's.
+    unsafe {
+        list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        wait_for_all(host, list);
+    }
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
@@ -783,7 +823,15 @@ impl HostList {
                     };
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        // The host copy was promoted to a copy's source, a
+                        // read state it keeps to the end of the call, and a
+                        // read state is not promoted to a write state: back
+                        // to common, so that the copy below can promote it
+                        // to the destination ([`dest_back_to_common`]).
+                        self.list.ResourceBarrier(&[
+                            transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                        ]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
@@ -797,7 +845,8 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        // SAFETY: an open list; the live buffer copied into just above.
+        unsafe { dest_back_to_common(host, &self.list, &to.buffer) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
