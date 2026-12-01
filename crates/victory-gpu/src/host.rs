@@ -3160,10 +3160,10 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Scratch memory of table constant views since the list last wrote
-    /// title memory, with [`cbv_once`] (source, bytes): the buffer, its GPU
-    /// address, the place of its fill among the steps, and whether more than
-    /// one slot shows it ([`HostList::constants_held`]).
-    constants: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64, usize, bool), std::hash::BuildHasherDefault<AddressHash>>,
+    /// title memory, with [`cbv_once`] or `VICTORY_CBV_ONCE_CARD` (source,
+    /// bytes): the buffer, its GPU address, and the place of its fill among
+    /// the steps ([`HostList::constants_held`]).
+    constants: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -5240,6 +5240,8 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 /// +4.70 +- 2.07 ms (or +7.28 +- 1.43 with every phase), preparing shorter:
 /// the shared fills taken off the card cost the frame more than they save.
 /// So it is not in `VICTORY_SWEEP_LOW`, only on when asked for itself.
+/// `VICTORY_CBV_ONCE_CARD` shares the same way and leaves the shared fill
+/// to the card ([`card_steps::shared_on_card`], another fork).
 fn cbv_once() -> bool {
     crate::asked!("VICTORY_CBV_ONCE")
 }
@@ -8802,30 +8804,26 @@ impl HostList {
     /// of the list's submission, for the table constant view in `slot` (a
     /// title heap's address, and the slot): the buffer and the GPU address,
     /// its fill recorded ([`HostList::defer_constants`]). With [`cbv_once`]
-    /// the views of the same bytes share one copy until the list next
-    /// writes title memory; the shared fill is then done on the CPU.
+    /// or `VICTORY_CBV_ONCE_CARD` the views of the same bytes share one copy
+    /// until the list next writes title memory; the shared fill is then the
+    /// CPU's, or with the latter still the card's to take, every slot of it
+    /// re-pointed there ([`card_steps::join`]).
     pub(crate) fn constants_held(&self, src: *const u8, len: u32, slot: (usize, u32)) -> Option<(ID3D12Resource, u64)> {
         let key = (src as usize, len as usize);
-        let once = cbv_once();
+        let card = card_steps::shared_on_card();
+        let once = card || cbv_once();
         if once {
             let mut deferred = self.deferred();
             let Deferred { constants, copies, .. } = &mut *deferred;
-            if let Some((buffer, gpu, step, shared)) = constants.get_mut(&key) {
-                if !*shared {
-                    // Its fill, from now on not the card's: there one
-                    // slot alone is given its bytes.
-                    if let Some(Step::Fill(_, from, n, to)) = copies.get_mut(*step)
-                        && (*from, *n) == key
-                    {
-                        *to = None;
-                        *shared = true;
-                        #[cfg(feature = "diagnostics")]
-                        crate::copystat::add(crate::copystat::C::CbvOffCard, 1);
-                    }
-                }
-                if *shared {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::CbvShared, 1);
+            // (Still the first view's fill: its source and bytes.)
+            if let Some((buffer, gpu, step)) = constants.get(&key)
+                && let Some(Step::Fill(_, from, n, to)) = copies.get_mut(*step)
+                && (*from, *n) == key
+            {
+                let joined = card_steps::join(to, slot, card);
+                #[cfg(feature = "diagnostics")]
+                card_steps::count_joined(joined);
+                if joined != card_steps::Joined::Not {
                     return Some((buffer.clone(), *gpu));
                 }
             }
@@ -8833,9 +8831,13 @@ impl HostList {
         let (buffer, gpu, to) = self.scratch_held(u64::from(len))?;
         self.defer_constants(to, src, len as usize, slot, (&buffer, gpu));
         if once {
+            #[cfg(feature = "diagnostics")]
+            if card {
+                crate::copystat::add(crate::copystat::C::CbvCardAlone, 1);
+            }
             let mut deferred = self.deferred();
             let step = deferred.copies.len() - 1;
-            deferred.constants.insert(key, (buffer.clone(), gpu, step, false));
+            deferred.constants.insert(key, (buffer.clone(), gpu, step));
         }
         Some((buffer, gpu))
     }

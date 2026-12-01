@@ -269,6 +269,107 @@ pub(super) enum FillTo {
     Buffer(ID3D12Resource),
 }
 
+/// Whether table constant views of the same bytes in one list share one fill
+/// until the list next writes title memory, and the card, where it takes
+/// that fill, re-points every slot of it (`VICTORY_CBV_ONCE_CARD=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+/// It shares as `VICTORY_CBV_ONCE` does (`HostList::constants_held`), and is
+/// that switch's missing half: there a shared fill was the CPU's, so where
+/// flights wrote its source the plan of steps on the card refused the whole
+/// submission and it waited (+4.70 +- 2.07 ms of frame here). Here the
+/// view's slot joins the fill's ([`join`], [`FillTo::Slots`]) and the card
+/// takes it as any other ([`fill_tos`]). With both switches on, this one
+/// decides.
+///
+/// Before: a table holding a constant view is made afresh for each draw, and
+/// each view is a scratch piece and a fill of its own at submission. In
+/// another fork 71 % of these fills (8,250 of 11,600 a frame, RTX
+/// 3080) copied bytes the same list had filled already; another fork's change
+/// (GPL-3.0; `CONSTANTS_ONCE` there, on by default) gave
+/// them the first fill's memory, measured there in 13 in-run pairs: the
+/// frame's median -0.39 +- 0.14 ms, the submitting thread's list steps -0.99,
+/// its copies and fills -0.85, the card's work the same.
+///
+/// Why a shared slot never shows other bytes than a fill of its own would
+/// have: every fill of a list reads title memory at the list's submission, in
+/// the order of its steps, before any of its draws runs (on the CPU, or on
+/// the card in front of the submission's lists). Two fills of the same
+/// source and size with no step between them that writes title memory read
+/// the same bytes. Every step that does (a title copy, `Step::Copy`, also
+/// one joined to the copy before it, which then is the list's last step; a
+/// copy at its place, `Step::Placed`; work that may write title memory,
+/// `Step::Run`) forgets the shared fills as it is recorded
+/// (`Deferred::title_written`), so a later view gets a fill of its own; a
+/// reset empties them. What else writes title memory does so after the list
+/// has run (bottom-of-pipe writes, read-backs, shaders' writes), or from
+/// another list, whose steps the plan orders against the fill's as before:
+/// the fill is one step whatever its slots. On the card each slot is pointed
+/// at the fill's one place in the buffer between; on the CPU every slot shows
+/// the scratch memory the fill fills. Flipped while a list records: a view
+/// recorded while it is off is not shared and shares nothing.
+pub(super) fn shared_on_card() -> bool {
+    crate::asked!("VICTORY_CBV_ONCE_CARD")
+}
+
+/// Counts what [`join`] did with a view (copystat: `CbvCardShared` for a slot
+/// joined to a fill the card can take, `CbvShared` and `CbvOffCard` as
+/// `VICTORY_CBV_ONCE` counted them).
+#[cfg(feature = "diagnostics")]
+pub(super) fn count_joined(joined: Joined) {
+    use crate::copystat::{C, add};
+    match joined {
+        Joined::Card => add(C::CbvCardShared, 1),
+        Joined::OffCard => {
+            add(C::CbvOffCard, 1);
+            add(C::CbvShared, 1);
+        }
+        Joined::Cpu => add(C::CbvShared, 1),
+        Joined::Not => {}
+    }
+}
+
+/// What [`join`] did with a view of the same bytes as a fill recorded before
+/// it in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Joined {
+    /// Its slot is one of the fill's slots now: the card re-points it with
+    /// the others where it takes the fill, else the CPU's fill is what it
+    /// shows.
+    Card,
+    /// The fill was one the card could take, and is the CPU's from now on
+    /// (`VICTORY_CBV_ONCE` alone: its slots are not re-pointed).
+    OffCard,
+    /// The fill was the CPU's already.
+    Cpu,
+    /// Not a fill a view may share: the view is given one of its own.
+    Not,
+}
+
+/// A view in `slot` shows the bytes of a fill recorded before it in the same
+/// list (`to`: how the card would give that fill its bytes), with no write of
+/// title memory between ([`super::Deferred::title_written`]). With `card`
+/// its slot joins the fill's ([`FillTo::Slots`]), so the card can still take
+/// the fill and re-points every slot; without, the fill is left to the CPU,
+/// which fills the memory all of them show (`VICTORY_CBV_ONCE`, as before).
+pub(super) fn join(to: &mut Option<FillTo>, slot: (usize, u32), card: bool) -> Joined {
+    match to {
+        None => return Joined::Cpu,
+        // (Constant views are not filled into a buffer the card writes.)
+        Some(FillTo::Buffer(_)) => return Joined::Not,
+        Some(FillTo::Slots(slots)) if card => {
+            slots.push(slot);
+            return Joined::Card;
+        }
+        _ => {}
+    }
+    if card && let Some(FillTo::Slot(heap, index)) = *to {
+        *to = Some(FillTo::Slots(vec![(heap, index), slot]));
+        return Joined::Card;
+    }
+    *to = None;
+    Joined::OffCard
+}
+
 /// Where the card puts the bytes of a fill it takes, in order: one op for
 /// each slot that shows them, or the buffer; all at the fill's one place in
 /// the buffer between, so the bytes are read once. (another fork's `fill_tos`
@@ -1046,6 +1147,10 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
+        // The slots of fills several views share, re-pointed here
+        // (`VICTORY_CBV_ONCE_CARD`).
+        #[cfg(feature = "diagnostics")]
+        let mut shared_slots = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1106,6 +1211,10 @@ impl Host {
                     // One op for each slot of the fill, all reading its one
                     // place (another fork).
                     fill_to(runs, steps[i], |fill| {
+                        #[cfg(feature = "diagnostics")]
+                        if let FillTo::Slots(slots) = fill {
+                            shared_slots += slots.len() as u64;
+                        }
                         let mut again = false;
                         fill_tos(fill, |to| {
                             ops.push(Op {
@@ -1238,7 +1347,10 @@ impl Host {
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().filter(|op| !op.again).map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        noted(&ops);
+        {
+            noted(&ops);
+            crate::copystat::add(crate::copystat::C::CbvCardSlots, shared_slots);
+        }
         spent.end();
         let taken = Taken {
             own,
@@ -1434,6 +1546,43 @@ mod tests {
     fn a_fill_shown_by_several_slots_points_every_one_at_its_bytes() {
         assert_eq!(slots_of(&FillTo::Slots(vec![(7, 1), (7, 2), (9, 1)])), [(7, 1), (7, 2), (9, 1)]);
         assert_eq!(slots_of(&FillTo::Slot(7, 3)), [(7, 3)]);
+    }
+
+    /// The slots a fill's `to` names, or `None` for a fill left to the CPU.
+    fn slots_in(to: &Option<FillTo>) -> Option<Vec<(usize, u32)>> {
+        to.as_ref().map(slots_of)
+    }
+
+    /// (`VICTORY_CBV_ONCE_CARD`) Views of the same bytes join the first
+    /// view's fill: every slot stays the card's to re-point, in the order
+    /// the views came, and none is lost.
+    #[test]
+    fn views_of_the_same_bytes_join_the_fill_and_the_card_points_every_slot() {
+        let mut to = Some(FillTo::Slot(1, 10));
+        assert_eq!(join(&mut to, (1, 11), true), Joined::Card);
+        assert_eq!(slots_in(&to), Some(vec![(1, 10), (1, 11)]));
+        assert_eq!(join(&mut to, (2, 3), true), Joined::Card);
+        assert_eq!(slots_in(&to), Some(vec![(1, 10), (1, 11), (2, 3)]));
+        // The plan sees one fill the card can take, whatever its slots.
+        assert!(matches!(to, Some(FillTo::Slots(ref s)) if s.len() == 3));
+    }
+
+    /// (`VICTORY_CBV_ONCE` alone, as before) A shared fill is the CPU's, all
+    /// its slots showing the memory it fills; one the CPU has already stays
+    /// so whichever switch is on, and a view joining it is not re-pointed.
+    #[test]
+    fn views_shared_without_the_card_leave_the_fill_to_the_cpu() {
+        let mut to = Some(FillTo::Slot(1, 10));
+        assert_eq!(join(&mut to, (1, 11), false), Joined::OffCard);
+        assert!(to.is_none());
+        assert_eq!(join(&mut to, (1, 12), false), Joined::Cpu);
+        assert_eq!(join(&mut to, (1, 13), true), Joined::Cpu);
+        assert!(to.is_none());
+        // Shared on the card, then the switch flipped off (`VICTORY_AB`):
+        // the fill and all its slots go to the CPU together.
+        let mut to = Some(FillTo::Slots(vec![(1, 10), (1, 11)]));
+        assert_eq!(join(&mut to, (1, 12), false), Joined::OffCard);
+        assert!(to.is_none());
     }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
