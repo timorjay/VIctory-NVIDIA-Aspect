@@ -859,6 +859,9 @@ fn lowered_lean(native: &NativeProgram, p: &ir::Program, bits: u32) -> (HostShad
 #[test]
 fn two_lane_reads_in_a_row_take_three_meetings_with_lean_exchanges() {
     let native = native(&[
+        // (A use of v0 that is not a lane read: a VGPR used only by lane reads at constant
+        // lanes is the compiler's spill store to `ir::unspill`, and its lanes parked scalars.)
+        0x3402_0081, // v_lshlrev_b32 v1, 1, v0
         0xD760_0006,
         0x0001_5100, // v_readlane_b32 s6, v0, 40
         0xD760_0007,
