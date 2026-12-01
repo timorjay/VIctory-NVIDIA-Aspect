@@ -7573,11 +7573,15 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            let compare_at = if let Some([front, behind]) = self.span_lists() {
+            let compare_at = if let Some([front, mid, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
-                compare_at.map(|at| at + 1)
+                // (`mid` heads the compare's call.)
+                compare_at.map(|at| {
+                    lists.insert(at + 1, Some(mid));
+                    at + 1
+                })
             } else {
                 compare_at
             };
