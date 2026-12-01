@@ -203,12 +203,16 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The job of a record (source, offset, kind). (Hashed as our own
+    /// addresses are, not with the standard library's keyed hash: the keys
+    /// are ours, and a batch is asked once an execution, some 4,000 times a
+    /// frame on the recording threads.)
+    known: std::collections::HashMap<(u32, u32, u32), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Table {
-    /// A table at `at`, with no job yet.
+    /// A table at `at`, with no job yet (with `VICTORY_INDIRECT_LEAN`, room
+    /// for [`super::lean::ROOM`] jobs).
     ///
     /// # Safety
     /// `at` is [`TABLE`] bytes of mapped upload memory, 4-byte aligned, that
@@ -217,7 +221,25 @@ impl Table {
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        let mut table = Table { at: at as usize, base, sources, ..Table::default() };
+        if super::lean::on() {
+            table.times.reserve(super::lean::ROOM);
+            table.known.reserve(super::lean::ROOM);
+        }
+        table
+    }
+
+    /// Why [`Table::place`] refused a record of the host copy `id` (for the
+    /// frame line, `super::lean`).
+    pub(crate) fn refused(&self, id: u64) -> super::lean::Ended {
+        use super::lean::Ended;
+        if !self.sources.contains(&id) {
+            Ended::Source
+        } else if self.times.len() as u32 >= JOBS {
+            Ended::Full
+        } else {
+            Ended::Other
+        }
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -237,6 +259,7 @@ impl Table {
             self.times[i as usize] += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
             unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
+            super::lean::placed(true);
             return Some(place(i));
         }
         let i = self.times.len() as u32;
@@ -245,6 +268,7 @@ impl Table {
         }
         self.times.push(1);
         self.known.insert(key, i);
+        super::lean::placed(false);
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);

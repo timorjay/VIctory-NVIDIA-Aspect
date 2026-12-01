@@ -44,6 +44,8 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
+// The indirect executions counted for the frame line, and VICTORY_INDIRECT_LEAN.
+pub(crate) mod lean;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
@@ -652,6 +654,7 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
+    lean::opened();
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
@@ -3123,6 +3126,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         for (id, offset, kind) in [(8, 64, 10), (7, 66, 10), (7, 1 << 32, 10), (7, u64::from(u32::MAX) & !3, 10), (7, 64, 3)] {
             assert_eq!(t.place(id, offset, kind), None);
         }
+        // Why, for the frame line (`lean`): a copy the pass does not read, or
+        // a record it cannot name.
+        assert_eq!(t.refused(8), lean::Ended::Source);
+        assert_eq!(t.refused(7), lean::Ended::Other);
         // Read more often than one job may be charged for: another job.
         for _ in 1..TIMES {
             assert_eq!(t.place(7, 64, 10), Some(4096));
@@ -3133,6 +3140,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             assert_eq!(t.place(7, 1024 + 16 * i, 0), Some(4096 + i * u64::from(SLOT)));
         }
         assert_eq!(t.place(7, 1024, 1), None, "full");
+        assert_eq!(t.refused(7), lean::Ended::Full);
         assert_eq!(t.place(7, 1024 + 16 * 5, 0), Some(4096 + 5 * u64::from(SLOT)));
         assert_eq!((memory[0], memory[TABLE as usize / 4]), (JOBS, 0xffff_ffff));
     }
