@@ -269,6 +269,42 @@ pub fn disjoint_barriers() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DISJOINT_BARRIERS").is_some_and(|v| v != "0"))
 }
 
+/// How the two host waves of 32 that run one console wave64 program's wave (NVIDIA) exchange
+/// what one half has for the other (`emit/exchange.rs`): a set of [`lean`]'s bits.
+/// `VICTORY_LEAN_EXCHANGES`: unset or `0` none (two meetings of the group an exchange, as
+/// before), `1` one meeting for the second and later exchanges of a host block, `2` an answer
+/// to "has some lane of this half this bit" exchanged once per host block, `3` both (decimal or
+/// `0x` hex). Off by default. Exact: every lane reads what it read before. A card-side gain
+/// only, in the compute programs that exchange (about 4 % of this title's: first-lane reads,
+/// lane masks read as numbers, branches taken wave-wide, wave reductions of wave64 programs).
+/// Read once: part of the translation, so the shader cache keys on it (`victory-gpu`'s does).
+pub fn lean_exchanges() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_LEAN_EXCHANGES.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_set(std::env::var("VICTORY_LEAN_EXCHANGES").ok().as_deref(), 0, lean::ALL))
+}
+
+/// The bits of [`lean_exchanges`].
+pub mod lean {
+    /// Each console wave has two pairs of exchange dwords, taken in turn; the meeting after
+    /// the loads is left out, and the first exchange of a host block meets the group before
+    /// its store instead.
+    pub const ONE_MEETING: u32 = 1;
+    /// The halves' answers to "some lane here holds this boolean" are exchanged once per host
+    /// block and boolean.
+    pub const ANSWERS: u32 = 2;
+    pub const ALL: u32 = 3;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lean_exchanges`], for its thread only.
+    pub(crate) static TEST_LEAN_EXCHANGES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the depth and stencil
 /// tests (and the depth write) run before the program, as HLSL's `[earlydepthstencil]` asks.
 pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
@@ -442,24 +478,29 @@ pub fn early_depth_counts() -> [u64; 5] {
 /// ([`disjoint_barriers`]) or as its order does not count ([`wave_meetings_lean`]; one both
 /// leave out is counted here), a wave64 program taken with two console lanes a host lane
 /// ([`wave64_paired`]), a meeting before an LDS atomic in a loop made a fence alone
-/// (`VICTORY_LDS_LOOP_ATOMICS`, `LdsOrder::looped` in `lower.rs`).
+/// (`VICTORY_LDS_LOOP_ATOMICS`, `LdsOrder::looped` in `lower.rs`), a meeting of an exchange
+/// between host waves left out, an exchange of the halves' answers taken from an earlier one
+/// ([`lean_exchanges`]).
 pub(crate) const SHAPED: usize = 0;
 pub(crate) const DISJOINT: usize = 1;
 pub(crate) const UNORDERED: usize = 2;
 pub(crate) const PAIRED: usize = 3;
 pub(crate) const LOOPED: usize = 4;
+pub(crate) const LEAN: usize = 5;
+pub(crate) const ANSWERED: usize = 6;
 
-static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 pub(crate) fn switch_counted(what: usize) {
     SWITCH_COUNTS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the translation's card-side switches did since the start, by [`SHAPED`],
-/// [`DISJOINT`], [`UNORDERED`], [`PAIRED`] and [`LOOPED`]: the one way a run can show that
-/// they acted, as the card's time alone cannot. Translations served from the shader cache are
-/// not counted, and a program emitted in several forms before one is kept counts in each.
-pub fn switch_counts() -> [u64; 5] {
+/// [`DISJOINT`], [`UNORDERED`], [`PAIRED`], [`LOOPED`], [`LEAN`] and [`ANSWERED`]: the one way
+/// a run can show that they acted, as the card's time alone cannot. Translations served from
+/// the shader cache are not counted, and a program emitted in several forms before one is kept
+/// counts in each.
+pub fn switch_counts() -> [u64; 7] {
     SWITCH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
