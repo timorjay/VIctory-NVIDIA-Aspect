@@ -36,8 +36,11 @@
 //! before, after the parts in front are sent), a signal (it would be sent
 //! later than before, behind the parts after it), a part whose preparing
 //! reads what those in front write or which writes title memory itself
-//! (`crate::host::joinable`), and the limits of `VICTORY_JOIN_PARTS` (8 if
-//! it is 1) and `VICTORY_JOIN_LISTS`.
+//! (`crate::host::joinable`), the limits of `VICTORY_JOIN_PARTS` (8 if
+//! it is 1) and `VICTORY_JOIN_LISTS`, and a part that would leave a view
+//! heap less than an eighth of its dynamic slots free, counting those of
+//! the landed lists its flight holds longer as gone
+//! (`crate::host::join_room`).
 //!
 //! **Why no write of the title's is missed.** The one asking is made after
 //! the release began. Every part taken was given to the queue by the title
@@ -106,6 +109,9 @@ pub(super) enum Stop {
     Apart,
     /// The limit of parts or lists of one host submission.
     Most,
+    /// Joined, the parts would hold the dynamic slots of the oldest landed
+    /// lists longer than the heap has room for (`crate::host::join_room`).
+    Slots,
 }
 
 /// One entry of what a queue holds, as the look along it sees it.
@@ -123,13 +129,16 @@ pub(super) enum Entry {
 /// How far parts held behind a part of `first` lists can be taken with it:
 /// how many entries (through the last part taken, never a wait behind it),
 /// how many parts, and why the look stopped. `entry(i)` says what the `i`th
-/// entry is, everything before it being taken; `joinable(i)`, asked of a part
-/// within the limits only, whether it can be prepared with those before it.
+/// entry is, everything before it being taken; `room(n)`, asked of a part
+/// within the limits only, whether a host submission of `n` parts leaves
+/// the dynamic slots room; `joinable(i)`, asked of a part with room only,
+/// whether it can be prepared with those before it.
 pub(super) fn reach(
     first: usize,
     (most_parts, most_lists): (usize, usize),
     mut entry: impl FnMut(usize) -> Option<Entry>,
     mut joinable: impl FnMut(usize) -> bool,
+    mut room: impl FnMut(usize) -> bool,
 ) -> (usize, usize, Stop) {
     let (mut taken, mut parts, mut lists) = (0, 0, first);
     let mut i = 0;
@@ -141,6 +150,10 @@ pub(super) fn reach(
             Some(Entry::Run(more)) => {
                 if 1 + parts >= most_parts || lists + more > most_lists {
                     break Stop::Most;
+                }
+                // The first, those taken, and this one.
+                if !room(parts + 2) {
+                    break Stop::Slots;
                 }
                 if !joinable(i) {
                     break Stop::Apart;
@@ -228,7 +241,7 @@ pub(super) fn take(
             }
             _ => false,
         };
-        reach(order.len(), most, entry, joinable)
+        reach(order.len(), most, entry, joinable, crate::host::join_room)
     };
     counted(parts, stop);
     if taken == 0 {
@@ -251,7 +264,7 @@ pub(super) fn take(
 /// lists looked along the parts behind them ([`folds`]), and the looks by
 /// why they stopped (`Stop` in order).
 #[cfg(feature = "diagnostics")]
-static JOINED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static JOINED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 #[cfg(feature = "diagnostics")]
 const LOOKS: usize = 0;
 #[cfg(feature = "diagnostics")]
@@ -283,7 +296,7 @@ pub(super) fn folded() {
 /// For the frame line, beside [`super::beside_line`].
 #[cfg(feature = "diagnostics")]
 pub(super) fn line(frames: f64) {
-    let n: [f64; 9] = std::array::from_fn(|i| JOINED[i].swap(0, Relaxed) as f64 / frames);
+    let n: [f64; 10] = std::array::from_fn(|i| JOINED[i].swap(0, Relaxed) as f64 / frames);
     if n[LOOKS] == 0.0 && most().is_none() {
         return;
     }
@@ -292,7 +305,8 @@ pub(super) fn line(frames: f64) {
          parts joined to the part in front (each one asking of the write watch, one refresh in front and one host \
          submission saved), {:.1} lists in host submissions with joined parts, {:.1} of the looks from cut \
          submissions' at-once lists; looks that stopped at: nothing more {:.1}, a wait not known met {:.1}, a signal \
-         {:.1}, a part that reads what those in front write {:.1}, the limit {:.1}",
+         {:.1}, a part that reads what those in front write {:.1}, the limit {:.1}, the dynamic slots the oldest \
+         landed lists would hold longer {:.1}",
         if most().is_some() { "on" } else { "off" },
         n[LOOKS],
         n[PARTS],
@@ -303,6 +317,7 @@ pub(super) fn line(frames: f64) {
         n[STOPS + 2],
         n[STOPS + 3],
         n[STOPS + 4],
+        n[STOPS + 5],
     );
 }
 
@@ -314,10 +329,16 @@ mod tests {
     /// unless their index is in `apart`.
     fn look(first: usize, most: (usize, usize), entries: &[Entry], apart: &[usize]) -> (usize, usize, Stop) {
         let mut joinable_asked = Vec::new();
-        let got = reach(first, most, |i| entries.get(i).copied(), |i| {
-            joinable_asked.push(i);
-            !apart.contains(&i)
-        });
+        let got = reach(
+            first,
+            most,
+            |i| entries.get(i).copied(),
+            |i| {
+                joinable_asked.push(i);
+                !apart.contains(&i)
+            },
+            |_| true,
+        );
         // Only parts within the limits are asked about.
         for &i in &joinable_asked {
             assert!(matches!(entries[i], Entry::Run(_)));
@@ -364,6 +385,32 @@ mod tests {
         // Lists: 10 in front, 4 more fit in 14, the next 4 do not.
         let entries = [Run(4), Run(4)];
         assert_eq!(look(10, (8, 14), &entries, &[]), (1, 1, Stop::Most));
+    }
+
+    /// Room is asked with the parts the host submission would have, the
+    /// first counted; without it the look stops there, before `joinable`.
+    #[test]
+    fn a_part_without_room_for_its_slots_is_not_taken() {
+        use Entry::*;
+        let entries = [Run(1), Passes, Run(1), Run(1)];
+        let mut asked = Vec::new();
+        let mut joinable_asked = Vec::new();
+        let got = reach(
+            1,
+            (8, 48),
+            |i| entries.get(i).copied(),
+            |i| {
+                joinable_asked.push(i);
+                true
+            },
+            |n| {
+                asked.push(n);
+                n < 3
+            },
+        );
+        assert_eq!(got, (1, 1, Stop::Slots));
+        assert_eq!(asked, vec![2, 3]);
+        assert_eq!(joinable_asked, vec![0]);
     }
 
     #[test]

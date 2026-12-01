@@ -25,8 +25,8 @@ pub(super) struct Landed {
     pub(super) order: Vec<usize>,
     /// They came in a flight of several parts ([`super::Host::execute_parts`]).
     pub(super) joined: bool,
-    /// The dynamic slots their tables hold ([`slots_of`]: with diagnostics;
-    /// else 0).
+    /// The dynamic slots their tables hold ([`slots_of`]: with diagnostics or
+    /// `VICTORY_JOIN_HELD`; else 0).
     pub(super) slots: u64,
 }
 
@@ -112,10 +112,25 @@ pub(super) fn by_part<T>(lists: Vec<T>, order: Vec<usize>, parts: &[usize]) -> V
     each
 }
 
-/// The dynamic descriptor slots `lists`' tables hold, with diagnostics (else
-/// 0: nothing is counted).
+/// The dynamic descriptor slots `lists`' tables hold, with diagnostics or
+/// `VICTORY_JOIN_HELD` (for [`super::join_room`]); else 0: nothing is counted.
 pub(super) fn slots_of(lists: &[Detached]) -> u64 {
-    if cfg!(feature = "diagnostics") { lists.iter().map(Detached::dynamic_slots).sum() } else { 0 }
+    if cfg!(feature = "diagnostics") || crate::asked!("VICTORY_JOIN_HELD") {
+        lists.iter().map(Detached::dynamic_slots).sum()
+    } else {
+        0
+    }
+}
+
+/// A heap is short of dynamic slots with fewer than one in this many free:
+/// `crate::descriptor::host`'s `SHORT_SHARE`, which [`super::join_room`]
+/// keeps free.
+const ROOM_SHARE: u32 = 8;
+
+/// Whether a heap with `free` of its `dynamic` slots free keeps at least one
+/// in [`ROOM_SHARE`] of them free with `delayed` more held ([`super::join_room`]).
+pub(super) fn room(delayed: u64, free: u32, dynamic: u32) -> bool {
+    u64::from(free).saturating_sub(delayed) >= u64::from(dynamic / ROOM_SHARE)
 }
 
 /// Gauges: slots in flights in the air, joined and single.
@@ -242,7 +257,22 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::by_part;
+    use super::{by_part, room};
+
+    /// The parts held longer may not take the heap below an eighth free.
+    #[test]
+    fn a_join_keeps_an_eighth_of_the_heap_free() {
+        let dynamic = 524_288;
+        // An eighth is 65,536.
+        assert!(room(0, 65_536, dynamic));
+        assert!(!room(0, 65_535, dynamic));
+        assert!(room(10_000, 75_536, dynamic));
+        assert!(!room(10_001, 75_536, dynamic));
+        // More held than free: none is left.
+        assert!(!room(u64::MAX, 100_000, dynamic));
+        // A heap without dynamic slots says nothing against it.
+        assert!(room(5, 0, 0));
+    }
 
     /// What ran, list by list, in order: the same whether cut or not.
     fn ran<T: Copy>(each: &[(Vec<T>, Vec<usize>)]) -> Vec<T> {

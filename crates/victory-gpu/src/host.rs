@@ -3736,7 +3736,7 @@ struct Flight {
     /// [`Line::landed`] once it lands ([`held::Landed::of`]).
     parts: Vec<usize>,
     /// The dynamic descriptor slots its lists' tables hold ([`held::slots_of`]:
-    /// with diagnostics only, else 0).
+    /// with diagnostics or `VICTORY_JOIN_HELD`, else 0).
     slots: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
@@ -4283,6 +4283,34 @@ pub(crate) fn join_held() -> Option<(usize, usize)> {
     }
     let (parts, lists) = joins_asked();
     Some((if parts > 1 { parts } else { 8 }, lists))
+}
+
+/// With [`join_held`]: whether a flight of `parts` parts leaves the largest
+/// view heap room as far as dynamic slots go ([`held::room`]).
+///
+/// It lands once its last part has run, and each of its parts' lists then
+/// waits out [`bury_lag`] as alone ([`held::Landed::of`]). What it holds
+/// longer than its parts sent alone are the lag's oldest entries: each part
+/// of it landing alone would have let one go (to be given back, with its
+/// tables' slots), and they go only when the last lands, at most `parts - 1`
+/// of them, for at most the card's time of the parts behind the first. Those
+/// next to go now stand for them: with their slots taken as gone already,
+/// at least the share of the heap below which it is short
+/// (`crate::descriptor::host::slots_short`) must stay free, else the part is
+/// not joined. (An estimate: what goes next by the time the flight lands
+/// depends on the flights in the air ahead of it, of the same frames' size.)
+/// The lag's entries count their slots with diagnostics or the switch
+/// ([`held::slots_of`]); with none counted, there is room.
+pub(crate) fn join_room(parts: usize) -> bool {
+    if parts <= 1 {
+        return true;
+    }
+    let delayed: u64 = {
+        let line = line();
+        let from = line.landed.len().saturating_sub(bury_lag() as usize);
+        line.landed[from..].iter().take(parts - 1).map(|l| l.slots).sum()
+    };
+    crate::descriptor::with_view_heap(|h| h.dynamic_free()).is_none_or(|(free, dynamic)| held::room(delayed, free, dynamic))
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
