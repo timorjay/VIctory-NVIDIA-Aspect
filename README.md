@@ -90,6 +90,24 @@ Add these to the `play-nvidia.ps1` line, after the `-Exe 'D:\Games\Example\game.
 | `-NoSmoothMotion` | Turns off NVIDIA Smooth Motion's generated frames, to see the real frame rate. |
 | `-Adapter 5070` | Your PC has multiple graphics cards: picks one by part of its name. |
 
+### Button prompts
+
+In the most-tested title (other titles keep their own prompts), with a PlayStation controller (DualShock 4, DualSense
+or DualSense Edge) connected when the title starts, the HUD and menus show its buttons: cross, circle, square and triangle, L1, L2, R1 and R2, and the touchpad. Otherwise they show
+the title's own Xbox buttons. The controller works over USB or Bluetooth without Steam Input or DS4Windows. Choose
+with `VICTORY_PROMPTS`, added to the `play-nvidia.ps1` line as `-More @{VICTORY_PROMPTS='playstation'}`:
+
+| Value | Prompts |
+| --- | --- |
+| `auto` (default) | PlayStation if a PlayStation controller is connected when the title first shows a prompt (a few seconds after the start), even beside an Xbox controller; else Xbox. |
+| `playstation` | PlayStation, with or without a controller. |
+| `xbox` | The title's own, untouched. |
+
+The choice is made once per start: connect the controller (or wake it, over Bluetooth) before starting the title, or
+use `playstation`. With DS4Windows hiding the controller (HidHide), `auto` sees only the Xbox one: use
+`playstation`. With a PlayStation controller connected but an Xbox one in your hands, use `xbox`. Settings, Controls
+still shows the Xbox controller picture. The title's files are not changed. The PlayStation symbols are Kenney's [Input Prompts](https://kenney.nl/assets/input-prompts) (CC0).
+
 ### If something goes wrong
 
 | Problem | Try this |
