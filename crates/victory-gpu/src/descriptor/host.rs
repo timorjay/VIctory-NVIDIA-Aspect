@@ -18,6 +18,7 @@ pub(crate) mod cbv;
 pub(crate) mod copies;
 mod hint;
 mod keep;
+pub(crate) mod read_once;
 mod shared;
 mod stamped;
 
@@ -3864,14 +3865,17 @@ impl HostHeap {
     /// the view's place among the recording's (for [`listed_view`] and
     /// [`note_listed`]); `None` (the slot is not made): not a view kept so.
     /// With `hold` (the host list recording the draw, [`list_holds`]), that
-    /// list holds what the view shows, and the slot holds nothing.
+    /// list holds what the view shows, and the slot holds nothing. And the
+    /// view itself if `read` says, of what is known, that the caller reads
+    /// it ([`read_once`]: else `None`, and [`listed_view`] gives it).
     pub(crate) fn make_listed(
         &self,
         recording: u64,
         words: [u32; 3],
         index: u32,
         hold: Option<&crate::host::HostList>,
-    ) -> Option<(Listed, u32)> {
+        read: impl FnOnce(&Listed) -> bool,
+    ) -> Option<(Listed, u32, Option<View>)> {
         // (A constant buffer view, which is never kept so, known by its
         // words before the map: `VICTORY_LISTED_CONSTANTS`.)
         if self.sampler || (super::names_constant(words) && listed_constants()) {
@@ -3965,7 +3969,8 @@ impl HostHeap {
                 }
                 None => self.keep_ref(index, made.kept.as_ref()),
             }
-            Some((made.listed, place))
+            let view = read(&made.listed).then(|| made.view.clone());
+            Some((made.listed, place, view))
         })
     }
 
