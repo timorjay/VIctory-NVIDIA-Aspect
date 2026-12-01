@@ -656,6 +656,12 @@ impl State {
         self.tables_gone = true;
     }
 
+    /// The dynamic slots the list's tables hold now, all heaps together
+    /// (with diagnostics, `crate::host`'s held slots line).
+    pub(crate) fn dynamic_slots(&self) -> u64 {
+        self.dynamic.iter().map(|&(_, _, n)| u64::from(n)).sum()
+    }
+
     /// The list is closed: no table is taken from its block any more, and
     /// the block's unused end goes back (`VICTORY_LIST_BLOCKS`).
     pub(crate) fn closed(&mut self) {

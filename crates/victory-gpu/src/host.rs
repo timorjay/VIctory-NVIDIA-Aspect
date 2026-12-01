@@ -3731,6 +3731,11 @@ struct Flight {
     fence: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
+    /// Several parts prepared together ([`Host::execute_parts`]).
+    joined: bool,
+    /// The dynamic descriptor slots its lists' tables hold ([`held::slots_of`]:
+    /// with diagnostics only, else 0).
+    slots: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
@@ -3771,7 +3776,7 @@ struct Line {
     /// Host lists of settled flights, reset and given back outside the
     /// submission lock ([`land`]: a settle may run under a caller's own
     /// locks).
-    landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    landed: Vec<held::Landed>,
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -4513,6 +4518,13 @@ fn threads_line(frames: f64) {
     );
 }
 
+/// For the frame line (`crate::queue`'s `beside_line`): the dynamic slots
+/// lists sent ahead hold, in the air and landed ([`held::line`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn held_slots_line(frames: f64) {
+    held::line(frames);
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
@@ -4532,6 +4544,13 @@ fn land() {
     if landed.is_empty() {
         return;
     }
+    let landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)> = landed
+        .into_iter()
+        .map(|l| {
+            held::given(&l);
+            (l.lists, l.order)
+        })
+        .collect();
     // On the reaper thread ([`reaper`]): the lists have run; nothing else
     // holds them.
     let landed = match reaper() {
@@ -5073,6 +5092,8 @@ mod direct;
 mod fetch_runs;
 // The dot letters of the overlay and the numbers panel.
 mod font;
+// Landed lists waiting out the bury lag, and the dynamic slots lists sent ahead hold.
+mod held;
 pub(crate) mod indirects;
 mod lane;
 mod lazy;
@@ -6520,7 +6541,7 @@ impl Host {
                         own.landed();
                     }
                     crate::land::spent(crate::land::stat::RB_DONE, done_from);
-                    landed.push((flight.lists, flight.order));
+                    landed.extend(held::Landed::of(flight.lists, flight.order, flight.joined, flight.slots));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -6813,6 +6834,8 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let (joined, slots) = (!parts.is_empty(), held::slots_of(&lists));
+        held::flying(joined, slots);
         let most = {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges);
@@ -6824,6 +6847,8 @@ impl Host {
                 fence: *target,
                 lists,
                 order,
+                joined,
+                slots,
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
@@ -6873,6 +6898,8 @@ impl Host {
                 fence: *target,
                 lists: Vec::new(),
                 order: Vec::new(),
+                joined: false,
+                slots: 0,
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
@@ -7033,7 +7060,7 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
-                        landed.push((flight.lists, flight.order));
+                        landed.extend(held::Landed::of(flight.lists, flight.order, flight.joined, flight.slots));
                     }
                     Late::Write(at, what, bytes) => {
                         what.write(at as *mut u8, bytes);

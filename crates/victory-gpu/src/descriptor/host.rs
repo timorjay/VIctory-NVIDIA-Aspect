@@ -2641,6 +2641,12 @@ impl HostHeap {
         self.count
     }
 
+    /// The dynamic slots free now, and how many the heap has (none in a
+    /// sampler heap).
+    pub(crate) fn dynamic_free(&self) -> (u32, u32) {
+        (self.free.load(std::sync::atomic::Ordering::Relaxed), self.dynamic)
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
