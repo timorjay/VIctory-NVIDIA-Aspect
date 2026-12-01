@@ -44,7 +44,7 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
-// The indirect executions counted for the frame line.
+// The indirect executions counted for the frame line, and VICTORY_INDIRECT_LEAN.
 pub(crate) mod lean;
 
 const SOURCE: &str = r#"

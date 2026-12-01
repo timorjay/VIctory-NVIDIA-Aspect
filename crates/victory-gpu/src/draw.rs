@@ -5405,6 +5405,8 @@ impl State {
         // (`VICTORY_INDIRECT_TIMES`: this call's CPU time, in three parts.)
         let mut times = lean::Times::start();
         lean::called(kind, max == 1 && count.is_none());
+        // (`VICTORY_INDIRECT_LEAN`: asked once a call.)
+        let lean_on = lean::on();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(any(feature = "diagnostics", feature = "harness"))]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5515,7 +5517,16 @@ impl State {
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
-        let windowed = windows()
+        // (`VICTORY_INDIRECT_LEAN`: a batched execution leaves the window's
+        // mark alone, and does not ask whether its shaders store: the window
+        // is dropped already, and neither decides anything else here. Why
+        // the mark is not missed: `crate::indirect::lean::on`.)
+        let past_window = lean_on && batch.is_some();
+        if past_window && windows() {
+            lean::left_out(false);
+        }
+        let windowed = !past_window
+            && windows()
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -5618,10 +5629,17 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // (`VICTORY_INDIRECT_LEAN`: the stage looked for only where
+        // pipelines have one, `crate::indirect::lean::on`.)
+        let stage_asked = !lean_on || crate::launch::on();
+        if kind == MESH && !stage_asked {
+            lean::left_out(true);
+        }
         // A mesh call the launch stage does not take (a count buffer, more
         // records than are launched one by one): the same pipeline without
         // the stage (`crate::launch`).
         if kind == MESH
+            && stage_asked
             && let Some(launch) = self.launch_stage()
         {
             let Some(plain) = launch.plain() else {

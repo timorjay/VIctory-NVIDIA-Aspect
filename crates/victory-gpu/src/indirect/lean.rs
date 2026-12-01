@@ -2,7 +2,8 @@
 //! and by the route they took, why the batches of clamped records end (each
 //! new one is a pass of ours between two waits for every earlier shader
 //! write, on the card), and with `VICTORY_INDIRECT_TIMES` their CPU time
-//! before, in and after the bind.
+//! before, in and after the bind. With `VICTORY_INDIRECT_LEAN` ([`on`]),
+//! three exact cuts of a call's own work.
 //!
 //! How the title's `ExecuteIndirect` becomes host work
 //! (`list::execute_indirect`, `State::execute_indirect`): each call is one
@@ -37,9 +38,49 @@
 //! changed user data (a table's address, a root view) and the constants of
 //! its fresh tables. So not built: at most about 1.5 us of a call's 20,
 //! for per-command root arguments the card then applies.
+//!
+//! The cuts ([`on`]): a batched execution does not mark the window's use
+//! of the list; a mesh execution asks for the pipeline's launch stage only
+//! with `VICTORY_MESH_LAUNCH`; a batch's job table is made with room for
+//! the jobs a batch usually has ([`ROOM`]). Of the 4.7 % above, they take
+//! at most the window's half of `first_use` (about 0.16), the launch-stage
+//! lookups (0.08), the stores walk (some of `Stage::translated`'s 0.11) and
+//! the table's growth (some of `Table::place`'s 0.48).
 
 #[cfg(feature = "diagnostics")]
 use crate::striped::Striped;
+
+/// Whether the indirect executions leave out the work below
+/// (`VICTORY_INDIRECT_LEAN=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs: each execution, and each batch's table,
+/// asks):
+///
+/// - A batched execution does not ask `HostList::first_use` about the
+///   window's key (the list's lock and a set insert, at every batched
+///   execution), nor whether its shaders store (a walk of the pipeline's
+///   stages): with a batch the window is dropped already, and both only
+///   decide about windows. The mark decides whether a window kept from
+///   another host list is dropped at the next windowed execution. A window
+///   is only made by an execution that asked first (and so marked the key),
+///   so a window of this list is never dropped for want of the mark, and
+///   one of another list is dropped all the same: either the batched
+///   execution dropped it, or a later one finds the key unmarked.
+/// - A mesh execution asks for its pipeline's launch stage (two pipeline
+///   lookups, `State::launch_stage`) only with `VICTORY_MESH_LAUNCH`: a host
+///   pipeline has a launch stage only then (`pipeline::host`), and the
+///   lookups are those `prepare_for` made just before (no pipeline is
+///   started by them).
+/// - A batch's job table is made with room for [`ROOM`] jobs, so that it
+///   does not grow (allocate and move its entries) three or four times as
+///   jobs come. The same jobs in the same places.
+pub(crate) fn on() -> bool {
+    crate::asked!("VICTORY_INDIRECT_LEAN")
+}
+
+/// The jobs a batch's table has room for from the start with the switch: a
+/// batch served some 22 executions in the player's session of 1 Dec (about
+/// 4,000 executions and a median of 185 clamp passes a frame).
+pub(crate) const ROOM: usize = 32;
 
 /// Why a batch ended: the next execution opens another (a pass of ours
 /// between two waits for every earlier shader write, on the card).
@@ -86,9 +127,10 @@ static ROUTES: [Striped; 4] = [const { Striped::new() }; 4];
 #[cfg(feature = "diagnostics")]
 static ENDS: [Striped; 8] = [const { Striped::new() }; 8];
 /// Batches opened, jobs added, executions that read a job another asked
-/// for, calls whose pipeline the host list had already.
+/// for, calls whose pipeline the host list had already, window marks and
+/// launch-stage lookups the switch left out.
 #[cfg(feature = "diagnostics")]
-static MORE: [Striped; 4] = [const { Striped::new() }; 4];
+static MORE: [Striped; 6] = [const { Striped::new() }; 6];
 /// Nanoseconds of calls that ran: before the bind, binding, after it
 /// ([`Times`]).
 #[cfg(feature = "diagnostics")]
@@ -153,6 +195,15 @@ pub(crate) fn placed(shared: bool) {
     let _ = shared;
 }
 
+/// The switch left out a window mark (`false`) or a launch-stage lookup
+/// (`true`).
+pub(crate) fn left_out(launch: bool) {
+    #[cfg(feature = "diagnostics")]
+    MORE[if launch { 5 } else { 4 }].add(1);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = launch;
+}
+
 /// Whether executions are timed in three parts (`VICTORY_INDIRECT_TIMES=1`;
 /// off by default; read once): four clock reads a call, some 0.1 us.
 fn timed() -> bool {
@@ -198,7 +249,7 @@ pub(crate) fn line(frames: f64) {
     let [draws, indexed, dispatches, mesh, other, one] = CALLS.each_ref().map(per);
     let [batched, window, clamped, launched] = ROUTES.each_ref().map(per);
     let [list, stored, waited, dispatched, copied, full, source, odd] = ENDS.each_ref().map(per);
-    let [opened, jobs, shared, kept] = MORE.each_ref().map(per);
+    let [opened, jobs, shared, kept, marks, lookups] = MORE.each_ref().map(per);
     let timed = TIMED.take() as f64;
     let us = NANOS.each_ref().map(|s| s.take() as f64 / 1000.0 / timed.max(1.0));
     let calls = draws + indexed + dispatches + mesh + other;
@@ -207,14 +258,15 @@ pub(crate) fn line(frames: f64) {
     }
     let ran = batched + window + clamped + launched;
     tracing::info!(
-        "indirect executions per frame: {calls:.0} calls ({draws:.0} draws, {indexed:.0} indexed, \
+        "indirect executions per frame (VICTORY_INDIRECT_LEAN {}): {calls:.0} calls ({draws:.0} draws, {indexed:.0} indexed, \
          {dispatches:.0} dispatches, {mesh:.0} mesh, {other:.0} other), {one:.0} of one record without a count buffer; \
          ran {ran:.0}: {batched:.0} from a batch, {window:.0} from a window, {clamped:.0} clamped \
          alone, {launched:.0} launched by the card; {kept:.0} with the pipeline the host list had; {opened:.1} batches \
          opened ({jobs:.0} records clamped, {shared:.0} executions reading a record another asked for), the one before \
          ended by: another host list {list:.1}, a draw that stores {stored:.1}, the title's wait after dispatches \
          {waited:.1}, a dispatch {dispatched:.1}, a copy {copied:.1}, a full table {full:.1}, an argument buffer it does \
-         not read {source:.1}, other {odd:.1}"
+         not read {source:.1}, other {odd:.1}; left out: {marks:.0} window marks, {lookups:.0} launch-stage lookups",
+        if on() { "on" } else { "off" }
     );
     if timed > 0.0 {
         tracing::info!(

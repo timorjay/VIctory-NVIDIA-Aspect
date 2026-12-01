@@ -203,12 +203,16 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The job of a record (source, offset, kind). (Hashed as our own
+    /// addresses are, not with the standard library's keyed hash: the keys
+    /// are ours, and a batch is asked once an execution, some 4,000 times a
+    /// frame on the recording threads.)
+    known: std::collections::HashMap<(u32, u32, u32), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Table {
-    /// A table at `at`, with no job yet.
+    /// A table at `at`, with no job yet (with `VICTORY_INDIRECT_LEAN`, room
+    /// for [`super::lean::ROOM`] jobs).
     ///
     /// # Safety
     /// `at` is [`TABLE`] bytes of mapped upload memory, 4-byte aligned, that
@@ -217,7 +221,12 @@ impl Table {
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        let mut table = Table { at: at as usize, base, sources, ..Table::default() };
+        if super::lean::on() {
+            table.times.reserve(super::lean::ROOM);
+            table.known.reserve(super::lean::ROOM);
+        }
+        table
     }
 
     /// Why [`Table::place`] refused a record of the host copy `id` (for the
