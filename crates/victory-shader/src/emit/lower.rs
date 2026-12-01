@@ -6229,10 +6229,10 @@ impl<'a> Lower<'a> {
     /// `ds_sub_u32` on the LDS dword at `p`: `data` taken off, the old value returned. A
     /// compare-exchange loop, as [`Self::lds_float_min_max`] is: the card's compiler refuses an
     /// atomic subtraction on LDS (DXIL has none) and an atomic addition of the negated data too
-    /// (E_OUTOFMEMORY at pipeline creation, the pipeline dropped: `weatherParticle:
-    /// CS_BeginUpdate` 7f61193d2c0e5f22 in every run here, so the rain's particles were never
-    /// updated), while compare-exchange takes. From trustno1-coder/VIctory-NVIDIA f1e81b43
-    /// (mizzied), after Marvisak/VIctory 47bdeca.
+    /// (E_OUTOFMEMORY at pipeline creation, the pipeline dropped), while compare-exchange takes.
+    /// (`weatherParticle:CS_BeginUpdate`, 7f61193d2c0e5f22, has a `ds_add_rtn_u32` of data it
+    /// negated itself, not this: `VICTORY_LDS_ATOMIC_SUB_LOOP`.) From
+    /// trustno1-coder/VIctory-NVIDIA f1e81b43 (mizzied), after Marvisak/VIctory 47bdeca.
     fn lds_sub(&mut self, p: V, data: V) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);

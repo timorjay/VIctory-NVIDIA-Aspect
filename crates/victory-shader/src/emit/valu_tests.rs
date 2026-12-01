@@ -1810,6 +1810,61 @@ fn an_lds_subtraction_takes_the_data_off_and_runs_on_the_card() {
     }
 }
 
+/// `ds_add_u32` and `ds_add_rtn_u32` of a value the program negated (`v_sub_nc_u32 v6, 0, v2`
+/// first), with `VICTORY_LDS_ATOMIC_SUB_LOOP` on: a compare-exchange loop
+/// (`bitcode/sub_loops.rs`), as NVIDIA's compiler refuses the atomic (E_OUTOFMEMORY at pipeline
+/// creation: weatherParticle `CS_BeginUpdate`, 7f61193d2c0e5f22). One thread: LDS[0] = a, the
+/// addition of -b, then a read: a - b, wrapping; `ds_add_rtn_u32` also returns a. Then 64
+/// threads (two host waves of 32 or one of 64) on one dword: LDS[0] = a, each thread adds
+/// minus its index, a read after a barrier: a - (0 + 1 + ... + 63), every addition kept under
+/// contention. From readmet3xt-lab/foxhound 10d0d7c (Marvisak/VIctory #3619).
+#[test]
+fn an_lds_addition_of_a_negation_is_a_loop_and_runs_on_the_card() {
+    const DS_ADD_U32: u8 = 0x00;
+    const DS_ADD_RTN_U32: u8 = 0x20;
+    let was = super::TEST_LDS_ATOMIC_SUB_LOOP.replace(Some(true));
+    let looped = || super::switch_counts()[super::SUB_LOOPS];
+    let cases = [[10u32, 3, 0, 0], [3, 10, 0, 0], [0, 1, 0, 0], [0x8000_0000, 0xFFFF_FFFF, 0, 0]];
+    for (op, name, returns_old) in [
+        (DS_ADD_U32, "ds_add_u32", false),
+        (DS_ADD_RTN_U32, "ds_add_rtn_u32", false),
+        (DS_ADD_RTN_U32, "ds_add_rtn_u32 (old value)", true),
+    ] {
+        let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
+        body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
+        body.push(vop2(0x26, 6, 0x80, 2)); // v_sub_nc_u32 v6, 0, v2 (-b)
+        if returns_old {
+            body.extend(ds(op, 0, 5, 6)); // v0 = old; LDS[0] += v6
+        } else {
+            body.extend(ds(op, 3, 5, 6)); // LDS[0] += v6; old into v3 (rtn)
+            body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
+        }
+        let before = looped();
+        // (one thread with LDS: WaveSize(32), which WARP refuses: hardware only)
+        let shader = build_cs(&body, 1, 512);
+        assert!(looped() > before, "{name}: the addition of a negation was not made a loop");
+        run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+            let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
+            assert_eq!(got, want, "{backend}: {name} of -{:#x} to {:#x} gave {got:#x}", inp[1], inp[0]);
+        });
+    }
+    let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
+    body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
+    body.push(S_BARRIER);
+    body.push(vop2(0x26, 6, 0x80, 0)); // v_sub_nc_u32 v6, 0, v0 (minus the index)
+    body.extend(ds(DS_ADD_U32, 0, 5, 6)); // LDS[0] += v6
+    body.push(S_BARRIER);
+    body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
+    let before = looped();
+    let shader = build_cs(&body, 64, 512);
+    assert!(looped() > before, "64 threads: the addition of a negation was not made a loop");
+    run_cases(&shader, &[[5000, 0, 0, 0], [0, 0, 0, 0], [0xFFFF_FFFF, 0, 0, 0]], |backend, _, inp, got| {
+        let want = inp[0].wrapping_sub((0..64).sum::<u32>());
+        assert_eq!(got, want, "{backend}: 64 threads adding minus their index to {:#x} gave {got:#x}", inp[0]);
+    });
+    super::TEST_LDS_ATOMIC_SUB_LOOP.set(was);
+}
+
 #[test]
 fn v_cmp_class_f16_matches_rdna2() {
     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6

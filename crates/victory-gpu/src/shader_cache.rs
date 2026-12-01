@@ -76,16 +76,16 @@ pub(crate) fn line(_frames: f64) {
 
 /// For the frame-rate line (`split_line`): what the translation's card-side switches
 /// (`VICTORY_WATERFALL_SHAPE`, `VICTORY_DISJOINT_BARRIERS`, `VICTORY_WAVE_MEETINGS_LEAN`,
-/// `VICTORY_WAVE64_PAIRED`, `VICTORY_LDS_LOOP_ATOMICS`, `VICTORY_LEAN_EXCHANGES`) did in the
-/// programs translated so
-/// far, when that changed. They
+/// `VICTORY_WAVE64_PAIRED`, `VICTORY_LDS_LOOP_ATOMICS`, `VICTORY_LEAN_EXCHANGES`,
+/// `VICTORY_LDS_ATOMIC_SUB_LOOP`) did in the programs translated so far, when that changed. They
 /// are read once and keyed in the cache, so this is the line that shows a run with one on
 /// translated with it (a cold or new key: what the cache serves is not counted).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn switches_line(_frames: f64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let [shaped, disjoint, unordered, paired, looped, lean, answered] = victory_shader::emit::switch_counts();
-    let total = shaped + disjoint + unordered + paired + looped + lean + answered;
+    let [shaped, disjoint, unordered, paired, looped, lean, answered, sub_loops] =
+        victory_shader::emit::switch_counts();
+    let total = shaped + disjoint + unordered + paired + looped + lean + answered + sub_loops;
     if total > 0 && LAST.swap(total, Ordering::Relaxed) != total {
         tracing::info!(
             "card-side switches of the translation, in programs translated so far: {shaped} waterfall loops proven by their shape \
@@ -93,7 +93,8 @@ pub(crate) fn switches_line(_frames: f64) {
              (VICTORY_DISJOINT_BARRIERS), {unordered} as their order does not count (VICTORY_WAVE_MEETINGS_LEAN), {paired} wave64 \
              programs taken with two console lanes a host lane (VICTORY_WAVE64_PAIRED), {looped} made a fence alone before an LDS \
              atomic in a loop (VICTORY_LDS_LOOP_ATOMICS), {lean} meetings of the host waves' exchanges left out and {answered} \
-             exchanges of their answers taken from an earlier one (VICTORY_LEAN_EXCHANGES)"
+             exchanges of their answers taken from an earlier one (VICTORY_LEAN_EXCHANGES), {sub_loops} atomic additions on \
+             LDS of a negated value made compare-exchange loops (VICTORY_LDS_ATOMIC_SUB_LOOP)"
         );
     }
 }
@@ -180,6 +181,9 @@ fn build() -> [u8; 32] {
             // trustno1-coder/VIctory-NVIDIA 64d4931b (foxhound 9f8838b): LDS atomics in loops
             // get a fence, not a meeting of the host waves.
             "VICTORY_LDS_LOOP_ATOMICS",
+            // readmet3xt-lab/foxhound 10d0d7c (Marvisak/VIctory #3619): atomic additions on
+            // LDS of a negated value as compare-exchange loops, which NVIDIA's compiler takes.
+            "VICTORY_LDS_ATOMIC_SUB_LOOP",
             // The host waves' exchanges with one meeting, their answers exchanged once
             // (emit/exchange.rs; the one-meeting exchange named in trustno1-coder 89cfae29).
             "VICTORY_LEAN_EXCHANGES",
