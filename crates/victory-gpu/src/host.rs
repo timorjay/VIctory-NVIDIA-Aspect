@@ -1343,6 +1343,15 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+
+    /// The adapter's vendor, device, subsystem and revision ids (`None`: not
+    /// known), for the pipeline library's stamp (`pipeline::library`).
+    pub(crate) fn adapter_ids(&self) -> Option<[u32; 4]> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query.
+        let desc = unsafe { adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1() }.ok()?;
+        Some([desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision])
+    }
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
