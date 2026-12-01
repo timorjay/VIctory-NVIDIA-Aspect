@@ -2569,8 +2569,16 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        let index = match self.root_uav_slots.get(&key) {
+            // (Through the reference the list's slots hold: none taken and
+            // dropped again for it, an atomic on a line every recording
+            // thread binding the same buffer writes.)
+            Some((index, shadow)) => {
+                if let (Some(a), Some(s)) = (address, shadow) {
+                    ready(a, s);
+                }
+                *index
+            }
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = take_slots(&mut self.dynamic, &mut self.block, key.0, host, 1) else {
@@ -2593,12 +2601,12 @@ impl State {
                 }
                 self.root_uav_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                if let Some((a, s)) = &shadow {
+                    ready(*a, s);
+                }
+                index
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
         let handle = host.gpu_handle(index);
         if !self.root_new(compute, param, handle.ptr) {
             return true;
@@ -2642,8 +2650,18 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        // As for root descriptors (`root_view`): all that is left of the
+        // buffer is brought up to date. The first 1 MiB only left what lay
+        // past it stale (most mesh vertex streams reach further).
+        let refresh = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| s.refresh(list, a, s.left(a));
+        let index = match self.root_srv_slots.get(&key) {
+            // (Through the reference the list's slots hold, as `root_uav`.)
+            Some((index, shadow)) => {
+                if let (Some(a), Some(s)) = (address, shadow) {
+                    refresh(a, s);
+                }
+                *index
+            }
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = take_slots(&mut self.dynamic, &mut self.block, key.0, host, 1) else {
@@ -2675,15 +2693,12 @@ impl State {
                     }
                     None => host.null_raw_at(index),
                 }
-                (index, shadow)
+                if let Some((a, s)) = &shadow {
+                    refresh(*a, s);
+                }
+                index
             }
         };
-        // As for root descriptors (`root_view`): all that is left of the
-        // buffer is brought up to date. The first 1 MiB only left what lay
-        // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
-        }
         let handle = host.gpu_handle(index);
         if !self.root_new(compute, param, handle.ptr) {
             return true;
@@ -4850,7 +4865,7 @@ impl State {
                 if list_views
                     && shown.is_none()
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index, hold)
+                    && let Some((mut listed, place)) = host.make_listed(recording, words, index, hold)
                 {
                     let kind = entries()
                         .find(|u| u.table_offset_dwords / 8 == k)
@@ -4863,7 +4878,7 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
+                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words, place) {
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
@@ -4884,7 +4899,7 @@ impl State {
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
+                        crate::descriptor::host::note_listed(recording, words, place, listed);
                     }
                     continue;
                 }

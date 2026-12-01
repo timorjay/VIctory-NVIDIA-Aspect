@@ -3858,50 +3858,62 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
-    /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so. With `hold` (the
-    /// host list recording the draw, [`list_holds`]), that list holds what
-    /// the view shows, and the slot holds nothing.
+    /// ([`ListViews`]). What is known of the record in this recording, and
+    /// the view's place among the recording's (for [`listed_view`] and
+    /// [`note_listed`]); `None` (the slot is not made): not a view kept so.
+    /// With `hold` (the host list recording the draw, [`list_holds`]), that
+    /// list holds what the view shows, and the slot holds nothing.
     pub(crate) fn make_listed(
         &self,
         recording: u64,
         words: [u32; 3],
         index: u32,
         hold: Option<&crate::host::HostList>,
-    ) -> Option<Listed> {
+    ) -> Option<(Listed, u32)> {
         if self.sampler {
             return None;
         }
+        // (`VICTORY_LISTED_PLACE`: the record looked up once.)
+        let once = listed_place();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             let views = ListViews::of(&mut views, recording)?;
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                    return None;
+            let found = if once { views.made.get(&words).copied() } else { None };
+            let place = match found {
+                Some(place) => place,
+                None if once || !views.made.contains_key(&words) => {
+                    let view = super::view_at(words[1], words[2])?;
+                    // (As many as the map holds: the two are filled together.)
+                    let place = views.views.len() as u32;
+                    let at = 2 * place;
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    // (No twin where heaps hold none: it was made for every
+                    // buffer view and never read, part 3's #6.)
+                    let twin = twinned(&view) && TWINS_ON.load(std::sync::atomic::Ordering::Relaxed);
+                    let (kept, _copied) = make_stamped(&view, words, views.slot(at), twin.then(|| views.slot(at + 1)))?;
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    views.made.insert(words, place);
+                    views.views.push(ListView { words, view, at, twin, kept, listed });
+                    #[cfg(feature = "diagnostics")]
+                    if !_copied {
+                        listed_made(words);
+                    }
+                    if once { place } else { views.made[&words] }
                 }
-                // (No twin where heaps hold none: it was made for every
-                // buffer view and never read, part 3's #6.)
-                let twin = twinned(&view) && TWINS_ON.load(std::sync::atomic::Ordering::Relaxed);
-                let (kept, _copied) = make_stamped(&view, words, views.slot(at), twin.then(|| views.slot(at + 1)))?;
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
-                #[cfg(feature = "diagnostics")]
-                if !_copied {
-                    listed_made(words);
-                }
-            }
+                None => views.made[&words],
+            };
             #[cfg(feature = "diagnostics")]
             LISTED[1].add(1);
-            let made = &views.made[&words];
+            let made = &views.views[place as usize];
             let twin = made.twin && twins;
             // (`VICTORY_TABLE_COPY_ONE`: written with the table's others.)
             let pair = twin.then(|| (self.cpu(self.raw + index).ptr, views.slot(made.at + 1).ptr));
@@ -3935,7 +3947,7 @@ impl HostHeap {
                 }
                 None => self.keep_ref(index, made.kept.as_ref()),
             }
-            Some(made.listed)
+            Some((made.listed, place))
         })
     }
 
@@ -8020,8 +8032,11 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
+    /// The record it was made from (its key in [`ListViews::made`]).
+    words: [u32; 3],
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
+    /// Twice its place in [`ListViews::views`].
     at: u32,
     twin: bool,
     kept: Kept,
@@ -8043,11 +8058,37 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The views made, by record: their place in [`ListViews::views`].
+    made: std::collections::HashMap<[u32; 3], u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The views made, in the order they were made (a view's place is half
+    /// its first slot, [`ListView::at`]).
+    views: Vec<ListView>,
 }
 
 impl ListViews {
     const SLOTS: u32 = 8192;
+
+    /// The view made of the record `words`: at `place` if that is the one
+    /// (with [`listed_place`]; no lookup by the record then), else looked
+    /// up by the record. The same view either way: a place holds the view
+    /// of one record until the set is emptied, and the map names that place
+    /// for that record.
+    fn entry_of(&self, words: [u32; 3], place: u32) -> Option<&ListView> {
+        let place = self.place_of(words, place)?;
+        self.views.get(place as usize)
+    }
+
+    /// [`ListViews::entry_of`], to change.
+    fn entry_of_mut(&mut self, words: [u32; 3], place: u32) -> Option<&mut ListView> {
+        let place = self.place_of(words, place)?;
+        self.views.get_mut(place as usize)
+    }
+
+    /// Where the view of `words` is ([`place_in`], by place with
+    /// [`listed_place`]).
+    fn place_of(&self, words: [u32; 3], place: u32) -> Option<u32> {
+        place_in(&self.made, &self.views, words, place, listed_place())
+    }
 
     /// The recordings a thread keeps views for with `VICTORY_LISTED_KEEP`.
     const KEEP: usize = 4;
@@ -8070,6 +8111,7 @@ impl ListViews {
             let views = &mut kept[0];
             views.recording = recording;
             views.made.clear();
+            views.views.clear();
         }
         kept.first_mut()
     }
@@ -8094,6 +8136,7 @@ impl ListViews {
                 step,
                 start,
                 made: Default::default(),
+                views: Vec::new(),
             })
         }
     }
@@ -8101,6 +8144,106 @@ impl ListViews {
     fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    }
+}
+
+/// Where the view of `words` is among `views` (whose places `made` names by
+/// record): with `by_place`, `place` if the view there is of `words`, else
+/// (and without `by_place`) where `made` says.
+fn place_in<S: std::hash::BuildHasher>(
+    made: &std::collections::HashMap<[u32; 3], u32, S>,
+    views: &[ListView],
+    words: [u32; 3],
+    place: u32,
+    by_place: bool,
+) -> Option<u32> {
+    if by_place && views.get(place as usize).is_some_and(|v| v.words == words) {
+        return Some(place);
+    }
+    made.get(&words).copied()
+}
+
+#[cfg(test)]
+mod listed_place_tests {
+    use super::{ListView, Listed, View, place_in};
+    use std::collections::HashMap;
+
+    /// A view made of `words` at `place`, as `make_listed` puts it in.
+    fn made(words: [u32; 3], place: u32) -> ListView {
+        ListView {
+            words,
+            view: View::Constant(0x1000 * u64::from(place), 256),
+            at: 2 * place,
+            twin: false,
+            kept: None,
+            listed: Listed { kind: None, texture: false, ready: (0, 0, false), tabled: None },
+        }
+    }
+
+    /// A recording's views of `records`, filled as `make_listed` fills them.
+    fn filled(records: &[[u32; 3]]) -> (HashMap<[u32; 3], u32>, Vec<ListView>) {
+        let (mut map, mut views) = (HashMap::new(), Vec::new());
+        for &words in records {
+            let place = views.len() as u32;
+            map.insert(words, place);
+            views.push(made(words, place));
+        }
+        (map, views)
+    }
+
+    /// Records as the title's are: a tag, an entry index, a generation.
+    fn records(n: u32) -> Vec<[u32; 3]> {
+        (0..n).map(|i| [0x5649_4557, 1000 + 7 * i, i % 3]).collect()
+    }
+
+    #[test]
+    fn a_view_is_found_at_its_place_as_by_its_record() {
+        let all = records(200);
+        let (map, views) = filled(&all);
+        for (place, &words) in all.iter().enumerate() {
+            let place = place as u32;
+            let by_record = place_in(&map, &views, words, u32::MAX, false);
+            assert_eq!(by_record, Some(place));
+            assert_eq!(place_in(&map, &views, words, place, true), by_record);
+            // (The place handed back is what the map says too.)
+            assert_eq!(place_in(&map, &views, words, place, false), by_record);
+        }
+    }
+
+    #[test]
+    fn a_place_of_another_record_is_not_taken() {
+        let all = records(50);
+        let (map, views) = filled(&all);
+        // A stale place (the set emptied and filled again in another order).
+        for (place, &words) in all.iter().enumerate() {
+            let wrong = ((place + 17) % all.len()) as u32;
+            assert_eq!(place_in(&map, &views, words, wrong, true), Some(place as u32));
+            // Past the end.
+            assert_eq!(place_in(&map, &views, words, 10_000, true), Some(place as u32));
+        }
+        // A record not made: none, wherever the place points.
+        let absent = [0x5649_4557, 3, 9];
+        for place in [0, 5, 49, 50, u32::MAX] {
+            assert_eq!(place_in(&map, &views, absent, place, true), None);
+            assert_eq!(place_in(&map, &views, absent, place, false), None);
+        }
+    }
+
+    #[test]
+    fn emptied_and_filled_again_the_places_follow_the_new_order() {
+        let first = records(30);
+        let (_, old_views) = filled(&first);
+        let mut again = first.clone();
+        again.reverse();
+        let (map, views) = filled(&again);
+        for (old_place, &words) in first.iter().enumerate() {
+            // The old place still names a view, of another record now.
+            assert_ne!(views[old_place].words, words);
+            let now = place_in(&map, &views, words, old_place as u32, true);
+            assert_eq!(now, map.get(&words).copied());
+            assert_eq!(views[now.unwrap() as usize].words, words);
+        }
+        assert_eq!(old_views.len(), views.len());
     }
 }
 
@@ -8115,24 +8258,59 @@ thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Vec<ListViews>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+/// The view the record `words` names, as this thread made it for `recording`
+/// (`place`: where [`HostHeap::make_listed`] said it is, [`listed_place`]).
+pub(crate) fn listed_view(recording: u64, words: [u32; 3], place: u32) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.iter().find(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views.entry_of(words, place).map(|m| m.view.clone())
     })
 }
 
-/// Notes what is known of the record `words` in `recording`.
-pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+/// Notes what is known of the record `words` in `recording` (`place`: as
+/// for [`listed_view`]).
+pub(crate) fn note_listed(recording: u64, words: [u32; 3], place: u32, listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().iter_mut().find(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+            && let Some(made) = views.entry_of_mut(words, place)
         {
             made.listed = listed;
         }
     });
+}
+
+/// Whether a view a list's tables hold is looked up by its record once a
+/// slot, not up to three times, and found again by its place after that
+/// (`VICTORY_LISTED_PLACE=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs).
+///
+/// [`HostHeap::make_listed`] asked the thread's map of the recording's
+/// views ([`ListViews`]) whether it held the record, then (a view made)
+/// put it in, then took it out again: two lookups for each of some 62,000
+/// slots a frame copied from a view made before, three for each made.
+/// After it, a table entry the draw reads looked the record up again for
+/// its view ([`listed_view`]), and again to note what it found
+/// ([`note_listed`]). Each lookup hashes the record's twelve bytes (a
+/// byte a round with `crate::host::AddressHash` as it is by default) and
+/// compares the record in the map: on the title's recording threads, which
+/// set the frame, the body of `make_listed` (its `LIST_VIEWS` closure) was
+/// 5.6 % of the samples by itself and the arrays' hashing 1.5 % (1 Dec).
+///
+/// With it the record is looked up once a slot (once more to put in a view
+/// made), and the view's place, where it stands in the order the
+/// recording's views were made, is handed back with what is known of it:
+/// the view and the note are found there without a lookup.
+///
+/// The same views, slots and copies: a place holds the view of one record
+/// from when it is made until the recording's set is emptied, and the map
+/// names that place for that record (both are filled together, and emptied
+/// together). The view at a place is taken only if it is of the same record
+/// in the same recording's set; else (the set was emptied and filled again
+/// in between, which nothing does today) it is looked up by its record as
+/// before.
+pub(crate) fn listed_place() -> bool {
+    crate::asked!("VICTORY_LISTED_PLACE")
 }
 
 /// Whether a thread keeps the views it made for the last four recordings
