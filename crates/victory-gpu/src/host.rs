@@ -6258,7 +6258,7 @@ impl Host {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
                     #[cfg(feature = "diagnostics")]
-                    let kind = crate::wc::class::compared(r.declared.0, r.declared.1.saturating_sub(r.declared.0));
+                    let kind = crate::wc::class::card_compared(r.declared, r.compared.then_some((copy, r.span.first, r.span.pieces)), &fetched);
                     #[cfg(feature = "diagnostics")]
                     let mut came: Vec<(usize, usize)> = Vec::new();
                     for p in 0..r.span.pieces {
@@ -6284,6 +6284,7 @@ impl Host {
                             #[cfg(feature = "diagnostics")]
                             {
                                 tally.add(kind, (hi - lo) as u64);
+                                crate::wc::class::piece_fetched(key.1, key.2);
                                 if crate::wc::class::booked(kind) {
                                     came.push((key.1, key.1 + key.2));
                                 }
@@ -7572,11 +7573,15 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            let compare_at = if let Some([front, behind]) = self.span_lists() {
+            let compare_at = if let Some([front, mid, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
-                compare_at.map(|at| at + 1)
+                // (`mid` heads the compare's call.)
+                compare_at.map(|at| {
+                    lists.insert(at + 1, Some(mid));
+                    at + 1
+                })
             } else {
                 compare_at
             };

@@ -4,7 +4,12 @@
 //! moment a thread of ours wakes behind its last signal: the time the system
 //! takes to hand a submission to the card and to report it done is in it, 40
 //! times a frame. Here two lists made once, of nothing but a timestamp, stand
-//! around each submission.
+//! around each submission, and a third heads the call of the submission's
+//! compare of copies in the card's memory (`CARD_COMPARE`, its own
+//! `ExecuteCommandLists` after the title's lists), when it has one: what the
+//! card spends on those compares, with its barriers, apart from the title's
+//! work (a view of the 174 MB heap is compared whole, 147 MB, after 2-14
+//! submissions a frame).
 //!
 //! Each submission is also counted by whose work it carries ([`from_queue`]):
 //! the title's graphics queue, its compute queues, its copy queues, or ours
@@ -24,6 +29,9 @@ use super::Host;
 
 /// Submissions stamped before the first stamps are read and used again.
 const SPANS: usize = 512;
+
+/// Stamps a submission: in front, ahead of its compare, behind.
+const STAMPS: usize = 3;
 
 /// Whose work a submission carries ([`from_queue`]): the title's graphics
 /// queue, its compute queues, its copy queues, ours alone.
@@ -74,7 +82,7 @@ pub(super) struct Spans {
     _allocator: ID3D12CommandAllocator,
     _heap: ID3D12QueryHeap,
     _back: ID3D12Resource,
-    /// The mapped results, two a submission.
+    /// The mapped results, three a submission ([`STAMPS`]).
     data: usize,
     lists: Vec<ID3D12CommandList>,
     ticks_per_ms: f64,
@@ -99,9 +107,25 @@ struct Sums {
     /// Ticks of the longest one, and the last one's end.
     longest: u64,
     last: u64,
+    /// Of them, the compares after the lists: how many, the ticks from
+    /// their stamp to the submission's end, the longest.
+    compares: u64,
+    comparing: u64,
+    compare_longest: u64,
 }
 
 impl Sums {
+    /// The submission that ended at `end` had its compare's call begin at
+    /// `mid` (0: it had none, or the stamp was not written).
+    fn add_compare(&mut self, mid: u64, end: u64) {
+        if mid == 0 || end < mid {
+            return;
+        }
+        self.compares += 1;
+        self.comparing += end - mid;
+        self.compare_longest = self.compare_longest.max(end - mid);
+    }
+
     /// A submission that ran from `start` to `end` (card ticks), after those
     /// before it. The start's stamp may be of before the last one's end: the
     /// part before that end is the last one's. The ticks it was counted
@@ -130,9 +154,11 @@ fn on() -> bool {
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 
 impl Host {
-    /// The lists that go in front of and behind a submission about to be
-    /// sent to the drawing queue, if stamps are asked for.
-    pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; 2]> {
+    /// The lists that go in front of a submission about to be sent to the
+    /// drawing queue, at the head of its compare's call, and behind it, if
+    /// stamps are asked for. The second is left out by a submission without
+    /// a compare.
+    pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; STAMPS]> {
         if !on() {
             return None;
         }
@@ -149,11 +175,12 @@ impl Host {
         // The stamps of the submission that had these lists, that many
         // submissions ago: long done.
         // SAFETY: inside the mapping; written by the card at whole words.
-        let (start, end) = unsafe {
-            let at = (spans.data as *mut u64).add(2 * i);
-            let read = (at.read_volatile(), at.add(1).read_volatile());
-            at.write_volatile(0);
-            at.add(1).write_volatile(0);
+        let [start, mid, end] = unsafe {
+            let at = (spans.data as *mut u64).add(STAMPS * i);
+            let read: [u64; STAMPS] = std::array::from_fn(|k| at.add(k).read_volatile());
+            for k in 0..STAMPS {
+                at.add(k).write_volatile(0);
+            }
             read
         };
         if let Some((took, before)) = spans.sums.add(start, end) {
@@ -162,8 +189,9 @@ impl Host {
             class.busy += took;
             class.before += before;
         }
+        spans.sums.add_compare(mid, end);
         spans.classes[i] = FROM.with(Cell::get);
-        Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
+        Some(std::array::from_fn(|k| spans.lists[STAMPS * i + k].clone()))
     }
 
     fn make_spans(&self) -> windows::core::Result<Spans> {
@@ -175,19 +203,19 @@ impl Host {
             device.CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 2 * SPANS as u32,
+                    Count: (STAMPS * SPANS) as u32,
                     NodeMask: 0,
                 },
                 &mut heap,
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
-            let back = self.read_back_buffer(16 * SPANS as u64).ok_or_else(windows::core::Error::empty)?;
+            let back = self.read_back_buffer(8 * (STAMPS * SPANS) as u64).ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
-            std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * SPANS);
+            std::ptr::write_bytes(data.cast::<u8>(), 0, 8 * STAMPS * SPANS);
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let mut lists = Vec::with_capacity(2 * SPANS);
-            for i in 0..2 * SPANS as u32 {
+            let mut lists = Vec::with_capacity(STAMPS * SPANS);
+            for i in 0..(STAMPS * SPANS) as u32 {
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
@@ -282,11 +310,15 @@ pub(super) fn line(frames: f64) {
         .collect();
     tracing::info!(
         "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms; \
+         of the working, our compares of copies in the card's memory after the lists {:.1} ms in {:.1} (the longest {:.2} ms); \
          by whose work (all on our one drawing queue): {}",
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms,
+        ms(s.comparing),
+        s.compares as f64 / frames,
+        s.compare_longest as f64 / spans.ticks_per_ms,
         classes.join("; ")
     );
 }
@@ -309,5 +341,15 @@ mod tests {
         // Whole inside the last one.
         assert_eq!(s.add(265, 268), Some((0, 0)));
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
+    }
+
+    #[test]
+    fn compares_count_from_their_stamp_to_the_end() {
+        let mut s = Sums::default();
+        s.add_compare(180, 200);
+        s.add_compare(0, 270); // no compare in that submission
+        s.add_compare(300, 290); // nonsense
+        s.add_compare(400, 450);
+        assert_eq!((s.compares, s.comparing, s.compare_longest), (2, 70, 50));
     }
 }
