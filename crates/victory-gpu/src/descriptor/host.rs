@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+mod by_resource;
 pub(crate) mod cbv;
 pub(crate) mod copies;
 mod keep;
@@ -5219,11 +5220,11 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
-    };
+    // (`VICTORY_VIEWS_BY_RESOURCE`: made once a thread, by copy and description.)
+    by_resource::made_at(at, || by_resource::Key::srv(shadow.id(), &desc), |to| {
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), to) }
+    });
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -5333,11 +5334,11 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    // (As in `buffer_srv`; no counter resource.)
+    by_resource::made_at(at, || by_resource::Key::uav(shadow.id(), &desc), |to| {
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe { host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), to) }
+    });
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -8850,6 +8851,7 @@ static STAMPED_HELD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64
 /// For the frame-rate line (`split_line`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stamped_line(frames: f64) {
+    by_resource::line(frames);
     let [same, renewed, buffer, texture, missing, evicted, unkept, full] = std::array::from_fn(|i| STAMPED[i].take() as f64 / frames);
     if same + renewed + buffer + texture + missing + evicted == 0.0 {
         return;
