@@ -988,6 +988,9 @@ fn log_memory() {
         dead[6],
         mb(dead[7]),
     );
+    if let Some(line) = crate::resource::shells::line() {
+        tracing::info!("memory, {line}");
+    }
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.

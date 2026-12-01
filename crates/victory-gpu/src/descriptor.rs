@@ -2157,6 +2157,13 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Whether slots wait for the host copy of texture `resource`
+/// ([`WAITING`]): `crate::resource::shells` leaves such a texture be.
+#[cfg(windows)]
+pub(crate) fn waits_for(resource: usize) -> bool {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&resource)
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
