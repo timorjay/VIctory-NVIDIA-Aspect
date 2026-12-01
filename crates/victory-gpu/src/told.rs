@@ -248,7 +248,13 @@ pub(crate) struct Landing {
 }
 
 impl Landing {
-    pub(crate) fn new(back: bool) -> Landing {
+    /// A landing that began at `began` (`crate::cardwait`: the events its
+    /// signals set were set by it).
+    pub(crate) fn new(back: bool, began: std::time::Instant) -> Landing {
+        #[cfg(windows)]
+        crate::cardwait::landing(Some(began));
+        #[cfg(not(windows))]
+        let _ = began;
         Landing { back, any: false }
     }
 
@@ -278,6 +284,13 @@ impl Landing {
     }
 }
 
+impl Drop for Landing {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        crate::cardwait::landing(None);
+    }
+}
+
 /// `shapes` as the frame line shows them, per frame.
 fn shown(shapes: &[(u64, u64)], more: u64, frames: f64, name: impl Fn(u64) -> String) -> String {
     let mut parts: Vec<String> = shapes.iter().map(|&(key, n)| format!("{} {:.1}", name(key), n as f64 / frames)).collect();
@@ -290,6 +303,9 @@ fn shown(shapes: &[(u64, u64)], more: u64, frames: f64, name: impl Fn(u64) -> St
 /// The frame line's part: per frame, the calls by shape and the landings'
 /// telling.
 pub(crate) fn line(frames: f64) {
+    // (The title's threads waiting for the card: told when they are.)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::cardwait::line(frames);
     let plain = SIGNALS.take();
     let (signal2, signal2_more) = SIGNAL2.take();
     let (w32, w32_more) = WRITES32.take();
