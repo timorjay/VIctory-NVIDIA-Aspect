@@ -2339,13 +2339,26 @@ fn count_dispatch() {
 extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
+/// Draws recorded since the start (never reset: [`take_counts`] keeps its own
+/// mark, so that [`draws_so_far`] can be read beside it).
 static DRAWS: crate::striped::Striped = crate::striped::Striped::new();
+static DRAWS_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: crate::striped::Striped = crate::striped::Striped::new();
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
-    (DRAWS.take(), DISPATCHES.take())
+    // (Each slot only grows, so a later sum is never below an earlier one.)
+    let draws = DRAWS.load();
+    let since = draws.saturating_sub(DRAWS_TAKEN.swap(draws, std::sync::atomic::Ordering::Relaxed));
+    (since, DISPATCHES.take())
+}
+
+/// Draws recorded since the start (`driver_background` tells the world
+/// from loading screens and menus by them).
+#[cfg(windows)]
+pub(crate) fn draws_so_far() -> u64 {
+    DRAWS.load()
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
@@ -2783,6 +2796,22 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// The frame line's draws since the last line, with the running total
+    /// (`driver_background`'s) left as it was.
+    #[cfg(windows)]
+    #[test]
+    fn taking_the_counts_leaves_the_total_running() {
+        let before = draws_so_far();
+        let _ = take_counts();
+        for _ in 0..3 {
+            count_draw();
+        }
+        let (taken, _) = take_counts();
+        // (Other tests may record draws meanwhile: at least ours.)
+        assert!(taken >= 3, "the draws since the last take: {taken}");
+        assert!(draws_so_far() >= before + 3, "taking the counts does not reset the total");
+    }
 
     /// [`recycle_one_lock`]'s one putting in keeps to the pool's cap on
     /// entries and on bytes, in order, and gives back what does not fit.

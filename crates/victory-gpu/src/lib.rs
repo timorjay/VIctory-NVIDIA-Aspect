@@ -74,6 +74,9 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+// The driver's background shader work off while the world draws (VICTORY_D3D12_BACKGROUND=world).
+#[cfg(windows)]
+mod driver_background;
 // The lengths the title's structure-builder calls name (VICTORY_RT_NATIVE, Kemerd/Broadside-RT).
 #[cfg(windows)]
 mod extents;
