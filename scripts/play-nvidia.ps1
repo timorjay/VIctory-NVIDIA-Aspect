@@ -67,6 +67,11 @@ $settings = @{
     # - White specks indoors on glass and particles: the light the transparent layer takes from around it held to
     #   4 times the light around (ambient.rs Role::Alpha; KyleS98/VIctory-Neo a6e85c6, another fork: nothing else changed in the picture, turned on and off every 3 s).
     VICTORY_AMBIENT_ALPHA = '4'
+    # - Indoor floors, glass, phone screens and table tops white and grainy: reflections held after their temporal
+    #   resolves to the light around them (AMBIENT_REFLECT, ambient/hold.rs), and their history held to the room's mean
+    #   (REFLECT_MOST). The player's session of 1 Dec, flipped with F5/F6 in place: AMBIENT_REFLECT fixed floors, glass,
+    #   the phone and the table indoors; REFLECT_MOST the floors only, a little more on top; outdoors a small gain each.
+    VICTORY_AMBIENT_REFLECT = '1'; VICTORY_REFLECT_MOST = '0.5'
     # - Black blobs: a NaN a shader writes is made 0 before blur and the temporal upscaler spread it (emit/lower.rs).
     #   Mode 3: as 1, but an infinity becomes the largest value every float target holds instead of 0. With 1 the
     #   sun's disc and its glint on the water drew black, with a white haze about the player (30 Nov, every run since
