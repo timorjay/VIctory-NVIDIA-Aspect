@@ -60,6 +60,11 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Its whole BLAKE3, as the pipeline book keeps it (`known::note`): there
+    /// it named each container by hashing a copy of it at every pipeline the
+    /// title created with it.
+    #[cfg(windows)]
+    pub(crate) full: [u8; 32],
     /// The container's bytes, until its translation is made
     /// ([`Shader::translated`]): nothing else reads them after that unless
     /// [`keeps_containers`].
@@ -157,6 +162,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                #[cfg(windows)]
+                full: *full.as_bytes(),
                 container: Mutex::new(Some(bytes.to_vec())),
                 size: bytes.len(),
                 #[cfg(windows)]
@@ -319,6 +326,7 @@ impl Shader {
                 Arc::new(Shader {
                     stage: self.stage,
                     hash: self.hash.clone(),
+                    full: self.full,
                     size: container.as_ref().map_or(0, Vec::len),
                     container: Mutex::new(container),
                     builder: OnceLock::new(),
@@ -365,11 +373,13 @@ impl Shader {
 }
 
 /// Whether containers are kept after their translation, for what reads
-/// them later: the pipeline book (`VICTORY_PIPELINE_BOOK=1`) and picked
-/// writes (`VICTORY_PICKED_WRITES`).
+/// them later: picked writes (`VICTORY_PICKED_WRITES`). The pipeline book
+/// (`VICTORY_PIPELINE_BOOK=1`) kept them all too, but it reads a container
+/// once, at the first pipeline the title creates with it, which is before any
+/// pipeline with it is made and so before its translation (`known::note`).
 #[cfg(windows)]
 fn keeps_containers() -> bool {
-    known::on() || crate::picked::on()
+    crate::picked::on()
 }
 
 #[cfg(windows)]

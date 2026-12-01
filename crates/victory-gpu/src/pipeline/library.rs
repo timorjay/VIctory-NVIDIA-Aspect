@@ -54,6 +54,13 @@
 //! with the pipelines that run loaded or made ([`compact`]), written as a
 //! save is (a new file renamed over the old). Never with the library only
 //! read ([`use_pipeline_library_read_only`], `victory warm`).
+//!
+//! `VICTORY_LIBRARY_PIECES=1`: what a run makes is also kept in small
+//! libraries of their own beside the library, saved in the background while
+//! the title plays, so that a run that is ended by force keeps them
+//! ([`pieces`]).
+
+mod pieces;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -491,13 +498,22 @@ fn library() -> Option<&'static Library> {
             {
                 unlisted(d);
             }
+            let checked = DIR.get().is_some_and(|d| driver_checked(d));
             let blob = match DIR.get() {
-                Some(d) if driver_checked(d) => Blob::of(d),
+                Some(d) if checked => Blob::of(d),
                 _ => Blob::None,
             };
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
+            }
+            // The pieces of earlier runs, after the library (a library a save
+            // left beside it has taken its place: [`pieces::start`]).
+            if library.is_some()
+                && checked
+                && let Some(d) = DIR.get()
+            {
+                pieces::start(&device, d);
             }
             library
         })
@@ -507,7 +523,8 @@ fn library() -> Option<&'static Library> {
 /// Removes the library in `dir`, and one a save left beside it: they were
 /// filled with no list of static samplers beside them.
 fn unlisted(dir: &std::path::Path) {
-    for name in [LIBRARY_FILE, NEXT_FILE] {
+    for name in library_files(dir) {
+        let name = name.as_str();
         let path = dir.join(name);
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         match std::fs::remove_file(&path) {
@@ -519,6 +536,15 @@ fn unlisted(dir: &std::path::Path) {
             Err(e) => tracing::warn!(error = %e, file = name, "an old host pipeline library could not be removed; it is used as it is"),
         }
     }
+}
+
+/// The library's files in `dir`: the library, one a save left beside it, and
+/// the pieces of runs ended by force ([`pieces::files`]), which go with it
+/// when it is let go.
+fn library_files(dir: &std::path::Path) -> Vec<String> {
+    let mut all = vec![LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned()];
+    all.extend(pieces::files(dir));
+    all
 }
 
 /// The adapter (vendor, device, subsystem and revision ids) and the driver's
@@ -601,7 +627,7 @@ fn driver_checked(dir: &std::path::Path) -> bool {
     }
     let mut mb = 0;
     let mut kept = None;
-    for name in [LIBRARY_FILE, NEXT_FILE] {
+    for name in library_files(dir) {
         let file = dir.join(name);
         let Ok(meta) = std::fs::metadata(&file) else { continue };
         mb += meta.len() >> 20;
@@ -740,11 +766,12 @@ pub(crate) fn naming_only() -> bool {
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
-/// there with the same description, else made by `create` and stored.
-/// Inside [`name_only`]: neither, the name is noted and an error comes back.
+/// there with the same description (or from a piece an earlier run left,
+/// [`pieces`]), else made by `create` and stored. Inside [`name_only`]:
+/// neither, the name is noted and an error comes back.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let named = NAME_ONLY.with(|n| match n.borrow_mut().as_mut() {
@@ -782,6 +809,7 @@ pub(crate) fn pipeline(
             DRIVER_MS.set(Some(began.elapsed().as_millis() as u64));
             LOADED.fetch_add(1, Ordering::Relaxed);
             note_live(name, &pso);
+            pieces::met(name);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -790,6 +818,23 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    // In a piece a run ended by force left: loaded, and stored in the
+    // library too, so that its save at a clean end holds it.
+    let from_piece = pieces::on()
+        .then(|| {
+            let _all = one_call();
+            let _one = same_name(name);
+            pieces::load(name, PCWSTR(wide.as_ptr()), &load)
+        })
+        .flatten();
+    if let Some(pso) = from_piece {
+        DRIVER_MS.set(Some(began.elapsed().as_millis() as u64));
+        LOADED.fetch_add(1, Ordering::Relaxed);
+        note_live(name, &pso);
+        pieces::met(name);
+        keep(library, name, &wide, &pso);
+        return Ok(pso);
+    }
     // Compiled outside any lock: compiles take up to seconds.
     let compiling = std::time::Instant::now();
     let pso = {
@@ -806,6 +851,16 @@ pub(crate) fn pipeline(
         )
     });
     note_live(name, &pso);
+    pieces::met(name);
+    // (Into this run's piece: saved in the background, [`pieces`].)
+    pieces::add(name, &pso);
+    keep(library, name, &wide, &pso);
+    Ok(pso)
+}
+
+/// Stores `pso`, which was made or came from a piece, in the library as
+/// `name`; after the save that has the library now, if one has.
+fn keep(library: &Library, name: &str, wide: &HSTRING, pso: &ID3D12PipelineState) {
     let _all = one_call();
     // A save has the library alone for the seconds it writes it out. A
     // pipeline made meanwhile is handed out now and stored after the save
@@ -817,14 +872,13 @@ pub(crate) fn pipeline(
         Err(TryLockError::WouldBlock) => None,
     };
     match stores {
-        Some(_stores) => store(library, name, &wide, &pso),
+        Some(_stores) => store(library, name, wide, pso),
         None => {
             LATER.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_owned(), pso.clone()));
-            return Ok(pso);
+            return;
         }
     }
     store_later(library);
-    Ok(pso)
 }
 
 /// Pipelines made while a save had the library, to be stored after it.
@@ -965,9 +1019,19 @@ pub(crate) fn save(now: bool) {
         // (Once the library was rebuilt at the end of the run, what was
         // stored in the old one since is not written over it: [`compact`].)
         let added = if COMPACTED.load(Ordering::Relaxed) { 0 } else { library.added.load(Ordering::Relaxed) };
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        let lists_changed = USED_CHANGED.swap(false, Ordering::Relaxed);
+        if !lists_changed && added == 0 {
             return;
         }
+        // A save that writes neither list leaves them to be written later
+        // (by the next save, or with `VICTORY_LIBRARY_PIECES` by its thread):
+        // the save skipped in play below took the change with it, and the
+        // lists waited for a clean end.
+        let keep_changed = || {
+            if lists_changed {
+                USED_CHANGED.store(true, Ordering::Relaxed);
+            }
+        };
         if added == 0 {
             0
         } else {
@@ -985,12 +1049,14 @@ pub(crate) fn save(now: bool) {
                         "host pipeline library not saved while the title plays: past VICTORY_LIBRARY_SAVE_PLAY_MB; saved at exit"
                     );
                 }
+                keep_changed();
                 return;
             }
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
+                keep_changed();
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
@@ -1282,6 +1348,40 @@ fn compact() {
 pub(crate) fn finish() {
     compact();
     save(true);
+    // Whether the library on disk (or the one waiting beside it) now holds
+    // every pipeline this run stored in it: the pieces this run met are then
+    // let go ([`pieces::finish`]).
+    if let Some(library) = library() {
+        let whole = library.added.load(Ordering::Relaxed) == 0 && LATER.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        pieces::finish(whole);
+    }
+}
+
+/// Writes the slow list and the early list beside the library now; how many
+/// pipelines the early list names. (As [`save`] writes them, for
+/// [`pieces`]: a library past `VICTORY_LIBRARY_SAVE_PLAY_MB` is not saved
+/// while the title plays, and [`save`] wrote neither list then either.)
+fn write_lists(dir: &std::path::Path) -> std::io::Result<usize> {
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())?;
+    write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes())?;
+    Ok(used.len())
+}
+
+/// [`write_lists`] if the early or the slow list changed since they were
+/// last written.
+fn write_lists_if_changed(dir: &std::path::Path) {
+    if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    match write_lists(dir) {
+        Ok(early) => tracing::debug!(early, "title pipelines to start early written"),
+        Err(e) => {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "title pipelines to start early not written");
+        }
+    }
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over

@@ -63,6 +63,11 @@ pub(crate) struct Pending {
     /// being made its dispatches are dropped at once, never waited for, and
     /// it is made on at most [`resolve_limit`] workers.
     no_wait: bool,
+    /// Its place in the order the title created its pipelines (`usize::MAX`:
+    /// none, or not kept), and whether it was started for a neighbour's first
+    /// use ([`prefetch`]).
+    seq: AtomicUsize,
+    prefetched: AtomicBool,
 }
 
 /// Whether per-material ray-tracing resolves (`*:CS_RaytracingResolve`) are
@@ -173,6 +178,8 @@ impl Pending {
             waited_us: AtomicU64::new(0),
             maker: AtomicUsize::new(0),
             waiters: AtomicU32::new(0),
+            seq: AtomicUsize::new(usize::MAX),
+            prefetched: AtomicBool::new(false),
         }
     }
 
@@ -356,11 +363,21 @@ fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+    let first = !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed);
+    if first {
         super::library::note_used(&p.key);
+        if p.prefetched.load(Ordering::Relaxed) {
+            PREFETCH[1].fetch_add(1, Ordering::Relaxed);
+            if p.made.get().is_some() {
+                PREFETCH[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if first {
+            prefetch(p);
+        }
         if p.no_wait {
             // Dropped at once while it is being made ([`async_resolves`]).
             let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -389,6 +406,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    created(p);
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
@@ -423,16 +441,216 @@ fn wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a worker takes a pipeline a draw waits for now before the other
+/// urgent ones (`VICTORY_PIPELINE_WAITED_FIRST=1`; off by default, flippable
+/// in a run with `VICTORY_AB`).
+///
+/// A pipeline moves ahead when a draw is about to wait for it ([`hurry`]),
+/// and the urgent ones were taken in that order. A wait ends after its budget
+/// and the pipeline stays urgent: in a burst every frame added one, and each
+/// new wait stood behind those no draw waited for any more. In the player's
+/// ray-tracing part of 1 Dec 200 pipelines were queued at once (p90 8.4 s of
+/// the driver's each, on 10 workers): 14 frames in a row waited their whole
+/// 10 s, and a compute pipeline first bound at 19:08:03 was not made within
+/// its 10 s and was translated at 19:09:09, a minute later.
+fn waited_first() -> bool {
+    crate::asked!("VICTORY_PIPELINE_WAITED_FIRST")
+}
+
+/// Urgent pipelines taken ahead of others for a draw waiting for them, since
+/// the start ([`waited_first`]).
+static WAITED_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// Takes from `urgent` a pipeline a draw waits for now, unclaimed.
+fn waited_now(urgent: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    let at = urgent.iter().position(|p| {
+        p.queue_state.load(Ordering::Relaxed) == REQUESTED && p.waiters.load(Ordering::Relaxed) > 0
+    })?;
+    if at > 0 {
+        WAITED_FIRST.fetch_add(1, Ordering::Relaxed);
+    }
+    urgent.remove(at)
+}
+
+/// How many of the title's pipelines created just before and just after one
+/// are started when a draw first asks for it and it is not made
+/// (`VICTORY_PIPELINE_PREFETCH=<n>`, at most 64; 0, the default: none). Read
+/// once.
+///
+/// A pipeline no earlier run drew with is made when a draw first asks for it,
+/// and a draw that waits holds up its recording thread, so the next new
+/// pipeline of that thread is asked for only once this one is made: in the
+/// player's session of 1 Dec (18:04:28-18:04:38, frame 8707) mesh pipelines
+/// were made one after another, 2.0-2.4 s each, while nothing else was queued
+/// (0 pipelines being made at 18:04:25, 26 at 18:04:39) and nine of the ten
+/// workers had nothing to do; that frame waited 10 s. The title creates its
+/// pipelines while it loads, likely a material's together (its passes:
+/// depth, shadow, colour), so those created beside one a draw asks for may be
+/// asked for soon. They are queued at the early start's priority, behind
+/// every pipeline a draw asked for, and only while the queue is no longer
+/// than the workers. Not shown yet: the counters (prefetched, of them asked
+/// for later, and made by then) say whether the guess pays; one made and
+/// never asked for costs a worker's time and its room in the library.
+fn prefetch_count() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_PREFETCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(64)
+    })
+}
+
+/// The title's pipelines in the order it created them, held weakly
+/// ([`prefetch`]); kept only with `VICTORY_PIPELINE_PREFETCH`.
+static CREATED: Mutex<Vec<std::sync::Weak<Pending>>> = Mutex::new(Vec::new());
+
+/// Since the start: pipelines started for a neighbour ([`prefetch`]), of them
+/// asked for by a draw later, and made by then; first uses for which none
+/// were started as the workers had enough to do.
+static PREFETCH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The title created `p`: its place in [`CREATED`].
+fn created(p: &Arc<Pending>) {
+    if prefetch_count() == 0 {
+        return;
+    }
+    let mut all = CREATED.lock().unwrap_or_else(|e| e.into_inner());
+    p.seq.store(all.len(), Ordering::Relaxed);
+    all.push(Arc::downgrade(p));
+}
+
+/// A draw asked for `p` for the first time and it is not made: starts the
+/// [`prefetch_count`] pipelines the title created on each side of it that are
+/// not started yet.
+fn prefetch(p: &Pending) {
+    let n = prefetch_count();
+    let seq = p.seq.load(Ordering::Relaxed);
+    if n == 0 || seq == usize::MAX || !workers() {
+        return;
+    }
+    if WAITING.load(Ordering::Relaxed) as usize > configured_workers() {
+        PREFETCH[3].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let near: Vec<Arc<Pending>> = {
+        let all = CREATED.lock().unwrap_or_else(|e| e.into_inner());
+        (seq.saturating_sub(n)..=seq.saturating_add(n))
+            .filter(|&at| at != seq)
+            .filter_map(|at| all.get(at)?.upgrade())
+            .collect()
+    };
+    for q in near {
+        if q.shaders.is_empty()
+            || q.no_wait
+            || q.made.get().is_some()
+            || q.used.load(Ordering::Relaxed)
+            || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        {
+            continue;
+        }
+        q.prefetched.store(true, Ordering::Relaxed);
+        PREFETCH[0].fetch_add(1, Ordering::Relaxed);
+        start(&q, EARLY);
+    }
+}
+
+/// The frame's wait budget while the workers are behind
+/// (`VICTORY_PIPELINE_BURST_WAIT_MS=<ms>`; unset, the default: never cut).
+/// Read once.
+///
+/// With `VICTORY_PIPELINE_WAIT_MS=10000` (the launcher's) a frame may wait up
+/// to 10 s for pipelines, so that what a pass draws once is not lost. When
+/// more pipelines are asked for at once than the workers make in that time,
+/// every frame waits all of it and the picture stands still until the queue
+/// is done: the player's ray-tracing part of 1 Dec waited 10 s in 14 frames
+/// in a row (19:07:09-19:09:07) and 5 more after (19:09:43-19:10:24), 190 of
+/// its 205 s of waiting, while ~200 compute pipelines were made at about 1.4
+/// a second. With this, after two frames in a row that waited their whole
+/// budget with more pipelines queued than workers, the frame's budget is cut
+/// to this many ms until the queue is no longer than the workers: the title
+/// runs on, and the draws of pipelines not made yet are dropped meanwhile, as
+/// past any budget (visible: what those draws would draw is missing until
+/// its pipeline is made). Passes over the screen keep their own budget, and
+/// each pipeline its own whole one ([`wait_once`]).
+fn burst_wait() -> Option<Duration> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    MS.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_BURST_WAIT_MS").ok().and_then(|v| v.trim().parse().ok())
+    })
+    .map(Duration::from_millis)
+}
+
+/// Frames in a row that waited their whole budget, whether the budget is cut
+/// now ([`burst_wait`]), and the frames it was cut in since the start.
+static EXHAUSTED_RUN: AtomicU32 = AtomicU32::new(0);
+static BURST: AtomicBool = AtomicBool::new(false);
+static BURST_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// At the first wait of a frame: whether the frame before it waited its whole
+/// budget away (`exhausted`).
+fn burst_note(exhausted: bool) {
+    if burst_wait().is_none() {
+        return;
+    }
+    if BURST.load(Ordering::Relaxed) {
+        BURST_FRAMES.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !exhausted {
+        EXHAUSTED_RUN.store(0, Ordering::Relaxed);
+        return;
+    }
+    if EXHAUSTED_RUN.fetch_add(1, Ordering::Relaxed) + 1 >= 2
+        && WAITING.load(Ordering::Relaxed) as usize > configured_workers()
+        && !BURST.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            being_made = WAITING.load(Ordering::Relaxed),
+            ms = burst_wait().map_or(0, |d| d.as_millis() as u64),
+            "pipelines: two frames in a row waited their whole budget with the workers behind; \
+             the frame's budget is cut until they catch up (VICTORY_PIPELINE_BURST_WAIT_MS)"
+        );
+    }
+}
+
+/// Whether the frame's budget is cut now: until the queue is no longer than
+/// the workers.
+fn burst_now() -> bool {
+    if !BURST.load(Ordering::Relaxed) {
+        return false;
+    }
+    if WAITING.load(Ordering::Relaxed) as usize > configured_workers() {
+        return true;
+    }
+    if BURST.swap(false, Ordering::Relaxed) {
+        EXHAUSTED_RUN.store(0, Ordering::Relaxed);
+        tracing::info!(
+            being_made = WAITING.load(Ordering::Relaxed),
+            frames = BURST_FRAMES.load(Ordering::Relaxed),
+            "pipelines: the workers caught up; the frame's whole budget again"
+        );
+    }
+    false
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    // The whole budget (a pipeline's own, [`wait_once`]), and the frame's: cut
+    // while the workers are behind ([`burst_wait`]).
+    let full = if screen { screen_budget() } else { wait_budget() };
+    let budget = match burst_wait() {
+        Some(cut) if !screen && burst_now() => full.min(cut),
+        _ => full,
+    };
     if budget.is_zero() {
         return;
     }
     // LOCAL: what is left of this pipeline's own budget ([`wait_once`]).
     let own = if wait_once() {
-        let own = budget.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
+        let own = full.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
         if own.is_zero() {
             return;
         }
@@ -448,6 +666,10 @@ fn wait(p: &Pending, frame: u64) {
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
+            // Whether the frame before this one waited its whole budget away.
+            if !screen && spent.0 != u64::MAX {
+                burst_note(spent.1 >= full && spent.0 + 1 == frame);
+            }
             *spent = (frame, Duration::ZERO);
         }
         let left = budget.saturating_sub(spent.1).min(own);
@@ -501,10 +723,10 @@ fn wait(p: &Pending, frame: u64) {
     }
     if wait_once() && p.made.get().is_none() {
         let before = p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-        if Duration::from_micros(before) + waited >= budget {
+        if Duration::from_micros(before) + waited >= full {
             tracing::info!(
                 shaders = ?p.shaders,
-                ms = budget.as_millis() as u64,
+                ms = full.as_millis() as u64,
                 "a pipeline not made within its wait: its draws are dropped until it is (VICTORY_PIPELINE_WAIT_ONCE=0: waited for every frame)"
             );
         }
@@ -655,7 +877,12 @@ impl Queue {
             let requested = |list: &mut VecDeque<Arc<Pending>>| {
                 std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
             };
-            p = requested(&mut self.urgent).or_else(|| requested(&mut self.requested));
+            // One a draw waits for now before those whose waits have ended
+            // ([`waited_first`]).
+            if waited_first() {
+                p = waited_now(&mut self.urgent);
+            }
+            p = p.or_else(|| requested(&mut self.urgent)).or_else(|| requested(&mut self.requested));
             // Ray-tracing resolves after the requested ones, on so many
             // workers ([`resolve_limit`]); none without the builder.
             let resolves = self.resolves_now < resolve_limit();
@@ -957,6 +1184,12 @@ fn drained() {
             started_early = EARLY.load(Ordering::Relaxed),
             raised_for_a_draw = BOOSTS.load(Ordering::Relaxed),
             moved_ahead_for_a_draw = HURRIED.load(Ordering::Relaxed),
+            waited_first = WAITED_FIRST.load(Ordering::Relaxed),
+            prefetched = PREFETCH[0].load(Ordering::Relaxed),
+            prefetched_then_asked = PREFETCH[1].load(Ordering::Relaxed),
+            prefetched_made_when_asked = PREFETCH[2].load(Ordering::Relaxed),
+            prefetch_skipped_busy = PREFETCH[3].load(Ordering::Relaxed),
+            burst_frames = BURST_FRAMES.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -1119,6 +1352,25 @@ mod tests {
         queue.resolves_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// With `VICTORY_PIPELINE_WAITED_FIRST`, the urgent pipeline a draw waits
+    /// for now is taken before one moved ahead earlier whose wait has ended;
+    /// with none waited for, nothing is taken that way.
+    #[test]
+    fn a_pipeline_a_draw_waits_for_now_goes_first() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (stale, now) = (new(), new());
+        let mut urgent = VecDeque::new();
+        for p in [&stale, &now] {
+            p.queue_state.store(REQUESTED, Ordering::Relaxed);
+            urgent.push_back(p.clone());
+        }
+        now.waiters.store(1, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&waited_now(&mut urgent).unwrap(), &now));
+        assert!(waited_now(&mut urgent).is_none(), "no other draw waits");
+        assert_eq!(urgent.len(), 1);
+        assert!(Arc::ptr_eq(&urgent[0], &stale));
     }
 
     /// All but a quarter of the workers, at least one, make resolves.
