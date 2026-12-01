@@ -1812,6 +1812,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<ByCopy<TwinUse>>,
+    /// A twin of `twins` may be marked writing ([`twins_idle`]).
+    twins_writing: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]); its
     /// allocator with when it was made, as `allocator`.
@@ -5179,6 +5181,7 @@ pub(crate) mod upcheck;
 mod uma;
 pub(crate) mod warm;
 pub(crate) mod warming;
+mod twins_idle;
 mod wc_back;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -5635,6 +5638,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                twins_writing: Default::default(),
                 prelude,
                 prelude_open: std::sync::atomic::AtomicBool::new(false),
                 pipelines,
@@ -8467,7 +8471,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twins_writing.store(true, Ordering::Relaxed);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -8603,7 +8610,11 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if twins_idle::on() && !self.twins_writing.load(Ordering::Relaxed) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        self.twins_writing.store(false, Ordering::Relaxed);
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
