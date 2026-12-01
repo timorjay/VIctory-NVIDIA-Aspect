@@ -436,7 +436,9 @@ impl Drop for Ours {
     }
 }
 
-/// The first pipeline each host list binds, by list, since its reset.
+/// The first pipeline each host list binds, by list, since its reset: by its
+/// command list, as a title list's host side moves when it is submitted
+/// (into `list::Detached`), and with it its address.
 static FIRST: Mutex<Option<HashMap<usize, Arc<str>>>> = Mutex::new(None);
 
 /// `list`, reset or new, binds its first pipeline, `name`.
@@ -449,7 +451,7 @@ pub(in crate::host) fn first(list: &HostList, name: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
-        .insert(std::ptr::from_ref(list) as usize, name);
+        .insert(list.list.as_raw() as usize, name);
 }
 
 fn first_of(list: &HostList) -> Key {
@@ -457,7 +459,7 @@ fn first_of(list: &HostList) -> Key {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(|firsts| firsts.get(&(std::ptr::from_ref(list) as usize)).cloned());
+        .and_then(|firsts| firsts.get(&(list.list.as_raw() as usize)).cloned());
     Key::Title(first.unwrap_or_else(|| Arc::from("none bound")))
 }
 
