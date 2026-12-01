@@ -4828,7 +4828,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default() });
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5802,6 +5802,12 @@ impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
 }
 
 impl<T: Copy, const N: usize> Few<T, N> {
+    /// Empties it; the room it took for more than `N` stays for the next.
+    fn clear(&mut self) {
+        self.len = 0;
+        self.many.clear();
+    }
+
     fn push(&mut self, what: T) {
         if self.many.is_empty() && self.len < N {
             self.few[self.len] = what;
@@ -5834,9 +5840,10 @@ struct FreshTable {
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
-    /// tested depth target.
+    /// tested depth target. (In place up to two: as a vector, a table read
+    /// again took memory for its first reader.)
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready: Few<((usize, usize, bool, usize), bool), 2>,
 }
 
 /// Whether direct table entries are left as they are when nothing they
@@ -6386,6 +6393,21 @@ mod record_hash_tests {
             assert_eq!(few.to_vec(), (0..n).map(|i| n - i).collect::<Vec<_>>());
             few.sort_unstable();
             assert_eq!(few.to_vec(), (1..=n).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_few_emptied_fill_again_as_new() {
+        for first in 0..8u32 {
+            for second in 0..8u32 {
+                let mut few: Few<u32, 2> = Few::default();
+                (0..first).for_each(|i| few.push(i));
+                few.clear();
+                assert!(few.is_empty());
+                (0..second).for_each(|i| few.push(100 + i));
+                assert_eq!(few.to_vec(), (0..second).map(|i| 100 + i).collect::<Vec<_>>());
+                assert_eq!(few.len(), second as usize);
+            }
         }
     }
 

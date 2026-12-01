@@ -82,9 +82,25 @@ pub(super) struct Gather {
     twin_from: Ranges,
     /// Descriptors noted.
     pub(super) count: u32,
+    /// Of those, made in this thread's ring ([`made_with_table`]): their
+    /// sources wait for the copy.
+    made: u32,
 }
 
 impl Gather {
+    /// A descriptor made at `from`, a slot of this thread's ring, goes to
+    /// `to` ([`made_with_table`]).
+    fn add_made(&mut self, to: usize, from: usize) {
+        self.add(to, from, None);
+        self.made += 1;
+    }
+
+    /// Whether the ring has a slot that no copy noted reads from: the ones
+    /// that do are the last `made` handed out ([`Turn`]).
+    fn ring_room(&self) -> bool {
+        self.made < RING
+    }
+
     /// The descriptor at `from` goes to `to`; its raw twin's, if any, (to,
     /// from) as well.
     pub(super) fn add(&mut self, to: usize, from: usize, twin: Option<(usize, usize)>) {
@@ -113,6 +129,7 @@ impl Gather {
         self.twin_to.clear();
         self.twin_from.clear();
         self.count = 0;
+        self.made = 0;
     }
 }
 
@@ -173,6 +190,100 @@ pub(super) fn gathered(step: usize, to: usize, from: usize, twin: Option<(usize,
     })
 }
 
+/// Whether a fresh table's constant buffer views are made in a slot of this
+/// thread's own and copied with the table's other descriptors, not each
+/// with a call of its own (`VICTORY_CBV_COPY_ONE=1`; off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs; only with
+/// [`on`], which gathers the table's copies). See [`made_with_table`].
+pub(super) fn constants_on() -> bool {
+    crate::asked!("VICTORY_CBV_COPY_ONE")
+}
+
+/// Slots of a thread's ring of constant buffer views ([`made_with_table`]):
+/// as many as may wait for their table's copy at once (a table's constant
+/// buffer views past that are made as before).
+const RING: u32 = 256;
+
+/// The ring's slot to make the next view in: each in turn, wrapping.
+#[derive(Default)]
+struct Turn(u32);
+
+impl Turn {
+    fn take(&mut self) -> u32 {
+        let at = self.0;
+        self.0 = (at + 1) % RING;
+        at
+    }
+}
+
+/// A thread's ring: a heap the card does not see, of [`RING`] views.
+struct Ring {
+    _heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    turn: Turn,
+}
+
+impl Ring {
+    fn new() -> Option<Ring> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ID3D12DescriptorHeap,
+        };
+        let host = crate::host::host()?;
+        // SAFETY: plain heap creation and queries.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: RING,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(Ring { _heap: heap, start, step, turn: Turn::default() })
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's ring once asked for (inside, `None`: none could be made).
+    static RINGS: RefCell<Option<Option<Ring>>> = const { RefCell::new(None) };
+}
+
+/// With a table gathering ([`Table`]): `make` makes a descriptor at the CPU
+/// address it is given, a slot of this thread's ring, and the descriptor
+/// goes to `to` (a slot of a heap whose descriptors are `step` bytes apart)
+/// with the table's other copies. False, and nothing made, if no table
+/// gathers, every slot of the ring waits for its copy, or the thread has no
+/// ring.
+///
+/// A slot's view made in a heap the card does not see and copied whole, as
+/// `HostHeap::at` and `put` do with the thread's one staging slot, but in a
+/// slot of its own until the table's copies are written: the ring's slots
+/// waiting for theirs are the last ones handed out (`Gather::made`, emptied
+/// when the copies are written), and while fewer than all are, the next
+/// one is none of them.
+pub(super) fn made_with_table(step: usize, to: usize, make: impl FnOnce(usize)) -> bool {
+    GATHER.with_borrow_mut(|g| {
+        if !g.open || !g.ring_room() {
+            return false;
+        }
+        let at = RINGS.with_borrow_mut(|rings| {
+            let ring = rings.get_or_insert_with(Ring::new).as_mut()?;
+            (ring.step == step).then(|| ring.start + ring.turn.take() as usize * ring.step)
+        });
+        let Some(at) = at else {
+            return false;
+        };
+        make(at);
+        g.step = step;
+        g.add_made(to, at);
+        true
+    })
+}
+
 /// Writes what this thread gathered, if anything: before the sources may
 /// change.
 pub(super) fn flush() {
@@ -226,7 +337,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Gather, Ranges};
+    use super::{Gather, RING, Ranges, Turn};
 
     #[test]
     fn descriptors_next_to_one_another_make_one_range() {
@@ -276,5 +387,78 @@ mod tests {
         assert_eq!(written, want);
         // Empty again: nothing more is written.
         g.take(|_, _, _| panic!("written twice"));
+    }
+
+    #[test]
+    fn the_ring_takes_its_slots_in_turn() {
+        let mut turn = Turn::default();
+        let taken: Vec<u32> = (0..2 * RING + 3).map(|_| turn.take()).collect();
+        let want: Vec<u32> = (0..RING).chain(0..RING).chain(0..3).collect();
+        assert_eq!(taken, want);
+    }
+
+    /// `VICTORY_CBV_COPY_ONE`: a slot of the ring is handed out only while
+    /// no copy noted reads it, and all are free again once the copies are
+    /// written; a table with more constant buffer views than the ring holds
+    /// makes the rest as before.
+    #[test]
+    fn no_ring_slot_a_copy_waits_for_is_handed_out() {
+        let step = 32;
+        let ring = 0x40000;
+        let mut g = Gather { open: true, step, ..Gather::default() };
+        let mut turn = Turn::default();
+        for (t, views) in [3usize, 0, 1, 255, 256, 300, 7, 256].into_iter().enumerate() {
+            let mut waiting: Vec<usize> = Vec::new();
+            let mut apart = 0;
+            for k in 0..views {
+                if !g.ring_room() {
+                    apart += 1;
+                    continue;
+                }
+                let at = ring + turn.take() as usize * step;
+                assert!(!waiting.contains(&at), "table {t}: a slot whose copy waits");
+                waiting.push(at);
+                g.add_made(0x10000 + (t * 1024 + k) * step, at);
+            }
+            assert_eq!(waiting.len(), views.min(RING as usize));
+            assert_eq!(apart, views.saturating_sub(RING as usize));
+            let mut written = 0;
+            g.take(|to, _, count| {
+                written = count as usize;
+                // The table's slots are next to one another: one range.
+                assert_eq!(to.starts.len(), 1);
+            });
+            assert_eq!(written, waiting.len());
+            assert!(g.ring_room());
+        }
+    }
+
+    /// Views made in the ring and views of a recording's set, gathered into
+    /// one table: each slot gets the descriptor it was noted with.
+    #[test]
+    fn ring_and_set_views_pair_as_noted() {
+        let step = 32;
+        let mut g = Gather { open: true, step, ..Gather::default() };
+        let mut turn = Turn::default();
+        let mut want = Vec::new();
+        for k in 0..12usize {
+            let to = 0x10000 + k * step;
+            let from = if k % 4 == 0 {
+                let at = 0x40000 + turn.take() as usize * step;
+                g.add_made(to, at);
+                at
+            } else {
+                let at = 0x90000 + (3 * k) * step;
+                g.add(to, at, None);
+                at
+            };
+            want.push((to, from));
+        }
+        let mut written = None;
+        g.take(|to, from, count| {
+            assert_eq!(count, 12);
+            written = Some(pairs(to, from, step));
+        });
+        assert_eq!(written.unwrap(), want);
     }
 }
