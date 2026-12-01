@@ -188,6 +188,10 @@ pub extern "system" fn XMemVirtualAlloc(
             // not told `title_memory_protected` here: that would change
             // `VICTORY_WC_NO_BACK`'s regions, which wants an A/B of its own.)
             note_protection(asked, kind, flags, base as usize, size);
+            // Its class, for the copy-back counted by class (diagnostics,
+            // plan item M5): a part of the 32-bit graphics heap is cached
+            // GPU-noncoherent (0x2004).
+            victory_gpu::title_memory_class(base as usize, size, asked);
             // Parts the GPU only reads (`VICTORY_GPU_READ_ONLY_NO_BACK`,
             // another fork).
             if gpu_read_only(asked) {

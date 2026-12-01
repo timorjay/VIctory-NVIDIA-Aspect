@@ -60,6 +60,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::shadow::Shadow;
 
+// The copy-back by memory class, and reads of what came back into cached memory (plan item M5).
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) mod class;
 mod left;
 
 /// The console's write-combined protection bit.
@@ -126,6 +129,8 @@ pub fn title_memory_protected(at: usize, len: usize, protect: u32, reserved: boo
         return;
     }
     let (from, to) = (at as u64, at.saturating_add(len) as u64);
+    #[cfg(feature = "diagnostics")]
+    class::protected(from, to, protect);
     if reserved {
         let mut all = RESERVED.write().unwrap_or_else(|e| e.into_inner());
         cut(&mut all, from, to);
@@ -162,6 +167,16 @@ pub fn title_memory_protected(at: usize, len: usize, protect: u32, reserved: boo
     CHANGES.fetch_add(1, Ordering::Release);
 }
 
+/// The title split a placeholder and asked for `[at, at + len)` as
+/// `protect`, which `title_memory_protected` is not told (it would change
+/// the write-combined regions): kept for the copy-back's classes alone
+/// (diagnostics, plan item M5; `class`).
+pub fn title_memory_class(at: usize, len: usize, protect: u32) {
+    #[cfg(feature = "diagnostics")]
+    class::protected(at as u64, at.saturating_add(len) as u64, protect);
+    let _ = (at, len, protect);
+}
+
 /// The title frees or decommits `[at, at + len)` (`len` 0: releases the
 /// whole allocation at `at`).
 pub fn title_memory_unprotected(at: usize, len: usize) {
@@ -175,6 +190,8 @@ pub fn title_memory_unprotected(at: usize, len: usize) {
             None => from + 1,
         }
     };
+    #[cfg(feature = "diagnostics")]
+    class::unprotected(from, to, len == 0);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     let to = if len == 0 { to.max(regions.get(&from).copied().unwrap_or(to)) } else { to };
     if cover(&regions, from, to) != 1 {
@@ -566,6 +583,9 @@ pub(crate) fn seen(read: Read, bytes: u64) {
 /// For a reader outside a submission's steps: `read` reads `[at, at + len)`
 /// now; counted if that lands on what is left (with [`reads_counted`]).
 pub(crate) fn seen_at(read: Read, at: usize, len: usize) {
+    // (And on what came back into cached memory, `VICTORY_CACHED_READS`.)
+    #[cfg(feature = "diagnostics")]
+    class::seen_at(read, at, len);
     if !HELD.load(Ordering::Relaxed) || !reads_counted() {
         return;
     }

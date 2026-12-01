@@ -4920,12 +4920,20 @@ impl RelayBack {
             }
         }
         land::spent(land::stat::BACK, merging);
+        // (Plan M5: by memory class; the merge's time by the bytes compared.)
+        #[cfg(feature = "diagnostics")]
+        let mut tally = crate::wc::class::Tally::default();
         for ((_, from, to), written) in self.work.iter().zip(written) {
             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(*from, to - from, written as usize);
+            {
+                crate::copystat::compared(*from, to - from, written as usize);
+                tally.add(crate::wc::class::landed(*from, to - from, written), (to - from) as u64);
+            }
             let _ = (from, to);
         }
+        #[cfg(feature = "diagnostics")]
+        tally.spent(merging.elapsed().as_micros() as u64);
     }
 }
 
@@ -5366,7 +5374,10 @@ fn hand_back(back: &[Declared]) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(*from, to - from, written);
+            {
+                crate::copystat::compared(*from, to - from, written);
+                crate::wc::class::landed(*from, to - from, written as u64);
+            }
         }
         for (shadow, declared) in back {
             shadow.copy_back_done(declared);
@@ -5398,7 +5409,10 @@ fn hand_back(back: &[Declared]) {
             let written = shadow.copy_back(from, to - from);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(from, to - from, written);
+            {
+                crate::copystat::compared(from, to - from, written);
+                crate::wc::class::landed(from, to - from, written as u64);
+            }
         }
         shadow.copy_back_done(declared);
     }
@@ -6142,6 +6156,10 @@ impl Host {
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        // (Plan M5: the bytes fetched by the memory class and size of the
+        // range they were flagged under.)
+        #[cfg(feature = "diagnostics")]
+        let mut tally = crate::wc::class::Tally::default();
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
@@ -6167,6 +6185,10 @@ impl Host {
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let kind = crate::wc::class::compared(r.declared.0, r.declared.1.saturating_sub(r.declared.0));
+                    #[cfg(feature = "diagnostics")]
+                    let mut came: Vec<(usize, usize)> = Vec::new();
                     for p in 0..r.span.pieces {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
                             continue;
@@ -6187,8 +6209,17 @@ impl Host {
                             seen.insert((copy, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                tally.add(kind, (hi - lo) as u64);
+                                if crate::wc::class::booked(kind) {
+                                    came.push((key.1, key.1 + key.2));
+                                }
+                            }
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::wc::class::came_back(kind, &came);
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
@@ -6337,7 +6368,11 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    let landed = unsafe { run[0].0.land_card(&addressed, after, &mut notes) };
+                    // (Plan M5: by the class of the run's first piece.)
+                    #[cfg(feature = "diagnostics")]
+                    crate::wc::class::written(crate::wc::class::class_at(run[0].0.span().0 as usize + run[0].1), landed);
+                    put.fetch_add(landed, Ordering::Relaxed);
                 }
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
@@ -6356,11 +6391,19 @@ impl Host {
                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
                 let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
                 shadow.walls_merged(gpu.len(), merged);
+                #[cfg(feature = "diagnostics")]
+                crate::wc::class::written(crate::wc::class::class_at(shadow.span().0 as usize + *lo), merged as u64);
                 written += merged as u64;
             }
         }
         land::spent(land::stat::CARD, merging);
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+        // (Plan M5: the fetch's wait and the merge, by the bytes fetched.)
+        #[cfg(feature = "diagnostics")]
+        {
+            tally.fetched();
+            tally.spent(us + merging.elapsed().as_micros() as u64);
+        }
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {
                 check.done(&mut f.suspects);
@@ -6696,7 +6739,10 @@ impl Host {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             let (from, to) = r.declared;
             #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(from, to - from, written);
+            {
+                crate::copystat::compared(from, to - from, written);
+                crate::wc::class::landed(from, to - from, written as u64);
+            }
             let _ = (from, to);
         }
     }
@@ -7129,6 +7175,9 @@ impl Host {
         ahead.part(13);
         // Steps that read what shaders left on the card (`crate::wc`).
         waited_for_flights |= self.wc_reads(&mut submitted, runs);
+        // (Plan M5: reads of what came back into cached memory, counted.)
+        #[cfg(feature = "diagnostics")]
+        wc_back::cached_reads(runs);
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted. Begun after the
         // submission's one write-watch asking when that is made
@@ -9708,6 +9757,7 @@ fn split_line(frames: f64) {
     crate::wc::line(frames);
     crate::wc::reads_line(frames);
     crate::wc::read_only_line(frames);
+    crate::wc::class::line(frames);
     beside::line(frames);
     crate::texture::line(frames);
     crate::texture::exact_line(frames);
