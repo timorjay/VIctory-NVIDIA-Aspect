@@ -105,6 +105,20 @@ $settings = @{
     # here before, mimalloc gave about +0.5 fps and -2.5 ms on that thread for about 1 GB more private memory.
     # Taken on the user's word (31 GB here). VICTORY_ALLOCATOR=system: the process heap, as before.
     VICTORY_ALLOCATOR = 'mimalloc'
+    # The submitting thread's work, measured in-run on an RTX 5070 / Ryzen 7 7700 (chain 15, ms of frame): the send
+    # thread's part of a late submission done before its calls (SUBMIT_SPLIT -2.07, with SEND_THREAD), what lists'
+    # steps refresh found at their close (LIST_FRONTS -1.10), the write watch asked highest-first and first
+    # (ASK_HIGHEST -0.71, ASK_FIRST -0.54), shapes' numbers kept (SHAPE_NUMBERS -0.59), refused placements kept
+    # (REFUSED_KEEP -0.35). Together, 5 launch pairs (1 Dec): +0.6 fps (-0.9 to 2.1), preparing -1.8 ms (-2.6 to
+    # -1.0), lowest 5 % +1.3 fps, p95 -4.6 ms, with the next two.
+    VICTORY_SUBMIT_SPLIT = '1'; VICTORY_SEND_THREAD = '1'; VICTORY_LIST_FRONTS = '1'
+    VICTORY_ASK_HIGHEST = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_SHAPE_NUMBERS = '1'; VICTORY_REFUSED_KEEP = '1'
+    # Plain buffers made resident without a wait, textures still waited for (upstream 275044b; +0.5 fps, -0.2 to 1.3),
+    # and new textures not started hot (upstream PR #4509 removed it; +0.83 +- 0.57 ms when on).
+    VICTORY_WAIT_RESIDENT = 'textures'; VICTORY_TEXTURE_START_HOT = '0'
+    # A card copy that held a page sends only the 4 KiB blocks the title changed (another fork): in-run
+    # -0.39 +- 0.67 and -0.67 +- 0.69 ms of frame, preparing -2.0 ms (1 Dec).
+    VICTORY_TAKE_BLOCKS = '1'
 }
 # Ray tracing mostly off. The structure builder cannot run on NVIDIA (its 64-lane programs are refused; upstream
 # Marvisak/VIctory pull request 2311), so every ray misses, and the passes that turn misses into light made rooms go
