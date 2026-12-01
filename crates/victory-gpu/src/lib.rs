@@ -82,9 +82,6 @@ mod book;
 // The heaps' records asked for at the title's submit (VICTORY_HEAP_SYNC_AT_SUBMIT).
 #[cfg(windows)]
 mod heap_marks;
-// The title's stores into its view heap hooked (VICTORY_HEAP_HOOKS, upstream 2840358105 by derkoch1337).
-#[cfg(windows)]
-pub mod heap_hooks;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

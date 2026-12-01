@@ -24,11 +24,6 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
-// The title's stores into its view heap, hooked at load (VICTORY_HEAP_HOOKS, upstream 2840358105 by derkoch1337).
-#[cfg(windows)]
-pub mod descriptor_sites;
-#[cfg(windows)]
-pub mod heap_sites;
 // LOCAL (victory-perf, via our wt5): VICTORY_RENDER_SCALE / VICTORY_OWN_UPSCALER / VICTORY_NO_WATCHDOG title patches.
 #[cfg(windows)]
 mod hooks;
