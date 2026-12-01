@@ -1031,7 +1031,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         }
         // The copies gone are taken out now and then, not at every asking.
         static ASKED: AtomicU64 = AtomicU64::new(0);
-        if ASKED.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+        if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(weak, _)| weak.strong_count() > 0);
         }
         return out;
@@ -3955,7 +3955,7 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
         return unsafe { word_runs_avx2(title, held) };
     }
@@ -4029,7 +4029,7 @@ fn shadow_fused_update() -> bool {
 fn word_runs_and_update(at: usize, held: &mut [u8], title: &[u8], before: impl FnMut()) -> Vec<(usize, usize)> {
     let mut before = before;
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
         return unsafe { word_runs_and_update_avx2(held, title, &mut before) };
     }
@@ -4430,7 +4430,7 @@ mod merge_tests {
             check(0x1000, &held, &title, &format!("round {round}"));
             // Only the tail after the last 256 bytes differs.
             let mut tail = held.clone();
-            if n % 256 != 0 {
+            if !n.is_multiple_of(256) {
                 tail[n - 1] ^= 0x80;
             }
             check(0x1000, &held, &tail, &format!("tail of round {round}"));
@@ -7905,7 +7905,7 @@ mod land_tests {
             });
             let mut now = vec![0u8; LEN];
             for round in 1..200u32 {
-                for block in (0..BLOCKS).filter(|b| (*b as u32 * 5 + round) % 3 != 0) {
+                for block in (0..BLOCKS).filter(|b| !(*b as u32 * 5 + round).is_multiple_of(3)) {
                     for i in (block * PIECE / 4 + 3..(block + 1) * PIECE / 4).step_by(4) {
                         now[i * 4..i * 4 + 4].copy_from_slice(&(round << 20 | i as u32).to_le_bytes());
                     }

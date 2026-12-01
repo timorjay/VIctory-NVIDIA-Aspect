@@ -100,7 +100,7 @@ impl<T> HeapSweep<T> {
         }
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
-        *self = match std::mem::replace(self, Self::new()) {
+        *self = match std::mem::take(self) {
             Self::Legacy(ranges) => {
                 let mut next = IndexedSweep::default();
                 for (slot, range) in ranges.parts.into_iter().flatten() {

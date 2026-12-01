@@ -784,7 +784,7 @@ fn log_memory() {
     }
     // Whose the processor time is, with every 6th line.
     static THREAD_LINES: AtomicU64 = AtomicU64::new(0);
-    if crate::threadmeter::on() && THREAD_LINES.fetch_add(1, Relaxed) % 6 == 0 {
+    if crate::threadmeter::on() && THREAD_LINES.fetch_add(1, Relaxed).is_multiple_of(6) {
         crate::threadmeter::log();
     }
     let small = crate::shadow::small_copies();
@@ -1303,7 +1303,7 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
-        crate::watch::lock_waits(frames as f64)
+        crate::watch::lock_waits(frames)
     );
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));

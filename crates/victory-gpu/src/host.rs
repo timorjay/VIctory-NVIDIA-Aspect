@@ -4030,7 +4030,7 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
-    let (named, refused) = std::mem::replace(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()), (None, ""));
+    let (named, refused) = std::mem::take(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()));
     let (key, at) = match (why, named) {
         (WHY_READ | WHY_STALE, Some(named)) => named,
         (WHY_READ, None) => (("a host copy of what a copy done on the card wrote", refused, 0, 0, 0), 0),
@@ -9315,12 +9315,12 @@ impl HostList {
         }
         let asked = self.indirect_asked.swap(0, Ordering::Relaxed);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|(_, cap)| asked.saturating_mul(4) < *cap) {
-            if let Some((buffer, cap)) = slot.take() {
-                INDIRECT_TRIMMED[0].fetch_add(1, Ordering::Relaxed);
-                INDIRECT_TRIMMED[1].fetch_add(cap, Ordering::Relaxed);
-                retire_resource(buffer);
-            }
+        if slot.as_ref().is_some_and(|(_, cap)| asked.saturating_mul(4) < *cap)
+            && let Some((buffer, cap)) = slot.take()
+        {
+            INDIRECT_TRIMMED[0].fetch_add(1, Ordering::Relaxed);
+            INDIRECT_TRIMMED[1].fetch_add(cap, Ordering::Relaxed);
+            retire_resource(buffer);
         }
     }
 

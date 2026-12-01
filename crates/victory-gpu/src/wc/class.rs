@@ -209,7 +209,7 @@ pub(crate) fn landed(from: usize, len: usize, bytes: u64) -> Kind {
 /// `us` cut among `weights` in proportion, each part rounded down.
 fn apportion(weights: &[u64], us: u64) -> Vec<u64> {
     let total: u128 = weights.iter().map(|&w| u128::from(w)).sum();
-    weights.iter().map(|&w| if total == 0 { 0 } else { (u128::from(us) * u128::from(w) / total) as u64 }).collect()
+    weights.iter().map(|&w| (u128::from(us) * u128::from(w)).checked_div(total).map_or(0, |q| q as u64)).collect()
 }
 
 /// Bytes of one landing by [`Kind`], kept on the landing thread and added
