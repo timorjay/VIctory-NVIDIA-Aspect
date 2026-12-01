@@ -3746,6 +3746,7 @@ struct Flight {
 }
 
 /// One thing in the line of what waits for the card, in order.
+#[allow(clippy::large_enum_variant)] // inline in the line: no box per flight
 enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
@@ -6563,6 +6564,7 @@ impl Host {
         let mut told = crate::told::Landing::new(COPY_BACK[1].load(Ordering::Relaxed) != back_from);
         #[cfg(feature = "diagnostics")]
         let last_run = items.iter().rposition(|l| matches!(l, Late::Run(_)));
+        #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_i, item) in items.into_iter().enumerate() {
             telling = match item {
                 Late::Run(flight) => {
@@ -7087,6 +7089,7 @@ impl Host {
             let mut told = crate::told::Landing::new(COPY_BACK[1].load(Ordering::Relaxed) != back_from);
             #[cfg(feature = "diagnostics")]
             let last_run = items.iter().rposition(|l| matches!(l, Late::Run(_)));
+            #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
             for (_i, item) in items.into_iter().enumerate() {
                 match item {
                     Late::Run(flight) => {
