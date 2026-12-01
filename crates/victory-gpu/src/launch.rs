@@ -143,6 +143,8 @@ pub(crate) fn wait(list: &HostList) {
     if crate::copystat::barrier_test() & 2 != 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::barrier_census::add(crate::barrier_census::C::LaunchWaits, 1);
     LAUNCHED[2].fetch_add(1, Ordering::Relaxed);
     let barrier = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,

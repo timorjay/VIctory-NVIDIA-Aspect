@@ -901,7 +901,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    crate::list::ensure_state_as(list, placed, COPY_DEST, crate::list::Use::Upload);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -950,7 +950,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
     {
-        crate::list::ensure_state(list, source, before);
+        crate::list::ensure_state_as(list, source, before, crate::list::Use::Upload);
     }
     true
 }
@@ -1851,7 +1851,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         once!("no staging memory for a texture's upload");
         return;
     };
-    crate::list::ensure_state(list, resource, COPY_DEST);
+    crate::list::ensure_state_as(list, resource, COPY_DEST, crate::list::Use::Upload);
     // Detiled on the card ([`card`]): here, ahead of the copies, which
     // read the card's buffer then.
     let (source, base) = match &staging.card {
@@ -2058,7 +2058,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         && let Some(host) = host()
     {
         const COPY_DEST: u32 = 0x400;
-        crate::list::ensure_state(list, resource, COPY_DEST);
+        crate::list::ensure_state_as(list, resource, COPY_DEST, crate::list::Use::Upload);
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {

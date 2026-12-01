@@ -2186,7 +2186,7 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            crate::list::ensure_state_as(list, t as This, RENDER_TARGET, crate::list::Use::Target);
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
@@ -2206,7 +2206,7 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            crate::list::ensure_state_as(list, self.depth as This, state, crate::list::Use::Depth);
         }
         true
     }
@@ -4070,7 +4070,7 @@ impl State {
                 } else {
                     SHADER_RESOURCE
                 };
-                crate::list::ensure_state(list, resource as This, state);
+                crate::list::ensure_state_as(list, resource as This, state, crate::list::Use::Read);
             }
         }
         let depth_size = depth.as_ref().map_or([of.Width as u32, of.Height], |(seen, _)| [seen.Width as u32, seen.Height]);
@@ -6110,7 +6110,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::ensure_state_as(list, *resource as This, state, crate::list::Use::Read);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -6133,7 +6133,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                crate::list::ensure_state_as(list, *resource as This, UNORDERED_ACCESS, crate::list::Use::Write);
             }
         }
         _ => {}
