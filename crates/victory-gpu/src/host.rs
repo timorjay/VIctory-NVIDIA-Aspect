@@ -8935,7 +8935,8 @@ impl HostList {
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// One buffer per copy; one of up to 4 MiB is a piece of a block made
+    /// once with `VICTORY_SMALL_BUFFER_POOL=1` (`crate::pool::small`).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
         let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
@@ -11865,7 +11866,11 @@ impl Host {
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
-        let _making = crate::pool::small::Making::new(crate::pool::small::UPLOAD, size);
+        let mut making = crate::pool::small::Making::new(crate::pool::small::UPLOAD, size);
+        // A small one is placed in a block (`VICTORY_SMALL_BUFFER_POOL`).
+        if let Some(placed) = making.placed(&self.device) {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -12766,7 +12771,11 @@ impl Host {
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
-        let _making = crate::pool::small::Making::new(crate::pool::small::SHARED, size);
+        let mut making = crate::pool::small::Making::new(crate::pool::small::SHARED, size);
+        // A small one is placed in a block (`VICTORY_SMALL_BUFFER_POOL`).
+        if let Some(placed) = making.placed(&self.device) {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,

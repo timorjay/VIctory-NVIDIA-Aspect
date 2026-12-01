@@ -826,6 +826,10 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
+        tracing::info!(
+            "memory, small buffers in blocks (VICTORY_SMALL_BUFFER_POOL): {uploads} MB of blocks of upload buffers ({uploads_held} MB held by buffers), {shared} MB of blocks of shared buffers ({shared_held} MB held)"
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

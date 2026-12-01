@@ -45,7 +45,8 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// Asked once a second; the small buffers' pieces that came back are made
+/// free then too ([`small::room`]).
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
     let ms = block_idle_ms();
@@ -54,6 +55,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let keep = SPARE.max(ahead().min(SPARES.load(Ordering::Relaxed)));
         lock(&TEXTURES).trim_stale(keep, ms, now());
     }
+    small::room();
 }
 
 /// How long an empty block of textures past those made ahead is kept, in ms
@@ -391,7 +393,15 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.give_at(piece, now + REST);
+    }
+
+    /// Gives `piece` back to be used again from `ready` (ms) on: for a pool
+    /// whose pieces waited for their submissions elsewhere ([`small`]), 0, at
+    /// its next use. (The resting queue is in order of `ready` while one pool
+    /// gives back one way only.)
+    fn give_at(&mut self, piece: Piece, ready: u64) {
+        self.resting.push_back((ready, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty

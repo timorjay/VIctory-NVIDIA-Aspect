@@ -166,8 +166,9 @@ mod told;
 pub use host::on_failure;
 
 /// Lets go of the memory the layer keeps only for reuse (spare list scratch,
-/// spare send memory, the snapshot pool): for a commit of the title's
-/// memory that the system refused at its commit limit, which is tried once
+/// spare send memory, the snapshot pool, empty blocks of small buffers): for
+/// a commit of the title's memory that the system refused at its commit
+/// limit, which is tried once
 /// more if this freed anything (the research report on
 /// trustno1-coder/VIctory-NVIDIA, its pull request 1118: a null the title
 /// got there crashed 16 GB PCs while the world streamed). The bytes let go.
@@ -177,7 +178,10 @@ pub use host::on_failure;
 /// (`keep_freed`), a smaller risk than the title's crash on a null.
 #[cfg(windows)]
 pub fn free_spare_memory() -> u64 {
-    let bytes = host::let_go_spare_chunks() + host::let_go_spare_sends() + shadow::let_go_snapshot_pool();
+    let bytes = host::let_go_spare_chunks()
+        + host::let_go_spare_sends()
+        + shadow::let_go_snapshot_pool()
+        + pool::small::let_go_empty();
     if bytes > 0 {
         tracing::warn!(mb = bytes >> 20, "at the system's commit limit: the memory kept for reuse is let go");
     }
