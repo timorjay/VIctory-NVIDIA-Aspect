@@ -3871,7 +3871,9 @@ impl HostHeap {
         index: u32,
         hold: Option<&crate::host::HostList>,
     ) -> Option<(Listed, u32)> {
-        if self.sampler {
+        // (A constant buffer view, which is never kept so, known by its
+        // words before the map: `VICTORY_LISTED_CONSTANTS`.)
+        if self.sampler || (super::names_constant(words) && listed_constants()) {
             return None;
         }
         // (`VICTORY_LISTED_PLACE`: the record looked up once.)
@@ -8312,6 +8314,36 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], place: u32, listed: L
 /// before.
 pub(crate) fn listed_place() -> bool {
     crate::asked!("VICTORY_LISTED_PLACE")
+}
+
+/// Whether [`HostHeap::make_listed`] answers a constant buffer view's record
+/// by its words, before this thread's views of the recording are looked at
+/// (`VICTORY_LISTED_CONSTANTS=1`; off by default; with `VICTORY_AB` naming
+/// it, on and off while the title runs).
+///
+/// Tables are made afresh because they hold a constant buffer view (some
+/// 34,000 a frame, docs/bindless-cbv.md), and `State::tables` asks
+/// `make_listed` first for every slot of one, the constant buffer view's
+/// too. Such a view is never kept among a recording's views (its bytes are
+/// copied for each draw), so the answer for it was always none, but only
+/// after the thread's set was found ([`ListViews::of`], with its switches
+/// read), the record's twelve bytes hashed and missed in the map (a byte a
+/// round with `crate::host::AddressHash`), and the view read from the
+/// record (`descriptor::view_at`) to see what it was. On the recording
+/// threads, which set the frame, `core::array::hash` was 0.8 % of their
+/// samples under `make_listed`, `ListViews::of` 0.6 %, `view_at` 1.0 %
+/// (1 Dec): the constant buffer views' part of those is left out.
+///
+/// The record says it by its kind bits alone (`descriptor::names_constant`):
+/// a record of that kind is always a [`View::Constant`] (`view_at`), and
+/// `make_listed` made none of those, so the answer is the same: none, and
+/// the slot is made as a constant buffer view by the caller as before. What
+/// is left out writes no slot: the set for a new recording is found (and
+/// what was gathered before it written) by the next slot that is not a
+/// constant's, before any view of the set is copied; constant buffer views
+/// are made in their slots directly, never gathered.
+pub(crate) fn listed_constants() -> bool {
+    crate::asked!("VICTORY_LISTED_CONSTANTS")
 }
 
 /// Whether a thread keeps the views it made for the last four recordings

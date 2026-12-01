@@ -1389,6 +1389,14 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
     Some(kind_words(CONSTANT, code << CONSTANT_ADDRESS_BITS | address))
 }
 
+/// Whether the record `words` (tag, `i`, generation) names a constant buffer
+/// view whole ([`constant_words`]): [`view_at`] reads it from the words
+/// alone, and it is always a [`View::Constant`].
+#[cfg_attr(not(windows), allow(dead_code))]
+fn names_constant(words: [u32; 3]) -> bool {
+    words[2] >> KIND_SHIFT == CONSTANT
+}
+
 /// The constant buffer view [`constant_words`] named.
 fn constant_of(i: u32, generation: u32) -> View {
     let payload = payload(i, generation);
@@ -3112,6 +3120,35 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_ne!(constant_words(0x1000, 256), constant_words(0x1000, 512));
         assert_ne!(constant_words(0x1000, 256), constant_words(0x1100, 256));
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
+    }
+
+    /// A record says by its words alone whether it names a constant buffer
+    /// view (`host::HostHeap::make_listed` answers those before its map,
+    /// `VICTORY_LISTED_CONSTANTS`): every one [`constant_words`] makes, and
+    /// no table entry's or placed view's.
+    #[test]
+    fn constant_records_are_known_by_their_words() {
+        for address in [0u64, 0x100, 0x2602_0000, 0x7ffd_a34f_0000, (1u64 << CONSTANT_ADDRESS_BITS) - 1] {
+            for size in [0u32, 16, 256, (1 << 14) - 1, 65536, (1 << 22) - 256] {
+                let [i, generation] = constant_words(address, size).expect("fits");
+                assert!(names_constant([VIEW_TAG, i, generation]));
+                assert!(matches!(view_at(i, generation), Some(View::Constant(..))));
+            }
+        }
+        // Table entries: any index, generations 1 up to the kind bits.
+        for generation in [1, 2, 0x1234, GENERATIONS] {
+            for i in [0, 7, u32::MAX] {
+                assert!(!names_constant([VIEW_TAG, i, generation]));
+            }
+        }
+        // Views of placed memory.
+        let last = (1u64 << PLACED_ADDRESS_BITS) - 1;
+        for (shape, address) in [(0u32, 0u64), (1, 0x1000), (77, 0xd6_b600_0000), ((SHAPES - 1) as u32, last)] {
+            let [i, generation] = placed_words(shape, address);
+            assert!(!names_constant([VIEW_TAG, i, generation]));
+        }
+        // The other kind, which names nothing.
+        assert!(!names_constant([VIEW_TAG, 5, 3 << KIND_SHIFT]));
     }
 
     /// The leak of run 65: a title that writes constant buffer views and
