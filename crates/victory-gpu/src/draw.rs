@@ -73,6 +73,11 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Diagnostics, beside [`STORES`]: the title pipeline whose stage's
+    /// tables are walked, so that wide declared writes through views in
+    /// tables name their shaders (`crate::host::wide_write`; 0: none).
+    #[cfg(feature = "diagnostics")]
+    static DECLARING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame, and whether it runs before a bake's draw.
@@ -2269,6 +2274,8 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            #[cfg(feature = "diagnostics")]
+            DECLARING.set(self.pipeline);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
@@ -2280,6 +2287,8 @@ impl State {
                 compute,
             );
             STORES.set(true);
+            #[cfg(feature = "diagnostics")]
+            DECLARING.set(0);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 #[cfg(feature = "diagnostics")]
@@ -5983,7 +5992,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
+                crate::host::wide_write(address, len, DECLARING.get());
                 shadow.shader_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
