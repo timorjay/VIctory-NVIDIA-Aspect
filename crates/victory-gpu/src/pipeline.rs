@@ -619,6 +619,11 @@ struct Pipeline {
     /// at the first draw or dispatch, not at each ([`skipped_shader`]).
     #[cfg(all(windows, any(feature = "diagnostics", feature = "harness")))]
     skipped: OnceLock<Option<usize>>,
+    /// Its draws and dispatches dropped as skipped, counted without a lock
+    /// with `VICTORY_DROPS_QUICK` ([`note_drop`]): shared by the pipelines of
+    /// the same skipped shader ([`SKIP_COUNTS`]).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    skip_count: OnceLock<Arc<std::sync::atomic::AtomicU64>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -829,6 +834,45 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
+/// Diagnostics: whether the drops of skipped shaders and of the structure
+/// builder's stages are counted without a lock or a text made for each
+/// (`VICTORY_DROPS_QUICK=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs). The launcher's ray-tracing list drops
+/// 355 to 947 calls a frame (the player's session of 1 Dec, its saved
+/// frames) and the builder 255 more, all from the title's recording
+/// threads: each made its reason's text and took the one lock of
+/// [`DROPS`]. With it each adds to a counter of its own and [`take_drops`]
+/// gives the same reasons and counts. The frame's listing (`capture`) is
+/// as before.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn drops_quick() -> bool {
+    crate::asked!("VICTORY_DROPS_QUICK")
+}
+
+/// The counters of skipped shaders' drops ([`drops_quick`]), by hash.
+#[cfg(all(windows, feature = "diagnostics"))]
+static SKIP_COUNTS: Mutex<Option<HashMap<String, Arc<std::sync::atomic::AtomicU64>>>> = Mutex::new(None);
+
+/// The reason the structure builder's dropped stages are counted under.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) const BUILDER_OFF: &str = "a stage of the ray-tracing structure builder, which is off";
+
+/// The structure builder's stages dropped while it is off, counted with
+/// [`drops_quick`] ([`note_builder_off`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+static BUILDER_OFF_DROPS: crate::striped::Striped = crate::striped::Striped::new();
+
+/// Counts a stage of the structure builder dropped while it is off.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_builder_off() {
+    if drops_quick() {
+        crate::capture::op(0, || format!("DROPPED {BUILDER_OFF}"));
+        BUILDER_OFF_DROPS.add(1);
+    } else {
+        note_why(BUILDER_OFF.to_owned());
+    }
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -836,6 +880,18 @@ pub(crate) fn note_drop(this: This) {
     // (Every draw is dropped: counted, not told why one by one.)
     if no_draws() {
         return;
+    }
+    if !this.is_null() && drops_quick() {
+        let p = pipeline(this);
+        if let Some(hash) = skipped_shader(p) {
+            crate::capture::op(0, || format!("DROPPED skipped shader {hash}"));
+            let count = p.skip_count.get_or_init(|| {
+                let mut counts = SKIP_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+                counts.get_or_insert_with(HashMap::new).entry(hash.to_owned()).or_default().clone()
+            });
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
     }
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
@@ -861,8 +917,22 @@ pub(crate) fn note_why(why: String) {
 /// The drops counted since the last call, most first (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
-    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
+    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    // Those counted without the lock ([`drops_quick`]), under the same
+    // reasons.
+    let builder_off = BUILDER_OFF_DROPS.take();
+    if builder_off > 0 {
+        *drops.entry(BUILDER_OFF.to_owned()).or_default() += builder_off;
+    }
+    if let Some(counts) = SKIP_COUNTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for (hash, count) in counts {
+            let n = count.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if n > 0 {
+                *drops.entry(format!("skipped shader {hash}")).or_default() += n;
+            }
+        }
+    }
+    let mut drops: Vec<(String, u64)> = drops.into_iter().collect();
     // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.
     drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -920,6 +990,8 @@ fn hand_out(
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(all(windows, any(feature = "diagnostics", feature = "harness")))]
         skipped: OnceLock::new(),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        skip_count: OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }

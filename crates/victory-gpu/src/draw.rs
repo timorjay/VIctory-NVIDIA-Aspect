@@ -1661,6 +1661,22 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Whether a dispatch with the pipeline set now is dropped before it
+    /// records anything into the host list: a shader of
+    /// `VICTORY_SKIP_PIPELINES` (the launcher's ray-tracing list), or a
+    /// stage of the structure builder while it is not allowed at all
+    /// ([`State::dispatch`] and [`State::execute_indirect`] return first
+    /// thing for both). With the builder allowed its stages count as
+    /// recording, whether they run or not (`crate::barrier_idle`).
+    pub(crate) fn drops_early(&self) -> bool {
+        let pipeline = self.pipeline as This;
+        #[cfg(any(feature = "diagnostics", feature = "harness"))]
+        if crate::pipeline::is_skipped(pipeline) {
+            return true;
+        }
+        crate::pipeline::is_builder(pipeline) && !crate::pipeline::builder_allowed()
+    }
+
     /// `OMSetSampleMaskX(mask)`: the mask the later draws are made under, as
     /// the pixels of each quad it keeps (`victory_shader::emit::quad_pixels`).
     pub(crate) fn set_sample_mask(&mut self, mask: u64) {
@@ -3591,7 +3607,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
-                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+                crate::pipeline::note_builder_off();
                 self.list_dropped_roots([x, y, z]);
             }
             return;

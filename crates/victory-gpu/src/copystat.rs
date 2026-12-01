@@ -148,8 +148,13 @@ pub(crate) enum C {
     CbvCardAlone,
     CbvCardShared,
     CbvCardSlots,
+    /// The title's barriers with nothing recorded into their list since its
+    /// last one, and those of them left out (`VICTORY_BARRIER_IDLE`,
+    /// `crate::barrier_idle`).
+    WaitsIdle,
+    WaitsLeftOut,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 82;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1633,11 +1638,14 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         such waits each); barrier experiment {}; {:.0} of the title's with nothing recorded since its \
+         last, {:.0} of them left out (VICTORY_BARRIER_IDLE)",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
-        barrier_test()
+        barrier_test(),
+        c[C::WaitsIdle as usize],
+        c[C::WaitsLeftOut as usize]
     );
     if c[C::CbvShared as usize] > 0.0 {
         tracing::info!(
