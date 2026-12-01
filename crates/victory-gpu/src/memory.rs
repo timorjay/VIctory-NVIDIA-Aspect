@@ -416,6 +416,10 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
+        // (What the guards make read-only for these pages is counted apart:
+        // `crate::classes::shut_by`.)
+        #[cfg(feature = "diagnostics")]
+        let _raw = crate::classes::asker(crate::classes::Asker::Raw);
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
@@ -646,7 +650,11 @@ impl Memory {
             return;
         }
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let raw = crate::classes::asker(crate::classes::Asker::Raw);
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        #[cfg(feature = "diagnostics")]
+        drop(raw);
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -778,6 +786,8 @@ impl Memory {
         let stamp = place_taken()
             .then(|| {
                 let (start, end) = ((page * PAGE) as usize, ((page + 1) * PAGE) as usize);
+                #[cfg(feature = "diagnostics")]
+                let _raw = crate::classes::asker(crate::classes::Asker::Raw);
                 crate::watch::asked(start, end).or_else(|| crate::watch::writes(start, end, true))
             })
             .flatten()
