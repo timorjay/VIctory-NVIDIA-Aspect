@@ -4238,14 +4238,27 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
-        // SAFETY: a slot of our heap; the memory is the caller's.
-        unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
-        };
-        self.put(index);
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+        // (`VICTORY_CBV_COPY_ONE`: made in this thread's ring and copied with
+        // the table's other descriptors, where views are made apart.)
+        let gathered = twin.is_none()
+            && copies::constants_on()
+            && staged(self.sampler, 0).is_some()
+            && copies::made_with_table(self.step as usize, self.cpu(index).ptr, |at| {
+                // SAFETY: a slot of this thread's ring; the memory is the caller's.
+                unsafe { host.device.CreateConstantBufferView(Some(&desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at }) };
+            });
+        if gathered {
+            self.note_written(index);
+        } else {
+            // SAFETY: a slot of our heap; the memory is the caller's.
+            unsafe {
+                host.device
+                    .CreateConstantBufferView(Some(&desc), self.at(index))
+            };
+            self.put(index);
+        }
         if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
             let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
