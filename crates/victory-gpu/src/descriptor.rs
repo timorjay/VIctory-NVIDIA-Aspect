@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+mod entries;
 #[cfg(windows)]
 pub(crate) mod host;
 
@@ -1611,7 +1612,12 @@ fn words_for(view: View) -> [u32; 2] {
     if let Some(words) = views_read().entry_of(&view) {
         return words;
     }
-    views_write().entry(view)
+    let mut views = views_write();
+    let words = views.entry(view);
+    // (For [`entries_local`]: under the writer's lock, after the table
+    // holds the entry's view, and before any record names it.)
+    ENTRY_GENERATIONS.set(words[0], words[1]);
+    words
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -2150,7 +2156,11 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        let now = ((generation + 1) & GENERATIONS).max(1);
+        views.list[i as usize].1 = now;
+        // Copies of the entry's view read without the lock stop standing
+        // ([`entries_local`]): under the writer's lock, after the table.
+        ENTRY_GENERATIONS.set(i, now);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -2161,16 +2171,95 @@ pub(crate) fn forget(resource: usize) {
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
-        0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
-        }
+        0 if entries_local() => entry_local(i, generation),
+        0 => entry_at(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
         PLACED if placed_local() => placed_local_of(i, generation),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// The view of entry `i` if `generation` is still its own, read under the
+/// table's read lock.
+fn entry_at(i: u32, generation: u32) -> Option<View> {
+    let views = views_read();
+    let (view, current) = views.list.get(i as usize)?;
+    (*current == generation).then(|| view.clone())
+}
+
+/// Whether a thread reads the view of a table entry from its own copy while
+/// the entry's generation is the record's, without the table's lock
+/// (`VICTORY_ENTRIES_LOCAL=1`; off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs). Every view of a resource object a draw
+/// reads ([`view`], `host::HostHeap::make_listed`) took [`VIEWS`]' read
+/// lock, on the five recording threads at once: an atomic change of the
+/// lock's one word, which all of them write. Each entry's generation is
+/// kept where it reads with one load ([`ENTRY_GENERATIONS`]), and the
+/// thread keeps the views it read under their generation; why that is the
+/// view the lock gives is in `entries`. As [`placed_local`] does for the
+/// shapes of placed views. Plan item D3.
+///
+/// The generations are kept whether it is on or not (where the table's
+/// writers change them, under its lock): turned on while the title runs, a
+/// copy never stands for an entry freed while it was off.
+#[cfg(windows)]
+fn entries_local() -> bool {
+    crate::asked!("VICTORY_ENTRIES_LOCAL")
+}
+
+#[cfg(not(windows))]
+fn entries_local() -> bool {
+    false
+}
+
+/// Each table entry's generation, read without [`VIEWS`]' lock
+/// ([`entries_local`]); stored by the table's writers under its lock
+/// ([`words_for`], [`forget`]), after the table holds it.
+static ENTRY_GENERATIONS: entries::Generations = entries::Generations::new();
+
+thread_local! {
+    /// The views of table entries this thread read ([`entries_local`]).
+    static ENTRIES: std::cell::RefCell<entries::Local<View>> = std::cell::RefCell::new(entries::Local::new());
+}
+
+/// [`entry_at`] from this thread's copy while it stands ([`entries_local`]).
+fn entry_local(i: u32, generation: u32) -> Option<View> {
+    let read = ENTRIES.try_with(|local| {
+        let mut local = local.try_borrow_mut().ok()?;
+        Some(entries::read(&mut *local, &ENTRY_GENERATIONS, i, generation, || entry_at(i, generation)))
+    });
+    // (A thread that is ending has no copy any more.)
+    let Ok(Some((view, how))) = read else {
+        return entry_at(i, generation);
+    };
+    #[cfg(feature = "diagnostics")]
+    ENTRY_READS[how as usize].add(1);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
+    view
+}
+
+/// Since the last frame line ([`entries_local`], [`entries::Read`]): views
+/// of entries read from a thread's copy, read under the lock and copied,
+/// read under the lock alone.
+#[cfg(feature = "diagnostics")]
+static ENTRY_READS: [crate::striped::Striped; 3] = [const { crate::striped::Striped::new() }; 3];
+
+/// For the frame-rate line (`split_line`).
+#[cfg(feature = "diagnostics")]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn entries_line(frames: f64) {
+    let [local, filled, locked] = std::array::from_fn(|i| ENTRY_READS[i].take() as f64 / frames);
+    if local + filled + locked == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "view entries read per frame (VICTORY_ENTRIES_LOCAL {}): {local:.0} from the thread's copy without the lock, \
+         {filled:.0} under the lock and copied, {locked:.0} under the lock alone (a record of no entry now, or its \
+         generation moved as it was read)",
+        if entries_local() { "on" } else { "off" }
+    );
 }
 
 /// Whether a placed view is made from this thread's copy of the shapes

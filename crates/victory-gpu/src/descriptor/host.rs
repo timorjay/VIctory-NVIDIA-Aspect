@@ -16,6 +16,7 @@ use crate::host::host;
 pub(crate) mod cbv;
 pub(crate) mod copies;
 mod keep;
+mod shared;
 mod stamped;
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -8531,14 +8532,20 @@ fn copy_one(to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) 
 /// [`make_twinned`] of `view`, the view the record `words` names, at `at`
 /// with its raw twin at `twin` (a thread's slots for a recording,
 /// [`ListViews`]); with [`view_stamps`], copied from the view this thread
-/// kept of the record while its stamp holds, else made and kept. Whether it
-/// was copied so.
+/// kept of the record while its stamp holds, else made and kept (with
+/// [`views_shared`], which comes first, the view kept for every thread).
+/// Whether it was copied so.
 fn make_stamped(
     view: &View,
     words: [u32; 3],
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<(Kept, bool)> {
+    if views_shared() {
+        return make_shared(view, words, at, twin);
+    }
+    // (Switched off: what was kept for every thread goes, once.)
+    shared_let_go();
     if !view_stamps() {
         // Switched off: what was kept goes.
         STAMPED_VIEWS.with(|cell| {
@@ -8634,5 +8641,314 @@ pub(crate) fn stamped_line(frames: f64) {
          for room; {} kept now",
         if view_stamps() { "on" } else { "off" },
         STAMPED_HELD.load(std::sync::atomic::Ordering::Relaxed)
+    );
+}
+
+/// Whether the views of lists' tables are kept for every recording thread
+/// and from one frame to the next, each with the stamp of what it was made
+/// from, and copied while that stamp holds (`VICTORY_VIEWS_SHARED=1`; off
+/// by default; with `VICTORY_AB` naming it, on and off while the title
+/// runs: switched off, what is kept is let go at the next view a thread
+/// makes). Plan item D2; it comes before [`view_stamps`].
+///
+/// The title's recording threads make about 23,000 views of lists' tables
+/// a frame (the listed line), each once a recording: a buffer view's host
+/// copy found, its home looked up, and one or two views created by the
+/// driver (`make_listed` 17.6 % of those threads' samples on 1 Dec, under
+/// it `make_twinned` 8.2 %). Most are the same views every frame. Why
+/// [`view_stamps`], which kept them per thread, could not pay, and how this
+/// keeping differs, is in `shared`: one keeping for all threads, 65,536
+/// views in 64 shards behind a lock each, room made one entry at a time.
+///
+/// Why a copied view is the one [`make_twinned`] would make now:
+/// - The record names the view: an entry is keyed by the record's words,
+///   and `make_listed` reads the view the words name first (`view_at`),
+///   so a record of a released resource (its entry's generation moved)
+///   finds no view and never looks here. The view kept is compared with
+///   the one read as well: an entry's view at a generation never changes
+///   (`descriptor::entries`), so this only guards.
+/// - The view makes the same descriptor while its [`Stamp`] holds
+///   ([`stamp_holds`]): every input of the make that can change while the
+///   title runs is in it, as [`view_stamps`] says: for buffer views the
+///   copies found for the range and made on ([`crate::shadow::views_moved`]
+///   moves with every change of the tables `find` and `exact` answer from,
+///   and when it moved the two copies are looked up again by id); for
+///   texture views the host copy's serial (a copy let go, grown, evicted,
+///   made small or made again is another one, and its base level and
+///   colour twin are its own) and the count of changes of the first level
+///   shown. A stamp is the same for every thread: counts and ids of shared
+///   tables, read on the thread that made the view before it made it, so a
+///   change while it was made moves it.
+/// - One input is not in the stamp: with `VICTORY_SHOW_MAPPED=1` a texture
+///   view starts at the first level an upload found mapped
+///   (`Holds::visible_mip`). Texture views are not kept then.
+/// - An entry made without a raw twin is not copied where a twin is asked
+///   (made again, with one).
+/// - Everything else [`make_twinned`] reads is fixed for the run (switches
+///   read once: `VICTORY_VIEW_BYTES`, `VICTORY_SRGB_CAST`, the raw twins)
+///   or the copy's own (its buffer, start and width; the texture's
+///   description).
+///
+/// What a kept view holds alive (`Kept`) lives until the entry is let go:
+/// no recording used it for [`shared::AGE`] frames, room for another, its
+/// stamp no longer held, or the switch went off. The slots it is copied
+/// into take their own reference, as before. Cost: a heap the card does not
+/// see of 131,072 descriptors (4 MiB at 32 bytes) and up to some 15 MB of
+/// tables; no slot of the heaps the card sees.
+fn views_shared() -> bool {
+    crate::asked!("VICTORY_VIEWS_SHARED")
+}
+
+/// What is kept with a view for every thread: the view (the guard above),
+/// whether its raw twin was made, and what it holds alive.
+type SharedValue = (View, bool, Kept);
+
+type SharedShard = shared::Shard<[u32; 3], Stamp, SharedValue, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// The views kept for every thread ([`views_shared`]): shard `s`'s place
+/// `at` is at slots `2 * (s * PER_SHARD + at)` (the view) and the next (its
+/// raw twin) of a heap the card does not see.
+struct SharedViews {
+    shards: Vec<Mutex<SharedShard>>,
+    _heap: ID3D12DescriptorHeap,
+    step: usize,
+    start: usize,
+}
+
+// SAFETY: descriptor heaps are free-threaded; each place of the heap is
+// written and read only under its shard's lock.
+unsafe impl Send for SharedViews {}
+// SAFETY: as above.
+unsafe impl Sync for SharedViews {}
+
+impl SharedViews {
+    /// The views kept, made the first time they are asked for; `None` if no
+    /// heap could be made (views are then made as before).
+    fn get() -> Option<&'static SharedViews> {
+        static VIEWS: std::sync::OnceLock<Option<SharedViews>> = std::sync::OnceLock::new();
+        VIEWS.get_or_init(SharedViews::new).as_ref()
+    }
+
+    fn new() -> Option<SharedViews> {
+        let host = host()?;
+        let places = shared::SHARDS as u32 * shared::PER_SHARD;
+        // SAFETY: plain object creation and queries.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2 * places,
+                    ..Default::default()
+                })
+                .inspect_err(|e| tracing::warn!(error = %e, "no heap to keep views for every thread in: they are made as before"))
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(SharedViews {
+                shards: (0..shared::SHARDS).map(|_| Mutex::new(shared::Shard::new(shared::PER_SHARD))).collect(),
+                _heap: heap,
+                step,
+                start,
+            })
+        }
+    }
+
+    /// Slot `which` (0: the view, 1: its raw twin) of place `at` of shard
+    /// `shard`.
+    fn slot(&self, shard: usize, at: u32, which: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(shard < shared::SHARDS && at < shared::PER_SHARD && which < 2);
+        let place = shard * shared::PER_SHARD as usize + at as usize;
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + (2 * place + which) * self.step }
+    }
+
+    /// `f` on shard `shard` under its lock; what the entries it let go held
+    /// is dropped once the lock is let go.
+    fn with<T>(&self, shard: usize, f: impl FnOnce(&mut SharedShard) -> T) -> T {
+        let (out, gone) = {
+            let mut kept = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            let had = kept.len();
+            let out = f(&mut *kept);
+            let gone = kept.take_gone();
+            #[cfg(feature = "diagnostics")]
+            if kept.len() != had {
+                SHARED_HELD.fetch_add(kept.len() as i64 - had as i64, std::sync::atomic::Ordering::Relaxed);
+            }
+            (out, gone)
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            SHARED[SHARED_AGED].add(gone.1[0]);
+            SHARED[SHARED_ROOM].add(gone.1[1]);
+        }
+        drop(gone);
+        out
+    }
+}
+
+/// Set when a view is kept for every thread; cleared when the switch is
+/// found off and what is kept is let go ([`shared_let_go`]).
+static SHARED_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`views_shared`] switched off: every view kept for every thread is let
+/// go, by the first thread that makes a view after (one load when nothing
+/// is kept).
+fn shared_let_go() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !SHARED_KEPT.load(Relaxed) || !SHARED_KEPT.swap(false, Relaxed) {
+        return;
+    }
+    if let Some(views) = SharedViews::get() {
+        for shard in 0..shared::SHARDS {
+            views.with(shard, SharedShard::clear);
+        }
+    }
+}
+
+/// [`make_twinned`] of `view`, the view the record `words` names, at `at`
+/// with its raw twin at `twin` (a thread's slots for a recording,
+/// [`ListViews`]), copied from the view kept for every thread while its
+/// stamp holds, else made and kept ([`views_shared`]). Whether it was
+/// copied so.
+fn make_shared(
+    view: &View,
+    words: [u32; 3],
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, bool)> {
+    use stamped::Held;
+    let Some(views) = SharedViews::get() else {
+        return make_twinned(view, at, twin).map(|kept| (kept, false));
+    };
+    let frame = crate::frame::current();
+    let shard = shared::shard_of(&words);
+    // The kept view's descriptors into this thread's slots, and what says
+    // whether they stand, under the shard's lock; the stamp is looked at
+    // once it is let go (the entry does not change while it is kept, and
+    // the slots are this thread's: made over if it does not hold).
+    let looked = views.with(shard, |kept| {
+        let found = kept.look(&words, frame)?;
+        let (shown, twinned, made) = found.value;
+        if shown != view || (twin.is_some() && !*twinned) {
+            return Some(Err(found.serial));
+        }
+        copy_one(at, views.slot(shard, found.at, 0));
+        if let Some(twin) = twin {
+            copy_one(twin, views.slot(shard, found.at, 1));
+        }
+        Some(Ok((found.serial, *found.stamp, made.clone())))
+    });
+    let mut cause = SHARED_MISSING;
+    match looked {
+        Some(Ok((serial, mut stamp, kept))) => {
+            let mut held = Held::Same;
+            if stamp_holds(view, &mut stamp, &mut held) {
+                // (Its copies found the same again: the count they were
+                // found at is the one now, for the next look.)
+                if held == Held::Renewed {
+                    views.with(shard, |kept| kept.renew(&words, serial, stamp));
+                }
+                #[cfg(feature = "diagnostics")]
+                SHARED[if held == Held::Same { SHARED_SAME } else { SHARED_RENEWED }].add(1);
+                return Some((kept, true));
+            }
+            views.with(shard, |kept| kept.let_go(&words, serial));
+            cause = if held == Held::TextureMoved { SHARED_TEXTURE } else { SHARED_BUFFER };
+        }
+        Some(Err(serial)) => {
+            views.with(shard, |kept| kept.let_go(&words, serial));
+            cause = SHARED_OTHER;
+        }
+        None => {}
+    }
+    #[cfg(feature = "diagnostics")]
+    SHARED[cause].add(1);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = cause;
+    // Made as `make_stamped` makes it: its stamp read before the make, a
+    // buffer view's copies as the make found them.
+    MADE_ON.set(None);
+    NOT_EXACT.set(false);
+    let before = stamp_before(view);
+    let kept = make_twinned(view, at, twin);
+    let stamp = match before {
+        Some(Stamp::Buffer { moved, .. }) => MADE_ON.take().map(|(found, home)| Stamp::Buffer { moved, found, home }),
+        other => other,
+    };
+    // (Not kept: a buffer view made on its buffer's copy where a later make
+    // may find one of its own bytes, and with `VICTORY_SHOW_MAPPED` a
+    // texture view, whose first level its stamp does not hold.)
+    let stamp = stamp.filter(|stamp| !NOT_EXACT.get() && !(matches!(stamp, Stamp::Texture { .. }) && crate::resource::show_mapped()));
+    if let Some(made) = &kept {
+        match stamp {
+            Some(stamp) => {
+                let twinned = twinned(view) && twin.is_some();
+                views.with(shard, |kept| {
+                    if let Some(place) = kept.store(words, stamp, (view.clone(), twinned, made.clone()), frame) {
+                        copy_one(views.slot(shard, place, 0), at);
+                        if twinned && let Some(twin) = twin {
+                            copy_one(views.slot(shard, place, 1), twin);
+                        }
+                    }
+                });
+                SHARED_KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            None => {
+                #[cfg(feature = "diagnostics")]
+                SHARED[SHARED_UNKEPT].add(1);
+            }
+        }
+    }
+    kept.map(|kept| (kept, false))
+}
+
+/// [`SHARED`]'s counters: views copied with their stamp the same, copied
+/// after their copies were found the same again; made because a buffer
+/// view's copies changed, because a texture view's host copy or first
+/// level changed, because the entry was of another view or had no raw
+/// twin, because none was kept; made and not kept (no stamp); entries let
+/// go because no recording used them for [`shared::AGE`] frames, and for
+/// room.
+#[cfg(feature = "diagnostics")]
+const SHARED_SAME: usize = 0;
+#[cfg(feature = "diagnostics")]
+const SHARED_RENEWED: usize = 1;
+const SHARED_BUFFER: usize = 2;
+const SHARED_TEXTURE: usize = 3;
+const SHARED_OTHER: usize = 4;
+const SHARED_MISSING: usize = 5;
+#[cfg(feature = "diagnostics")]
+const SHARED_UNKEPT: usize = 6;
+#[cfg(feature = "diagnostics")]
+const SHARED_AGED: usize = 7;
+#[cfg(feature = "diagnostics")]
+const SHARED_ROOM: usize = 8;
+
+/// Since the last frame line ([`views_shared`]): the counts named by the
+/// `SHARED_*` constants.
+#[cfg(feature = "diagnostics")]
+static SHARED: [crate::striped::Striped; 9] = [const { crate::striped::Striped::new() }; 9];
+
+/// Views kept for every thread now.
+#[cfg(feature = "diagnostics")]
+static SHARED_HELD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// For the frame-rate line (`split_line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shared_line(frames: f64) {
+    let [same, renewed, buffer, texture, other, missing, unkept, aged, room] =
+        std::array::from_fn(|i| SHARED[i].take() as f64 / frames);
+    if same + renewed + buffer + texture + other + missing + aged + room == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "views kept for every thread per frame (VICTORY_VIEWS_SHARED {}): {same:.0} copied, {renewed:.0} copied after their \
+         copies were found the same; made: {buffer:.0} for a buffer view's copies changed, {texture:.0} for a texture's host \
+         copy or first level changed, {other:.0} for another view or no raw twin kept, {missing:.0} none kept; {unkept:.0} \
+         made and not kept; let go: {aged:.0} unused for {} frames, {room:.0} for room; {} kept now",
+        if views_shared() { "on" } else { "off" },
+        shared::AGE,
+        SHARED_HELD.load(std::sync::atomic::Ordering::Relaxed)
     );
 }
