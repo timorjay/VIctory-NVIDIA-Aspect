@@ -1607,6 +1607,7 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    crate::barrier_census::line(frames);
     if c[C::CbvShared as usize] > 0.0 {
         tracing::info!(
             "  table constant views per frame that shared another view's copy of the same bytes (VICTORY_CBV_ONCE): {:.1}; \

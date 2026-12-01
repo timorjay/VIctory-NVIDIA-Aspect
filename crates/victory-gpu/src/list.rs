@@ -18,6 +18,8 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod groups;
 #[cfg(windows)]
 pub(crate) mod thin;
 
@@ -1048,12 +1050,24 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // A split barrier's first half: its second half transitions.
             const BEGIN_ONLY: u32 = 1;
             if b.flags & BEGIN_ONLY != 0 {
+                #[cfg(feature = "diagnostics")]
+                crate::barrier_census::add(crate::barrier_census::C::TitleSplit, 1);
                 return None;
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            let moved = list.transition(b.first, wanted);
+            #[cfg(feature = "diagnostics")]
+            crate::barrier_census::add(
+                if moved.is_some() {
+                    crate::barrier_census::C::TitleMoved
+                } else {
+                    crate::barrier_census::C::TitleThere
+                },
+                1,
+            );
+            let (texture, before) = moved?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
@@ -1114,6 +1128,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::barrier_census::{C, add};
+            add(C::TitleCalls, 1);
+            add(C::TitleAlias, barriers.iter().filter(|b| b.kind == 1).count() as u64);
+            add(C::TitleUav, barriers.iter().filter(|b| b.kind == 2).count() as u64);
+        }
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
@@ -1125,7 +1146,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }) {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            {
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+                crate::barrier_census::add(crate::barrier_census::C::TitleBuffers, 1);
+            }
         }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1145,11 +1169,45 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
-/// Moves a title texture's host copy to `state` in the list, if needed.
+/// What a use of a title texture is, for the barrier census
+/// (`crate::barrier_census`): a draw's render target or depth target, a
+/// shader's read or write, a copy's or resolve's side, a host upload into it.
 #[cfg(windows)]
-pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Use {
+    Target,
+    Depth,
+    Read,
+    Write,
+    Copy,
+    Resolve,
+    Upload,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+impl Use {
+    pub(crate) const ALL: [Use; 7] = [
+        Use::Target,
+        Use::Depth,
+        Use::Read,
+        Use::Write,
+        Use::Copy,
+        Use::Resolve,
+        Use::Upload,
+    ];
+}
+
+/// Moves a title texture's host copy to `state` in the list, if needed, for
+/// a use of kind `how` (counted in diagnostics builds).
+#[cfg(windows)]
+pub(crate) fn ensure_state_as(list: &crate::host::HostList, resource: This, state: u32, how: Use) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
+    let moved = list.transition(resource, state);
+    #[cfg(feature = "diagnostics")]
+    crate::barrier_census::used(how, moved.is_some());
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
+    if let Some((texture, before)) = moved {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
@@ -1278,8 +1336,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
+            ensure_state_as(list, dst, COPY_DEST, Use::Copy);
+            ensure_state_as(list, src, COPY_SOURCE, Use::Copy);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
@@ -1423,7 +1481,7 @@ extern "system" fn copy_texture_region(
                 crate::texture::upload(list, src.resource, texture);
             }
             if !same {
-                ensure_state(list, src.resource, COPY_SOURCE);
+                ensure_state_as(list, src.resource, COPY_SOURCE, Use::Copy);
             }
             from.resource = texture.as_raw().cast_const().cast();
         }
@@ -1451,7 +1509,7 @@ extern "system" fn copy_texture_region(
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
-                    ensure_state(list, dst.resource, COPY_DEST);
+                    ensure_state_as(list, dst.resource, COPY_DEST, Use::Copy);
                     let _ = list.first_use(dst.resource as usize);
                     crate::texture::zeros(list, host, to);
                 }
@@ -1460,7 +1518,7 @@ extern "system" fn copy_texture_region(
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
-                ensure_state(list, dst.resource, COPY_SOURCE);
+                ensure_state_as(list, dst.resource, COPY_SOURCE, Use::Copy);
             }
         }
         // A destination made level by level gets the level's memory ahead
@@ -1474,7 +1532,7 @@ extern "system" fn copy_texture_region(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        ensure_state(list, dst.resource, COPY_DEST);
+        ensure_state_as(list, dst.resource, COPY_DEST, Use::Copy);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
@@ -1558,7 +1616,7 @@ fn read_back(
     if crate::texture::title_written(texture) {
         crate::texture::upload(list, src.resource, texture);
     }
-    ensure_state(list, src.resource, COPY_SOURCE);
+    ensure_state_as(list, src.resource, COPY_SOURCE, Use::Copy);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
@@ -1628,8 +1686,8 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
+        ensure_state_as(list, dst, RESOLVE_DEST, Use::Resolve);
+        ensure_state_as(list, src, RESOLVE_SOURCE, Use::Resolve);
         crate::texture::host_written(dst);
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
@@ -1753,7 +1811,7 @@ extern "system" fn clear_dsv(
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
-        ensure_state(list, record.resource, DEPTH_WRITE);
+        ensure_state_as(list, record.resource, DEPTH_WRITE, Use::Depth);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1939,6 +1997,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                     );
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                crate::barrier_census::sync(flags, control);
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -2554,21 +2613,27 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
+extern "system" fn barrier_groups(this: This, count: u32, given: *const u8) {
+    // Diagnostics: counted, read for the barrier census ([`census_groups`]),
+    // and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        census_groups(count, given);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
     }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = given;
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        #[cfg(feature = "diagnostics")]
+        crate::barrier_census::add(crate::barrier_census::C::GroupsFull, 1);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
@@ -2576,6 +2641,17 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     }
     #[cfg(not(windows))]
     let _ = (this, count);
+}
+
+/// A barrier group call's barriers, read and counted by shape and by what
+/// they allow (`groups`, `crate::barrier_census`).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn census_groups(count: u32, given: *const u8) {
+    let mut seen = Vec::new();
+    // SAFETY: the title passes `count` groups (or none at all from a thin
+    // list's stream, `thin`: read as not read).
+    let folded = unsafe { groups::fold(count, given, |kind, scopes, layouts| seen.push((kind, scopes, layouts))) };
+    crate::barrier_census::groups(&seen, folded.order(true));
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

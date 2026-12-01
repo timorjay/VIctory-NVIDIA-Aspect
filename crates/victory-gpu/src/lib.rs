@@ -63,6 +63,9 @@ mod classes;
 mod flushes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+// The barriers recorded into host lists per frame, by kind and place.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod barrier_census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 // The busiest threads every sixth memory line (list item P1).

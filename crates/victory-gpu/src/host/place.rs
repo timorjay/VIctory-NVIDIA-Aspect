@@ -830,6 +830,8 @@ pub(super) fn forward_line(frames: f64) {
 /// # Safety
 /// An open list.
 unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+    #[cfg(feature = "diagnostics")]
+    crate::barrier_census::add(crate::barrier_census::C::PlaceWaits, 1);
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
