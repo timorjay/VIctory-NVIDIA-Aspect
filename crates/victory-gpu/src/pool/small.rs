@@ -12,7 +12,8 @@
 //! resident and waited for once; the buffer is one placement and one mapping
 //! (`Map` of a placed buffer in a mapped heap gives its place in the heap's
 //! mapping, valid until the buffer goes). It starts in the state a buffer of
-//! its own started in.
+//! its own started in. A new block is made without the pool's lock
+//! ([`Small::take`]).
 //!
 //! A buffer's piece comes back when the device destroys the buffer (an
 //! object of ours that the buffer holds says so, as for textures in blocks)
@@ -79,30 +80,77 @@ fn piece_len(size: u64) -> Option<u64> {
     (len <= MOST).then_some(len)
 }
 
-/// The blocks of one kind of buffer.
-struct Small {
+/// How long after a block could not be made no other is tried, in ms: the
+/// buffers are made each of its own meanwhile.
+const RETRY_MS: u64 = 1000;
+
+/// The blocks of one kind of buffer (`B`: a heap; something else in tests).
+struct Small<B = ID3D12Heap> {
     kind: usize,
-    pool: Mutex<Pool<ID3D12Heap>>,
+    pool: Mutex<Pool<B>>,
     /// Pieces whose buffers went and whose submissions have run, put back in
     /// [`Small::pool`] at its next use.
     back: Mutex<Vec<Piece>>,
     /// Bytes of the pieces buffers hold now.
     held: AtomicU64,
+    /// Held by the one thread that makes a block ([`Small::take`]).
+    grow: Mutex<()>,
+    /// No block is tried before this ([`now`], ms; [`RETRY_MS`]).
+    retry_at: AtomicU64,
 }
 
-impl Small {
-    const fn new(kind: usize) -> Small {
-        Small { kind, pool: Mutex::new(Pool::new(KEPT, BLOCK)), back: Mutex::new(Vec::new()), held: AtomicU64::new(0) }
+impl<B: Clone> Small<B> {
+    const fn new(kind: usize) -> Small<B> {
+        Small {
+            kind,
+            pool: Mutex::new(Pool::new(KEPT, BLOCK)),
+            back: Mutex::new(Vec::new()),
+            held: AtomicU64::new(0),
+            grow: Mutex::new(()),
+            retry_at: AtomicU64::new(0),
+        }
     }
 
     /// The pool, with the pieces that came back free again.
-    fn pool(&self) -> std::sync::MutexGuard<'_, Pool<ID3D12Heap>> {
+    fn pool(&self) -> std::sync::MutexGuard<'_, Pool<B>> {
         let back = std::mem::take(&mut *self.back.lock().unwrap_or_else(|e| e.into_inner()));
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         for piece in back {
             pool.give_at(piece, 0);
         }
         pool
+    }
+
+    /// A piece of `len` bytes, the block it lies in, and whether that part
+    /// was used before; `make` makes a block when none has room.
+    ///
+    /// The block is made without the pool's lock (`CreateHeap`, `MakeResident`
+    /// and the wait for the card take milliseconds): threads that find a free
+    /// piece meanwhile do not wait behind it. Misses wait for one another on
+    /// [`Small::grow`] and look again before making one, so misses at the
+    /// same time share one new block. After a block could not be made none
+    /// is tried for [`RETRY_MS`]. From another fork
+    /// (`D3D12-POOL-SMALL-GROW-UNLOCKED`, GPL-3.0).
+    fn take(&self, len: u64, make: impl FnOnce() -> Option<B>) -> Option<(Piece, B, bool)> {
+        // A free piece: no block is made under the pool's lock.
+        if let Some(taken) = self.pool().take(len, ALIGN, now(), || None) {
+            return Some(taken);
+        }
+        let _grow = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+        // Another thread's new block may have room now.
+        if let Some(taken) = self.pool().take(len, ALIGN, now(), || None) {
+            return Some(taken);
+        }
+        if now() < self.retry_at.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some(memory) = make() else {
+            self.retry_at.store(now() + RETRY_MS, Ordering::Relaxed);
+            return None;
+        };
+        let mut pool = self.pool();
+        pool.add(memory, 0);
+        pool.take(len, ALIGN, now(), || None)
     }
 }
 
@@ -255,7 +303,7 @@ fn block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
 fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'static Small, Piece)) -> Option<(ID3D12Resource, *mut u8, Piece)> {
     let len = piece_len(size)?;
     let kind = small.kind;
-    let (piece, heap, again) = small.pool().take(len, ALIGN, now(), || block(device, kind))?;
+    let (piece, heap, again) = small.take(len, || block(device, kind))?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -618,6 +666,60 @@ mod tests {
         // blocks: a test of the queue only).
         drop(MINE.pool());
         assert!(MINE.back.lock().unwrap().is_empty());
+    }
+
+    /// A block is made without the pool's lock; misses at the same time wait
+    /// for one block and share it; after a block could not be made none is
+    /// tried until [`RETRY_MS`] later.
+    #[test]
+    fn blocks_are_made_without_the_pools_lock_and_misses_share_one() {
+        static ONE: Small<u32> = Small::new(UPLOAD);
+        let (piece, block, again) = ONE
+            .take(64 << 10, || {
+                assert!(ONE.pool.try_lock().is_ok(), "a block is made without the pool's lock");
+                Some(1)
+            })
+            .unwrap();
+        assert_eq!((piece.start, block, again), (0, 1, false));
+        // The block has room: no other is made.
+        let (next, block, _) = ONE.take(64 << 10, || panic!("a block made with room in one")).unwrap();
+        assert_eq!((next.start, block), (64 << 10, 1));
+
+        // Eight threads miss at once; the one that makes a block takes a
+        // while; one block is made and all of them get a piece of it.
+        static MANY: Small<u32> = Small::new(UPLOAD);
+        static MADE_HERE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let start = std::sync::Barrier::new(8);
+        let pieces: Vec<(Piece, u32)> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        let (piece, block, _) = MANY
+                            .take(64 << 10, || {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                Some(MADE_HERE.fetch_add(1, Ordering::Relaxed) + 1)
+                            })
+                            .unwrap();
+                        (piece, block)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(MADE_HERE.load(Ordering::Relaxed), 1);
+        assert!(pieces.iter().all(|&(_, block)| block == 1));
+        for (i, (a, _)) in pieces.iter().enumerate() {
+            assert!(pieces[i + 1..].iter().all(|(b, _)| a.start + a.len <= b.start || b.start + b.len <= a.start));
+        }
+
+        // A block that could not be made: none is tried for a while, then
+        // one is again.
+        static NONE: Small<u32> = Small::new(SHARED);
+        assert!(NONE.take(64 << 10, || None).is_none());
+        assert!(NONE.take(64 << 10, || panic!("tried again at once")).is_none());
+        NONE.retry_at.store(0, Ordering::Relaxed);
+        assert!(NONE.take(64 << 10, || Some(3)).is_some());
     }
 
     /// On the card: an upload and a shared buffer placed in blocks start as
