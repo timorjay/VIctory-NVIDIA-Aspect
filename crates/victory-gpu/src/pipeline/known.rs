@@ -17,11 +17,17 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! What it costs is in its line "title pipelines written down" (every 2 s
+//! while there is something new): the bytes each write appended, and since
+//! the start the pipelines noted, the new ones, the time the notes took on
+//! the title's threads and all that was written.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -89,33 +95,74 @@ fn book() -> Option<&'static Mutex<Book>> {
     .as_ref()
 }
 
+/// What the book cost since the start: title pipelines it was told of, of
+/// them those new to it, the microseconds [`note`] took on the title's
+/// threads, the bytes written (shaders' file, pipelines' file), and the
+/// pipelines left out because a new container was gone.
+static NOTED: AtomicU64 = AtomicU64::new(0);
+static NEW: AtomicU64 = AtomicU64::new(0);
+static NOTE_US: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
 /// The title created a pipeline.
+///
+/// Each container is named by its whole BLAKE3, which the shader table
+/// worked out when it first saw it (`Shader::full`), and read only when the
+/// book does not have it yet: that is at the first pipeline the title creates
+/// with it, before any pipeline with it is made, so before its translation
+/// lets the container go (the title's other pipelines with it find it in the
+/// book). Each note copied every container of the pipeline and hashed it
+/// again, under the book's lock, at each of the 84,000 pipelines the title
+/// creates while it loads (estimated: two containers a pipeline, of ~10 KB
+/// each by the 16,969 containers of 176 MB the session of 1 Dec held, about
+/// 1.7 GB copied and hashed), and every container was kept for the whole run
+/// (`keeps_containers`).
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+    /// Adds the time from its making to its drop to [`NOTE_US`].
+    struct Timed(std::time::Instant);
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            NOTE_US.fetch_add(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
     let Some(book) = book() else { return };
+    let _timed = Timed(std::time::Instant::now());
+    NOTED.fetch_add(1, Ordering::Relaxed);
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
     }
     let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-    if shaders.is_empty() || !book.keys.insert(id) {
+    if shaders.is_empty() || book.keys.contains(&id) {
         return;
     }
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
+    // The containers new to the book: stage, hash, bytes.
+    let mut containers: Vec<(u8, [u8; 32], Vec<u8>)> = Vec::new();
     for s in shaders {
-        // (Kept while the book is on: `keeps_containers`.)
-        let container = s.container().unwrap_or_default();
-        let hash = *blake3::hash(&container).as_bytes();
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
-        entry.extend(hash);
-        if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((container.len() as u32).to_le_bytes());
-            new.extend(&container);
+        entry.extend(s.full);
+        if !book.shaders.contains(&s.full) && !containers.iter().any(|(_, hash, _)| *hash == s.full) {
+            let Some(container) = s.container() else {
+                // (Not expected: see above. Left out rather than written
+                // with no code; the next run notes it again.)
+                LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            containers.push((stage, s.full, container));
         }
+    }
+    book.keys.insert(id);
+    for (stage, hash, container) in containers {
+        book.shaders.insert(hash);
+        let new = &mut book.new[0];
+        new.push(stage);
+        new.extend(hash);
+        new.extend((container.len() as u32).to_le_bytes());
+        new.extend(&container);
     }
     entry.push(u8::from(graphics.is_some()));
     if let Some(g) = graphics {
@@ -124,6 +171,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.new[1].extend((entry.len() as u32).to_le_bytes());
     book.new[1].extend(entry);
     book.added += 1;
+    NEW.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Writes what was noted.
@@ -136,18 +184,33 @@ fn flush() {
         }
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
-    for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
-        let written = std::fs::OpenOptions::new()
+    for ((file, bytes), written) in [SHADERS, PIPELINES].iter().zip(&new).zip(&WRITTEN) {
+        let done = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join(file))
             .and_then(|mut f| f.write_all(bytes));
-        if let Err(e) = written {
+        if let Err(e) = done {
             tracing::warn!(error = %e, file, "title pipelines not written down");
             return;
         }
+        written.fetch_add(bytes.len() as u64, Ordering::Relaxed);
     }
-    tracing::info!(pipelines = added, "title pipelines written down");
+    // What the book costs (`VICTORY_PIPELINE_BOOK=1`): what this write
+    // appended, and since the start what was written and what the notes took
+    // on the title's threads (once the title has loaded, only pipelines it
+    // creates later are noted, and only new ones are written).
+    tracing::info!(
+        pipelines = added,
+        shader_kb = new[0].len() >> 10,
+        pipeline_kb = new[1].len() >> 10,
+        noted = NOTED.load(Ordering::Relaxed),
+        new = NEW.load(Ordering::Relaxed),
+        note_ms = NOTE_US.load(Ordering::Relaxed) / 1000,
+        written_mb = (WRITTEN[0].load(Ordering::Relaxed) + WRITTEN[1].load(Ordering::Relaxed)) >> 20,
+        left_out = LEFT_OUT.load(Ordering::Relaxed),
+        "title pipelines written down"
+    );
 }
 
 /// Calls `f` with each container's stage, hash, place and length; where the
@@ -239,7 +302,7 @@ pub fn made_for() -> String {
 /// find it. The shader table is let go after.
 /// From trustno1-coder/VIctory-NVIDIA dc31a059b9 (PR #2731, dyshay; GPL-3.0).
 pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     if which.is_empty() {
         return Vec::new();
     }
