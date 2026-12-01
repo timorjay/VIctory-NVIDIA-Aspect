@@ -507,6 +507,7 @@ frame still refused, the picture washed white with white blocks, +1.0 fps n.s.
 | 2 | Chain 15's in-run winners held on together (`SUBMIT_SPLIT` with `SEND_THREAD`, `LIST_FRONTS`, `ASK_HIGHEST`, `SHAPE_NUMBERS`, `ASK_FIRST`, `REFUSED_KEEP`), `SEND_THREAD` and `ONE_WALK` toggled; `TEXTURE_START_HOT` alone (it was the seventh switch of its run). Then the winners on in the launcher and a checkpoint launch A/B of the bundle | queued (chain 17) |
 | 3 | `FILL_TITLE=1` (victory-rx580, 12.1 #1): small fills the title wrote itself stop waiting for flights (30 ms of a 130 ms frame in this repository's own note; vilaris and another fork turn it on). Made switchable in-run, then an in-run A/B; the bodies near people looked at in the player's session (#14), and whether `-Quality`'s relay and card-step changes are still needed | to do |
 | 4 | `TITLE_HIGHEST` (victory-rx580, 12.1 #2): the title's job threads at "highest" priority lowered (`-1`, `0`) beside `title_priority` in `kernel.rs`; one A/B of each, frame time and stutter | to do |
+| 4b | The repo watch of 1 Dec (12.3), ported off by default by three workers: `PAGE_MAP_ASIDE` (Biskwit, moving 21.9 -> 25.1 fps there), `HEAP_ASK_LINES` (upstream #4653, the heap mirror's asking), `TAKE_BLOCKS` (another fork, -1.69 ms there), `SLOTS_BESIDE` (naixue2233, dynamic slots given back on a thread of their own), `WAIT_RESIDENT=textures` (upstream 275044b), `FULL_REFUSE_EARLY` (upstream #3832), `DIGEST_AES` (another fork), `QUEUE_HIGH` (upstream #4655); then in-run A/Bs two a run | branch (workers) |
 | 5 | The submitting thread's helper join: 17 % of it waits in `refresh_front` (host.rs `wide_each`) for the copies' helpers (`ONE_JOIN` measured +1.09 ms, so not by handing over) | to do |
 | 6 | Wall items: the heap mirror's `SyncedHeaps` wait (4.8 %; `HEAP_HOOKS` was slower, `SUBMIT_SPLIT` aims at it), `safe_copy`, M2 | to do |
 | 7 | `DRAW_MAP` (victory-rx580, 12.1 #5): one frame's draws and dispatches written out, for the recording threads' work below | to do |
@@ -518,11 +519,11 @@ frame still refused, the picture washed white with white blocks, +1.0 fps n.s.
 | 13 | PGO; the rewrite-branch candidates | later |
 | 14 | **The player's session** (one hour, prepared build and settings): indoor reflections (`AMBIENT_REFLECT` vs `REFLECT_MOST`); blinkers with `WAITING_AGAIN`, `LAZY_TEXTURES=0`; hair edges with `EARLY_DEPTH`; the phone call's voice and audio by ear; `AMBIENT_ALPHA=4` indoors; the overlay at 50 %; the black-glass fix in play; flicker with `AMBIENT_TYPICAL_BOUND`; part 5 P3's foliage and ghosting with and without `-RayTracing`; `PAIRED_FOR` ghosting; bodies near people with `FILL_TITLE=1` (#3); the PlayStation prompts' checks 2-9 if #15 is built (and how Settings > Controls labels are drawn) | after the speed items |
 | 15 | PlayStation button prompts (12.2): `VICTORY_PROMPTS` auto/xbox/playstation, Sony pads read directly, the prompt movie rebuilt and handed over at the title's read. No frame-path work; a worker may port it in its own worktree while runs measure, in the brief's five commits | to do (not speed) |
-| 16 | The missing copy-destination barrier in `host/place.rs` (~line 663) when a copy's source and destination are one buffer (victory-rx580 `COPY_DEST_FIX`, 12.1 #4): correctness, a few lines | to do (not speed) |
+| 16 | The copy-destination barriers of `host/place.rs`: placed copies handed back to COMMON (upstream #4589, another fork, TaynanGT; debug message 538 369,094 times a run on an RTX 5070 in another fork) and the same-buffer copy's transition (victory-rx580 `COPY_DEST_FIX`); with the pipeline library stamped by driver version (another fork) | branch (worker) |
 | 17 | Docs (CHANGES, settings, cpu-switches) for everything merged 1 Dec; push what is measured | with each batch |
 | 18 | System settings: VBS, HAGS, SMT, PCIe x8 | after the code list |
 
-**Done in this list:** chain 15's in-run groups (results in the log); the launch A/Bs of `HEAP_HOOKS` (-0.8 fps, slower), `GUARD_REST=500`, `HASH_WIDE`, `LOCK_SPREAD`, `JOIN_PARTS` 4 and `SUBMIT_FRAMES` 3 (no difference; all stay as they were); part 5's ports (precompiled compute pipelines on; `RELAY_EACH`, `TABLED_BITS` noise, off), pushed `8e5abac`.
+**Done in this list:** `HEAP_HOOKS` removed (slower, -0.8 fps; its generated site tables failed the asset policy; `4275911`). Chain 15's in-run groups (results in the log); the launch A/Bs of `HEAP_HOOKS` (-0.8 fps, slower), `GUARD_REST=500`, `HASH_WIDE`, `LOCK_SPREAD`, `JOIN_PARTS` 4 and `SUBMIT_FRAMES` 3 (no difference; all stay as they were); part 5's ports (precompiled compute pipelines on; `RELAY_EACH`, `TABLED_BITS` noise, off), pushed `8e5abac`.
 
 ### 12.1 The victory-rx580 fork (doc "VINA research: victory-rx580", 1 Dec)
 
@@ -543,6 +544,19 @@ by its export names in `dstorage.rs`'s zlib-only path and rebuilt once with PR #
 `prompt_glyphs.rs` (Kenney CC0 path data), copied only at the same length. No new crates beyond two windows-sys
 features, nothing from the game in the repository, no build step, the Settings controller picture left for later.
 Five commits in the brief's order; the in-game checks join the player's session.
+
+### 12.3 The repo watch of 1 Dec, 00:04-06:04 Athens (doc "VINA repo watch: 1 Dec")
+
+183 repositories read, 11 items ranked for this tree (none costs picture). Ported (row 4b and 16): Biskwit's page
+mappings made aside (ba4528a, a305f3d, e4a238d, 8184782, 412ee35; on by default there from 8b99a1f), upstream PR
+#4653's narrower heap rounds, another fork's `TAKE_BLOCKS`, naixue2233's dynamic slots given back aside
+, upstream's `WAIT_RESIDENT=textures` (275044b), the full-card refusal before `VirtualQuery` (PR #3832, the
+draw.rs half), another fork's AES texture digest, the high-priority direct queue (PR #4655), the COMMON hand-back
+of placed copies (PR #4589 and two forks) and the pipeline library's driver stamp (another fork). Later: upstream
+PR #4635's even present pace (smoothness, not mean fps; conflicts with `SEND_THREAD`), Hydra's `PLACED_TEXTURES`
+RwLock (beside A4), Hydra's scoped global barriers (once the card is the wall), VIctory-lap's root-argument cache,
+VIctory-xmem PR #47 (face confetti, if seen). Set aside as the doc says (already here, measured, or not this tree's
+code).
 
 ## 5. Log
 
@@ -583,3 +597,4 @@ Five commits in the brief's order; the in-game checks join the player's session.
 | 2026-12-01 | Section 12: the whole list. Thin lists parked (picture, n.s.); constant-buffer tables in place next (34,000 of 51,000 tables a frame made afresh for a CBV). 23 ports merged and built, smoke runs clean; tested commits pushed to `efc7255` |
 | 2026-12-01 | Chain 16: the part 5 merge and `CBV_IN_PLACE` pushed (`8e5abac`; precompiled pipelines on, smoke clean). Launch A/Bs: `HEAP_HOOKS` slower (-0.8 fps), `GUARD_REST=500`, `HASH_WIDE`, `LOCK_SPREAD`, `JOIN_PARTS` 4, `SUBMIT_FRAMES` 3 no difference; `RELAY_EACH`, `TABLED_BITS` noise in-run. `CBV_IN_PLACE` +0.7 fps n.s.: the CBV tables now fall past the in-place end (13,400 a frame); trying fewer dynamic slots |
 | 2026-12-01 | Section 12 rearranged (speed first, then the player's session, then the rest). Two docs triaged: victory-rx580 (12.1: `FILL_TITLE=1`, `TITLE_HIGHEST`, `DRAW_MAP`, the copy-destination barrier) and the PlayStation prompts brief (12.2) |
+| 2026-12-01 | `HEAP_HOOKS` removed (the player's choice over a policy exception). The repo watch of 00:04-06:04 triaged (12.3): ten items given to three workers in worktrees, off by default |
