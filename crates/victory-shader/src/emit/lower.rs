@@ -40,6 +40,11 @@ mod cbv_raw;
 #[path = "pixel_mask.rs"]
 pub(super) mod pixel_mask;
 
+/// The two host waves of a console wave64 program exchanging with one meeting
+/// (`VICTORY_LEAN_EXCHANGES`), a child module for this file's size.
+#[path = "exchange.rs"]
+mod exchange;
+
 /// Lowering tests of console wave64 programs on 32-lane hosts that reach this file's private
 /// analysis, a child module for this file's size.
 #[cfg(test)]
@@ -617,6 +622,15 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// `VICTORY_LEAN_EXCHANGES` ([`exchange`]): the dwords from each console wave's first pair
+    /// of exchange dwords to its second, in a program that has the second pairs.
+    lean_pairs: Option<u32>,
+    /// With `lean_pairs`: the host block of the exchange made last, and whether it used the
+    /// second pair. Its second meeting was left out.
+    lean_last: Option<(usize, bool)>,
+    /// `VICTORY_LEAN_EXCHANGES` ([`exchange`]): the halves' answers to "some lane here holds
+    /// this boolean", by the boolean: the host block they were exchanged in, lower's, upper's.
+    answers: HashMap<V, (usize, V, V)>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -2158,6 +2172,9 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // with `exchange` and `VICTORY_LEAN_EXCHANGES`: the dwords from the first pairs to the
+        // second ones (`Lower::lean_pairs`)
+        let mut lean_pairs: Option<u32> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
@@ -2264,7 +2281,17 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                let pairs = 2 * group.div_ceil(64);
+                                s.lds_dwords += pairs;
+                                // (`VICTORY_LEAN_EXCHANGES`: a second pair each, after the first
+                                // ones, where the host's 32 KiB of group memory hold them)
+                                if group > 32
+                                    && super::lean_exchanges() & super::lean::ONE_MEETING != 0
+                                    && (s.lds_dwords + pairs) * 4 <= 32 * 1024
+                                {
+                                    lean_pairs = Some(pairs);
+                                    s.lds_dwords += pairs;
+                                }
                             }
                         }
                     }
@@ -2464,6 +2491,9 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            lean_pairs,
+            lean_last: None,
+            answers: HashMap::new(),
             halves,
             ticket,
             wave_base: None,
@@ -5091,7 +5121,9 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
+        // (`VICTORY_LEAN_EXCHANGES`: one of its two pairs, [`exchange`])
         let pair = self.exchange_pair(slot);
+        let (pair, second) = self.exchange_slots(at, pair);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -5106,8 +5138,9 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        // the slots are written again only after every thread read them (a meeting here, or
+        // with `VICTORY_LEAN_EXCHANGES` the next exchange's)
+        self.exchange_done(at, second);
         (lo, hi)
     }
 
@@ -5163,8 +5196,13 @@ impl<'a> Lower<'a> {
             need(made.unwrap_or(0));
             return Err("a lane mask exchanged where not every lane runs");
         }
-        let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(at, some);
+        let (lo, hi) = match self.known_answers(at, bit) {
+            Some(known) => known,
+            None => {
+                let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
+                self.exchange_answers(at, bit, some)
+            }
+        };
         let both = self.s.m.bin(at, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(at, pred::NE, both, z))
@@ -5202,11 +5240,16 @@ impl<'a> Lower<'a> {
             let t = self.s.m.bool(true);
             self.s.m.bin(c, Bin::Xor, mine, t)
         };
-        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
-        self.s.flags |= flags::WAVE_OPS;
-        let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(c, some);
+        let (lo, hi) = match self.known_answers(c, set) {
+            Some(known) => known,
+            None => {
+                let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
+                let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
+                self.s.flags |= flags::WAVE_OPS;
+                let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
+                self.exchange_answers(c, set, some)
+            }
+        };
         let c = self.cur;
         let both = self.s.m.bin(c, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
@@ -5422,6 +5465,7 @@ impl<'a> Lower<'a> {
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
+        self.exchanges_joined(head, join);
         values
             .iter()
             .map(|&(inside, outside)| {
@@ -9974,6 +10018,7 @@ impl<'a> Lower<'a> {
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
                     let k = self.exchange_pair(slot);
+                    let (k, second) = self.exchange_slots(self.cur, k);
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
                     let ptr = self.s.m.element(self.cur, lds, k);
@@ -9983,7 +10028,7 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    self.group_sync(c2);
+                    self.exchange_done(c2, second);
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
@@ -10062,9 +10107,19 @@ impl<'a> Lower<'a> {
                         let (lo, _) = self.exchange_halves(c, mine);
                         lo
                     } else {
-                        let i32t = self.s.t.i32;
-                        let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
+                        // (whether either half has a lane in EXEC: some lane of it holds the
+                        // guard, an answer `VICTORY_LEAN_EXCHANGES` may know from before)
+                        let (lo_has, hi_has) = match guard.and_then(|g| self.known_answers(c, g)) {
+                            Some(known) => known,
+                            None => {
+                                let i32t = self.s.t.i32;
+                                let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
+                                match guard {
+                                    Some(g) => self.exchange_answers(c, g, has),
+                                    None => self.exchange_halves(c, has),
+                                }
+                            }
+                        };
                         let (lo, hi) = self.exchange_halves(c, mine);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);

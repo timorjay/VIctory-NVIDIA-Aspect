@@ -834,3 +834,84 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         }
     }
 }
+
+/// [`lowered`] with `VICTORY_LEAN_EXCHANGES` set to `bits`, validated when `dxil.dll` is
+/// there, and how many meetings it left out and exchanges of answers it took from before
+/// (counted by every thread: at least these).
+fn lowered_lean(native: &NativeProgram, p: &ir::Program, bits: u32) -> (HostShader, u64, u64) {
+    let was = super::TEST_LEAN_EXCHANGES.replace(Some(bits));
+    let before = super::switch_counts();
+    let shader = lowered(native, p, &HashSet::new());
+    let after = super::switch_counts();
+    super::TEST_LEAN_EXCHANGES.set(was);
+    let shader = shader.expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let (lean, answered) = (super::LEAN, super::ANSWERED);
+    (shader, after[lean] - before[lean], after[answered] - before[answered])
+}
+
+/// Two lanes of the console wave read in one block (`v_readlane_b32` at lanes 40 and 5, one in
+/// each host wave): two exchanges in a row. With `VICTORY_LEAN_EXCHANGES` the second takes the
+/// other pair of dwords and one meeting; every lane still reads both lanes' thread numbers.
+#[test]
+fn two_lane_reads_in_a_row_take_three_meetings_with_lean_exchanges() {
+    let native = native(&[
+        0xD760_0006,
+        0x0001_5100, // v_readlane_b32 s6, v0, 40
+        0xD760_0007,
+        0x0001_0B00, // v_readlane_b32 s7, v0, 5
+        0x8006_0706, // s_add_u32 s6, s6, s7
+        0x7E02_0206, // v_mov_b32 v1, s6
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    for bits in [0, super::lean::ONE_MEETING, super::lean::ALL] {
+        let (shader, lean, _) = lowered_lean(&native, &p, bits);
+        if bits & super::lean::ONE_MEETING != 0 {
+            assert!(lean >= 1, "the second lane read with one meeting");
+        }
+        let Some(got) = dispatched(&shader, &[]) else { return };
+        assert_eq!(got, 45, "lanes 40 and 5 read, VICTORY_LEAN_EXCHANGES={bits}");
+    }
+    eprintln!("ran on the hardware device: both lane reads with and without lean exchanges");
+}
+
+/// Two first-lane reads under one EXEC guard in one block (the lanes from s0 on): each asks
+/// whether either half has a lane in EXEC, then exchanges its value. With
+/// `VICTORY_LEAN_EXCHANGES` bit 2 the second takes the first one's answers; the first lane is
+/// s0's either way, in the upper half or the lower. (A lane read first, whose result nothing
+/// uses: a first-lane read alone does not make the halves exchange.)
+#[test]
+fn first_lane_reads_under_one_guard_ask_the_halves_once_with_lean_exchanges() {
+    let native = native(&[
+        0xD760_000E,
+        0x0001_0100, // v_readlane_b32 s14, v0, 0
+        0x3402_0081, // v_lshlrev_b32 v1, 1, v0
+        0x7D86_0000, // v_cmp_le_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+        0x7E0E_0501, // v_readfirstlane_b32 s7, v1
+        0x8006_0706, // s_add_u32 s6, s6, s7
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 2 << 8, // buffer_store_dword v2, off, s[8:11], 0
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    for bits in [0, super::lean::ANSWERS, super::lean::ALL] {
+        let (shader, _, answered) = lowered_lean(&native, &p, bits);
+        if bits & super::lean::ANSWERS != 0 {
+            assert!(answered >= 1, "the second first-lane read took the halves' answers");
+        }
+        // (the lanes from s0 on store 3 s0: lane s0's v0 plus its v1)
+        for first in [40u32, 3, 0, 33] {
+            let Some(got) = dispatched(&shader, &[first]) else { return };
+            assert_eq!(got, 3 * first, "first lane {first}, VICTORY_LEAN_EXCHANGES={bits}");
+        }
+    }
+    eprintln!("ran on the hardware device: first-lane reads with and without lean exchanges");
+}
