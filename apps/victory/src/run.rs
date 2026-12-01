@@ -184,6 +184,11 @@ pub fn run(
         unsafe {
             victory_loader::flush_sites::log_census(&image_name, image.base(), size, &image.info().sections)
         };
+        // The title's write-back loops recorded (VICTORY_FLUSH_SITES=1, plan item M2; off,
+        // nothing is changed): what the title and the card see stays as it is.
+        // SAFETY: the image stays mapped, its sections readable, and nothing of it has run yet.
+        let _flush_sites =
+            unsafe { victory_loader::flush_sites::apply_asked(&image_name, image.base(), size, &image.info().sections) };
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
         // The title's own code changed for its build (VICTORY_TITLE_*; each off without its

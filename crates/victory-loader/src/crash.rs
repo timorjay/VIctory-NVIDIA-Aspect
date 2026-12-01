@@ -240,12 +240,14 @@ fn clwb_len(code: &[u8]) -> Option<usize> {
 /// An exception costs about a microsecond and the title writes back whole
 /// buffers this way while it loads, so the loop is done in one: `clwb` has
 /// nothing to do on the PC, `base` ends past `limit` as the last pass leaves it.
-/// (`crate::flush_sites` counts these loops in the title's code.)
+/// (`crate::flush_sites` counts these loops in the title's code, and with
+/// `VICTORY_FLUSH_SITES=1` changes each into a jump to a stub that records
+/// the range.)
 pub(crate) struct ClwbLoop {
-    base: u8,
-    limit: u8,
+    pub(crate) base: u8,
+    pub(crate) limit: u8,
     /// Bytes from `clwb` to the instruction after `jbe`.
-    len: usize,
+    pub(crate) len: usize,
 }
 
 /// The `base` value left after a `clwb_loop` finishes without wrapping past
