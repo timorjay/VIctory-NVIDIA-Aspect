@@ -1289,8 +1289,12 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        // With `VICTORY_QUEUE_HIGH`, the process in the card's high class and
+        // the drawing queue at high priority (`prio`); else as before.
+        prio::process_class();
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: prio::drawing_queue(),
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -5035,6 +5039,8 @@ mod panel;
 // The PC's size and its high-performance card (VICTORY_SIZE_FROM_PC, VICTORY_ADAPTER_PREFER_HIGH).
 pub(crate) mod pc;
 mod place;
+// The drawing queue's priority and the card's class (VICTORY_QUEUE_HIGH=1; off).
+mod prio;
 pub(crate) mod refresh_memo;
 mod ring;
 pub(crate) mod room;
