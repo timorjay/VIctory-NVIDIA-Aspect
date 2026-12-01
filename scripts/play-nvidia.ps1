@@ -82,6 +82,11 @@ $settings = @{
     # 7 -> 1 (the water's tiled light and particle programs among those now made), fps +1.1 (-1.1 to 3.3), no device
     # loss; the water near the shore turns its turquoise.
     VICTORY_WAVE64_PAIRED = '1'
+    # An atomic addition of a negated value on group-shared memory is made a compare-exchange loop, as NVIDIA's compiler
+    # refuses it (E_OUTOFMEMORY): the last pipeline refused in the session of 1 Dec, a weather particles' update
+    # (7f61193d2c0e5f22), dropped all session. Exact (the loop returns what the atomic did); only programs with that
+    # pattern change. Ported from foxhound 10d0d7c (b6f0073e); its card test runs here. Shader cache key.
+    VICTORY_LDS_ATOMIC_SUB_LOOP = '1'
     # Wait for new shaders rather than skip their draws (a hitch the first time a place is seen). Each pipeline is
     # waited for at most once (VICTORY_PIPELINE_WAIT_ONCE, on by default): one that takes longer no longer stops the
     # picture in every frame it is in view (pipeline/make.rs).
