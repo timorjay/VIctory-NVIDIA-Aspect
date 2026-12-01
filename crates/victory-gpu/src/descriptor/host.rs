@@ -16,6 +16,7 @@ use crate::host::host;
 mod by_resource;
 pub(crate) mod cbv;
 pub(crate) mod copies;
+mod hint;
 mod keep;
 mod shared;
 mod stamped;
@@ -3882,7 +3883,18 @@ impl HostHeap {
             let mut views = views.borrow_mut();
             let views = ListViews::of(&mut views, recording)?;
             let twins = self.twins.get(index as usize).is_some();
-            let found = if once { views.made.get(&words).copied() } else { None };
+            // (`VICTORY_LISTED_HINT`: where it was last, if the view there is
+            // of the record; the map only if not.)
+            let hinted = hint::on();
+            let found = if hinted {
+                let made = &views.made;
+                let look_up = || if once { made.get(&words).copied() } else { None };
+                hint::place(&mut views.hints, &views.views, |v| v.words, words, look_up)
+            } else if once {
+                views.made.get(&words).copied()
+            } else {
+                None
+            };
             let place = match found {
                 Some(place) => place,
                 None if once || !views.made.contains_key(&words) => {
@@ -3906,6 +3918,9 @@ impl HostHeap {
                     };
                     views.made.insert(words, place);
                     views.views.push(ListView { words, view, at, twin, kept, listed });
+                    if hinted {
+                        views.hints.note(words, place);
+                    }
                     #[cfg(feature = "diagnostics")]
                     if !_copied {
                         listed_made(words);
@@ -8079,6 +8094,9 @@ struct ListViews {
     /// The views made, in the order they were made (a view's place is half
     /// its first slot, [`ListView::at`]).
     views: Vec<ListView>,
+    /// Where the view of a record was last ([`hint`]): kept when the set is
+    /// emptied, as a hint is checked against the view it names.
+    hints: hint::Hints,
 }
 
 impl ListViews {
@@ -8153,6 +8171,7 @@ impl ListViews {
                 start,
                 made: Default::default(),
                 views: Vec::new(),
+                hints: hint::Hints::default(),
             })
         }
     }
@@ -8459,6 +8478,7 @@ pub(crate) fn listed_line(frames: f64) {
     if made + copied == 0.0 {
         return;
     }
+    hint::line(frames, copied);
     tracing::info!(
         "views of lists' tables per frame (VICTORY_LIST_VIEWS): {made:.0} made, {copied:.0} copied into tables; {switches:.0} \
          switches of a thread to another recording, {back:.0} back to one of its last four (VICTORY_LISTED_KEEP {}: kept for them); \
