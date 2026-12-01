@@ -2227,7 +2227,7 @@ thread_local! {
 fn entry_local(i: u32, generation: u32) -> Option<View> {
     let read = ENTRIES.try_with(|local| {
         let mut local = local.try_borrow_mut().ok()?;
-        Some(entries::read(&mut local, &ENTRY_GENERATIONS, i, generation, || entry_at(i, generation)))
+        Some(entries::read(&mut *local, &ENTRY_GENERATIONS, i, generation, || entry_at(i, generation)))
     });
     // (A thread that is ending has no copy any more.)
     let Ok(Some((view, how))) = read else {
