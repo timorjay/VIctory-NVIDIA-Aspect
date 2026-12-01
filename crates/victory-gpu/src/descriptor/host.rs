@@ -16,7 +16,9 @@ use crate::host::host;
 mod by_resource;
 pub(crate) mod cbv;
 pub(crate) mod copies;
+mod hint;
 mod keep;
+pub(crate) mod read_once;
 mod shared;
 mod stamped;
 
@@ -3863,14 +3865,17 @@ impl HostHeap {
     /// the view's place among the recording's (for [`listed_view`] and
     /// [`note_listed`]); `None` (the slot is not made): not a view kept so.
     /// With `hold` (the host list recording the draw, [`list_holds`]), that
-    /// list holds what the view shows, and the slot holds nothing.
+    /// list holds what the view shows, and the slot holds nothing. And the
+    /// view itself if `read` says, of what is known, that the caller reads
+    /// it ([`read_once`]: else `None`, and [`listed_view`] gives it).
     pub(crate) fn make_listed(
         &self,
         recording: u64,
         words: [u32; 3],
         index: u32,
         hold: Option<&crate::host::HostList>,
-    ) -> Option<(Listed, u32)> {
+        read: impl FnOnce(&Listed) -> bool,
+    ) -> Option<(Listed, u32, Option<View>)> {
         // (A constant buffer view, which is never kept so, known by its
         // words before the map: `VICTORY_LISTED_CONSTANTS`.)
         if self.sampler || (super::names_constant(words) && listed_constants()) {
@@ -3882,7 +3887,18 @@ impl HostHeap {
             let mut views = views.borrow_mut();
             let views = ListViews::of(&mut views, recording)?;
             let twins = self.twins.get(index as usize).is_some();
-            let found = if once { views.made.get(&words).copied() } else { None };
+            // (`VICTORY_LISTED_HINT`: where it was last, if the view there is
+            // of the record; the map only if not.)
+            let hinted = hint::on();
+            let found = if hinted {
+                let made = &views.made;
+                let look_up = || if once { made.get(&words).copied() } else { None };
+                hint::place(&mut views.hints, &views.views, |v| v.words, words, look_up)
+            } else if once {
+                views.made.get(&words).copied()
+            } else {
+                None
+            };
             let place = match found {
                 Some(place) => place,
                 None if once || !views.made.contains_key(&words) => {
@@ -3906,6 +3922,9 @@ impl HostHeap {
                     };
                     views.made.insert(words, place);
                     views.views.push(ListView { words, view, at, twin, kept, listed });
+                    if hinted {
+                        views.hints.note(words, place);
+                    }
                     #[cfg(feature = "diagnostics")]
                     if !_copied {
                         listed_made(words);
@@ -3950,7 +3969,8 @@ impl HostHeap {
                 }
                 None => self.keep_ref(index, made.kept.as_ref()),
             }
-            Some((made.listed, place))
+            let view = read(&made.listed).then(|| made.view.clone());
+            Some((made.listed, place, view))
         })
     }
 
@@ -8079,6 +8099,9 @@ struct ListViews {
     /// The views made, in the order they were made (a view's place is half
     /// its first slot, [`ListView::at`]).
     views: Vec<ListView>,
+    /// Where the view of a record was last ([`hint`]): kept when the set is
+    /// emptied, as a hint is checked against the view it names.
+    hints: hint::Hints,
 }
 
 impl ListViews {
@@ -8153,6 +8176,7 @@ impl ListViews {
                 start,
                 made: Default::default(),
                 views: Vec::new(),
+                hints: hint::Hints::default(),
             })
         }
     }
@@ -8459,6 +8483,7 @@ pub(crate) fn listed_line(frames: f64) {
     if made + copied == 0.0 {
         return;
     }
+    hint::line(frames, copied);
     tracing::info!(
         "views of lists' tables per frame (VICTORY_LIST_VIEWS): {made:.0} made, {copied:.0} copied into tables; {switches:.0} \
          switches of a thread to another recording, {back:.0} back to one of its last four (VICTORY_LISTED_KEEP {}: kept for them); \

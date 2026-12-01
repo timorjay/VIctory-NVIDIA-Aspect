@@ -4841,6 +4841,9 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
+            // (`VICTORY_LISTED_READ_ONCE`: the view a slot reads handed back
+            // by `make_listed`, not looked up again.)
+            let read_once = crate::descriptor::host::read_once::on();
             // (`VICTORY_KEEP_BY_LIST` holds as `VICTORY_LIST_HOLDS` does.)
             let hold = (crate::descriptor::host::list_holds() || crate::descriptor::host::keep_by_list()).then_some(list);
             if self.recording == 0 {
@@ -4860,16 +4863,34 @@ impl State {
                 // Decide this before the fast path, which otherwise skips
                 // the reinterpretation below entirely.
                 let shown = halved(self, slot, k * 8);
+                // (`read_once`: what the slot's entry reads it as, known
+                // before `make_listed` decides with it below.)
+                let entry = (read_once && list_views && shown.is_none())
+                    .then(|| entries().find(|u| u.table_offset_dwords / 8 == k).map(|u| u.kind));
+                // Whether the slot's view is read below (no entry known: not
+                // asked, and looked up as before if it is).
+                let reads = |known: &crate::descriptor::host::Listed| {
+                    let Some(entry) = entry else {
+                        return false;
+                    };
+                    let kind = entry.or_else(|| selected.binary_search(&k).ok().and(known.kind));
+                    // (Not a shader resource view up to date at the list's
+                    // epoch with the same depth target tested.)
+                    kind.is_some_and(|kind| {
+                        kind != ResourceType::Srv
+                            || known.ready.0 != list.epoch()
+                            || known.ready.1 != TESTED_DEPTH.get().0
+                    })
+                };
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && shown.is_none()
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some((mut listed, place)) = host.make_listed(recording, words, index, hold)
+                    && let Some((mut listed, place, read)) = host.make_listed(recording, words, index, hold, reads)
                 {
-                    let kind = entries()
-                        .find(|u| u.table_offset_dwords / 8 == k)
-                        .map(|u| u.kind)
+                    let kind = entry
+                        .unwrap_or_else(|| entries().find(|u| u.table_offset_dwords / 8 == k).map(|u| u.kind))
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
@@ -4878,7 +4899,9 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words, place) {
+                        } else if let Some(view) =
+                            read.or_else(|| crate::descriptor::host::listed_view(recording, words, place))
+                        {
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;

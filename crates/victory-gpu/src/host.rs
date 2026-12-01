@@ -1812,6 +1812,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<ByCopy<TwinUse>>,
+    /// A twin of `twins` may be marked writing ([`twins_idle`]).
+    twins_writing: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]); its
     /// allocator with when it was made, as `allocator`.
@@ -5179,6 +5181,7 @@ pub(crate) mod upcheck;
 mod uma;
 pub(crate) mod warm;
 pub(crate) mod warming;
+mod twins_idle;
 mod wc_back;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -5635,6 +5638,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                twins_writing: Default::default(),
                 prelude,
                 prelude_open: std::sync::atomic::AtomicBool::new(false),
                 pipelines,
@@ -8467,7 +8471,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twins_writing.store(true, Ordering::Relaxed);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -8603,7 +8610,11 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if twins_idle::on() && !self.twins_writing.load(Ordering::Relaxed) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        self.twins_writing.store(false, Ordering::Relaxed);
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
@@ -10380,73 +10391,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 }
 
 #[cfg(test)]
-mod written_spans_tests {
-    use super::{Touch, front_spans, split, written_spans};
-
-    #[test]
-    fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
-        use Touch::{Nothing, Part, Refresh, Title, Write};
-        let found = front_spans(
-            [
-                Refresh(1, 10, 20),
-                Refresh(1, 12, 25),
-                Refresh(2, 0, 5),
-                Nothing,
-                Write(1),
-                // (Around what the part's own shaders write.)
-                Refresh(1, 0, 100),
-                Write(3),
-                Refresh(3, 1, 2),
-                Title,
-                Refresh(4, 7, 9),
-                Part,
-                // The next part's bytes under the first one's writes.
-                Refresh(1, 30, 40),
-                Write(4),
-                Refresh(4, 0, 9),
-            ]
-            .into_iter(),
-        );
-        assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
-    }
-
-    #[test]
-    fn a_submission_is_cut_between_its_lists() {
-        // Lists c and e are in neither half's order: they go with the first.
-        let Ok([first, second]) = split(vec!['a', 'b', 'c', 'd', 'e'], vec![1, 3, 0], 1) else {
-            panic!("no list is named twice");
-        };
-        let run = |(lists, order): &(Vec<char>, Vec<usize>)| order.iter().map(|&i| lists[i]).collect::<String>();
-        assert_eq!((run(&first), run(&second)), ("b".into(), "da".into()));
-        assert_eq!(first.0.len() + second.0.len(), 5);
-        assert!(split(vec!['a', 'b'], vec![0, 1, 0], 2).is_err());
-        assert!(split(vec!['a', 'b'], vec![0, 1], 0).is_err());
-    }
-
-    #[test]
-    fn what_is_written_is_refreshed_ahead_up_to_its_write_and_to_title_writes() {
-        use Touch::{Nothing, Refresh, Title, Write};
-        let mut found = written_spans(
-            [
-                Refresh(1, 10, 20),
-                Refresh(2, 0, 5),
-                Nothing,
-                Refresh(1, 30, 40),
-                Write(1),
-                Refresh(1, 0, 100),
-                Write(3),
-                Refresh(3, 1, 2),
-                Refresh(4, 7, 9),
-                Write(4),
-                Title,
-                Write(2),
-            ]
-            .into_iter(),
-        );
-        found.sort_unstable();
-        assert_eq!(found, [(1, 10, 40), (4, 7, 9)]);
-    }
-}
+mod written_spans_tests;
 
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the

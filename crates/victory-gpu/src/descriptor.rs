@@ -113,11 +113,24 @@ impl Heap {
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
-        let at = handle.checked_sub(self.start)?;
-        let index = at / step;
-        (index < u64::from(self.desc.count)).then_some(index as u32)
+        index_at(self.start, self.desc.count, increment_shift(self.desc.kind)?, handle)
     }
+}
+
+/// The index of the descriptor at `handle` in a heap of `count` that starts
+/// at `start`, whose descriptors are `1 << shift` bytes apart, if it lies in
+/// it. Shifted, not divided: a draw asks this for every table entry it reads,
+/// several times (`crate::draw::State::tables`, `heap_of`), and the step,
+/// read from [`increment`] by the heap's kind, was a 64-bit division each
+/// time. Every step is a power of two, so the two are the same number.
+fn index_at(start: u64, count: u32, shift: u32, handle: u64) -> Option<u32> {
+    let index = handle.checked_sub(start)? >> shift;
+    (index < u64::from(count)).then_some(index as u32)
+}
+
+/// The power of two [`increment`] is for `kind`.
+fn increment_shift(kind: u32) -> Option<u32> {
+    increment(kind).map(u32::trailing_zeros)
 }
 
 const VIEWS_KIND: u32 = 0;
@@ -2601,6 +2614,34 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// A heap's descriptor index by shift is the index by division it was:
+    /// every kind's step is a power of two, and handles before the heap, past
+    /// its end and between two descriptors fall where they fell.
+    #[test]
+    fn an_index_by_shift_is_the_index_by_division() {
+        let by_division = |start: u64, count: u32, step: u64, handle: u64| {
+            let index = handle.checked_sub(start)? / step;
+            (index < u64::from(count)).then_some(index as u32)
+        };
+        for kind in 0..5 {
+            let Some(step) = increment(kind) else {
+                assert_eq!(increment_shift(kind), None);
+                continue;
+            };
+            assert!(step.is_power_of_two(), "kind {kind}: a step of {step}");
+            let shift = increment_shift(kind).unwrap();
+            assert_eq!(1 << shift, step);
+            let step = u64::from(step);
+            for (start, count) in [(0x1000_0000u64, 1000u32), (0x7ff0_0000_0040, 1_245_184), (0, 1), (64, 0)] {
+                let end = start + u64::from(count) * step;
+                let handles = [0, start.saturating_sub(1), start, start + 1, start + step - 1, start + step, start + 7 * step + 3, end.saturating_sub(1), end, end + 1, u64::MAX];
+                for handle in handles {
+                    assert_eq!(index_at(start, count, shift, handle), by_division(start, count, step, handle), "kind {kind} start {start:#x} handle {handle:#x}");
+                }
+            }
+        }
+    }
 
     /// A waiting texture's slot written again in a later frame is told
     /// (`VICTORY_WAITING_AGAIN`); written twice in one frame, or another
