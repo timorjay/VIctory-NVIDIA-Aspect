@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+// The card's reads of copies in the PC's memory, counted.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod bus;
 pub(crate) mod checks;
 mod memo;
 pub(crate) mod rebar;
@@ -140,6 +143,10 @@ pub(crate) struct Shadow {
     /// its refreshes are done by the card (`crate::host::merge`,
     /// `VICTORY_CARD_MERGE`).
     merge: Option<Box<crate::host::merge::Side>>,
+    /// Where the buffer shaders read lies, and the frames it was read in
+    /// ([`bus`]).
+    #[cfg(feature = "diagnostics")]
+    bus: bus::Seen,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -574,10 +581,12 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
-/// the switch off or without card copies.
+/// the switch off or without card copies. With [`window_room_kept_on`], and
+/// the room of windows not made yet ([`window_room_kept`]).
 pub(crate) fn card_room_kept() -> u64 {
+    let windows = window_room_kept();
     if !card_room_kept_on() || !cards() {
-        return 0;
+        return windows;
     }
     // Not more than such copies came to in any session, whatever they may
     // come to: on a card of 24 GB a quarter of its budget was kept for them,
@@ -586,6 +595,7 @@ pub(crate) fn card_room_kept() -> u64 {
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+        + windows
 }
 
 /// The copies in the card's memory. With each, its card side's mark of
@@ -930,6 +940,43 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
+/// Whether the texture queue keeps the room of windows on the card
+/// ([`window_card_most`]) that no window holds yet free for them, as it does
+/// for title buffers' copies ([`card_room_kept_on`]), and a window goes to
+/// the card up to 97 hundredths of the budget instead of eight tenths
+/// (`VICTORY_CARD_WINDOWS_KEEP=1`; off by default; read once, as the
+/// placement is: a window keeps the place it was made in).
+///
+/// Windows are made when first asked for and let go after idling (3,157 of
+/// them, 14.7 GB, in the first ten minutes of the player's session of 1 Dec),
+/// and in play the card's memory stays at its budget (10.86 GB of 10.99 that
+/// session; 10,804-10,841 MB of 11,028 at the title buffers' refusals): past
+/// the world's first frames a window finds no fifth of the budget free, so
+/// `VICTORY_CARD_WINDOWS_MB` alone can place only what the loading makes, and
+/// every window made after it is read over the bus. With this the
+/// textures leave the windows' room free all session, at the cost of that
+/// much less room for textures (`resource::room` and the texture sweep count
+/// it as used, as they count the buffers' copies' room).
+fn window_room_kept_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CARD_WINDOWS_KEEP").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the texture queue keeps the room of windows on the card free for them (VICTORY_CARD_WINDOWS_KEEP)");
+        }
+        on
+    })
+}
+
+/// The bytes [`window_room_kept_on`] keeps: what [`window_card_most`] leaves
+/// that windows on the card do not hold; 0 with the switch off.
+fn window_room_kept() -> u64 {
+    if !window_room_kept_on() || !cards() {
+        return 0;
+    }
+    window_card_most().saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+}
+
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
@@ -940,8 +987,10 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // (With [`window_room_kept_on`] the textures left this room free.)
+    let hundredths = if window_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * hundredths
     {
         return None;
     }
@@ -5366,6 +5415,8 @@ impl Shadow {
             place: None,
             stamp: Default::default(),
             merge: None,
+            #[cfg(feature = "diagnostics")]
+            bus: Default::default(),
         }
     }
 
