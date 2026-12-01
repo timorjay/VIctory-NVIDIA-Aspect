@@ -161,6 +161,8 @@ fn work() {
             }
         };
         let ok = {
+            #[cfg(test)]
+            let _held = super::lock(&tests::HOLD);
             let _mapping = crate::timeline::span("page mappings made aside");
             // (A batch that panicked is done all the same: everything that
             // stands behind it would wait for it for good.)
@@ -352,4 +354,80 @@ pub(super) fn until(asked: u64, why: Wait) -> bool {
     STATS[i].fetch_add(1, Ordering::Relaxed);
     STATS[i + 1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Held by the thread while it maps a batch: a test that holds it keeps
+    /// a batch on its way.
+    pub(super) static HOLD: Mutex<()> = Mutex::new(());
+
+    /// One test of the thread at a time: they share it and its hold.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    const P: u64 = 64 << 10;
+
+    /// Batches get numbers in turn, and a wait for the last of them returns
+    /// once it, and every one before it, is mapped.
+    #[test]
+    fn batches_are_numbered_in_turn_and_waited_for() {
+        let _one = one_at_a_time();
+        assert!(started());
+        let numbers: Vec<u64> = (0..3).map(|_| send(Vec::new())).collect();
+        assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1));
+        until(numbers[2], Wait::Queue);
+        assert!(mapped(numbers[0]) && mapped(numbers[2]));
+        assert!(!mapped(u64::MAX));
+        // Nothing on its way: nothing to wait for.
+        assert!(!until(numbers[2], Wait::Queue));
+    }
+
+    /// A mapping call of the title's own waits for a batch on its way over
+    /// or from its pages, and not for one elsewhere.
+    #[test]
+    fn a_title_mapping_call_waits_for_the_batches_over_its_pages() {
+        let _one = one_at_a_time();
+        assert!(started());
+        let held = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+        let number = send(vec![(10 * P, P, P)]);
+        assert!(pending().is_some_and(|asked| asked >= number));
+        // Elsewhere: at once.
+        assert!(!settled_over(&[(30 * P, 31 * P)]));
+        // From the pool page the batch maps: after it.
+        let pool = std::thread::spawn(|| settled_over(&[(P, 2 * P)]));
+        // Over the page the batch maps: after it.
+        let over = std::thread::spawn(|| settled_over(&[(10 * P + 1, 10 * P + 2)]));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!pool.is_finished() && !over.is_finished(), "a call over a batch's pages went ahead of it");
+        drop(held);
+        assert!(pool.join().unwrap() && over.join().unwrap());
+        assert!(mapped(number));
+    }
+
+    /// What a batch maps over and from, joined; and what meets it.
+    #[test]
+    fn a_batch_touches_the_pages_it_maps_over_and_from() {
+        let pages = touched(&[(10 * P, P, 2 * P), (12 * P, 3 * P, P), (20 * P, 0, P)]);
+        assert_eq!(pages, [(P, 4 * P), (10 * P, 13 * P), (20 * P, 21 * P)]);
+        assert!(overlaps(&pages, 3 * P, 4 * P));
+        assert!(overlaps(&pages, 12 * P + 1, 12 * P + 2));
+        assert!(overlaps(&pages, 0, 30 * P));
+        assert!(!overlaps(&pages, 4 * P, 10 * P));
+        assert!(!overlaps(&pages, 13 * P, 20 * P));
+        assert!(!overlaps(&pages, 21 * P, 22 * P));
+    }
+
+    /// A batch that maps over its own pool does not go aside.
+    #[test]
+    fn a_batch_over_its_own_pool_is_not_sent_aside() {
+        let pool = 0x10_0000_0000;
+        assert!(clear_of(&[(pool - P, pool, P), (pool + 4 * P, pool + P, 2 * P)], pool, 4 * P));
+        assert!(!clear_of(&[(pool + 3 * P, pool, P)], pool, 4 * P));
+        assert!(!clear_of(&[(pool - P, pool, 2 * P)], pool, 4 * P));
+    }
 }
