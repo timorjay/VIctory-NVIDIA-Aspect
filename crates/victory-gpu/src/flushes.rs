@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(lines(0x1010, 0x1090), (0x1000, 0x1080));
         assert_eq!(lines(0x1000, 0x1040), (0x1000, 0x1040));
         assert_eq!(lines(0x1000, 0x1000), (0x1000, 0x1040));
-        assert_eq!(lines(u64::MAX - 10, 5), (u64::MAX & !63, u64::MAX));
+        assert_eq!(lines(u64::MAX - 10, 5), (!63, u64::MAX));
     }
 
     #[test]

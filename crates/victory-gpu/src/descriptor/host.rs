@@ -8989,7 +8989,7 @@ impl SharedViews {
             let mut kept = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
             let had = kept.len();
-            let out = f(&mut *kept);
+            let out = f(&mut kept);
             let gone = kept.take_gone();
             #[cfg(feature = "diagnostics")]
             if kept.len() != had {
@@ -9101,23 +9101,20 @@ fn make_shared(
     // texture view, whose first level its stamp does not hold.)
     let stamp = stamp.filter(|stamp| !NOT_EXACT.get() && !(matches!(stamp, Stamp::Texture { .. }) && crate::resource::show_mapped()));
     if let Some(made) = &kept {
-        match stamp {
-            Some(stamp) => {
-                let twinned = twinned(view) && twin.is_some();
-                views.with(shard, |kept| {
-                    if let Some(place) = kept.store(words, stamp, (view.clone(), twinned, made.clone()), frame) {
-                        copy_one(views.slot(shard, place, 0), at);
-                        if twinned && let Some(twin) = twin {
-                            copy_one(views.slot(shard, place, 1), twin);
-                        }
+        if let Some(stamp) = stamp {
+            let twinned = twinned(view) && twin.is_some();
+            views.with(shard, |kept| {
+                if let Some(place) = kept.store(words, stamp, (view.clone(), twinned, made.clone()), frame) {
+                    copy_one(views.slot(shard, place, 0), at);
+                    if twinned && let Some(twin) = twin {
+                        copy_one(views.slot(shard, place, 1), twin);
                     }
-                });
-                SHARED_KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            None => {
-                #[cfg(feature = "diagnostics")]
-                SHARED[SHARED_UNKEPT].add(1);
-            }
+                }
+            });
+            SHARED_KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            SHARED[SHARED_UNKEPT].add(1);
         }
     }
     kept.map(|kept| (kept, false))

@@ -117,6 +117,7 @@ fn placed_order() -> bool {
     let picked = crate::ab::pick("VICTORY_PLACED_ORDER");
     #[cfg(not(feature = "diagnostics"))]
     let picked: Option<bool> = None;
+    #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unnecessary_literal_unwrap))]
     let asked = picked.unwrap_or_else(|| {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))

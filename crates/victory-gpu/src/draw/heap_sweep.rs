@@ -68,6 +68,7 @@ pub(super) fn index_heap_spans() -> bool {
 
 /// What a heap keeps of its buffer views' ranges from pass to pass
 /// (`HostHeap::buffer_ranges`), in the form [`index_heap_spans`] asks for.
+#[allow(clippy::large_enum_variant)] // one a heap, in place: no box to follow each pass
 pub(crate) enum HeapSweep<T> {
     /// Each slot's range ([`HeapRanges`]); the spans made from all of them
     /// at every pass.
@@ -100,7 +101,7 @@ impl<T> HeapSweep<T> {
         }
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
-        *self = match std::mem::replace(self, Self::new()) {
+        *self = match std::mem::take(self) {
             Self::Legacy(ranges) => {
                 let mut next = IndexedSweep::default();
                 for (slot, range) in ranges.parts.into_iter().flatten() {
