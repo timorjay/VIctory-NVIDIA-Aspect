@@ -8138,8 +8138,12 @@ impl HostList {
         let keep = room::deferred_keep();
         let pooled = keep == room::Keep::Anew && deferred_pool();
         let fresh = pooled.then(|| SPARE_DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).pop()).flatten();
+        // The placed constants' buffers for their pool (`VICTORY_PLACED_POOL`),
+        // given back below once this list holds them no more.
+        let placed_pooled;
         let old = {
             let mut deferred = self.deferred();
+            placed_pooled = deferred.placed.take_pooled();
             self.refreshed_gen.moved();
             match keep {
                 room::Keep::Anew => {
@@ -8159,6 +8163,10 @@ impl HostList {
                 spares.push(spare);
             }
         }
+        // (The old steps, kept objects and snapshot buffers let go above:
+        // what still holds one now is a descriptor slot, or a slot's old view
+        // retired behind the submissions running then.)
+        place::placed_back(placed_pooled);
         // Emptied, keeping room for [`RESET_ROOM`] entries: a list that once
         // named thousands of textures kept a table that size through every
         // later recording, and pooled host lists record any title list, so
