@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 pub mod census;
 pub mod opt;
 pub(super) mod paired;
+mod sub_loops;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

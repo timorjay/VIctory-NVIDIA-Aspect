@@ -303,6 +303,30 @@ pub mod lean {
 thread_local! {
     /// A test's choice for [`lean_exchanges`], for its thread only.
     pub(crate) static TEST_LEAN_EXCHANGES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`lds_atomic_sub_loop`], for its thread only.
+    pub(crate) static TEST_LDS_ATOMIC_SUB_LOOP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether an atomic addition on LDS of a value the program negated (`ds_add_u32` or
+/// `ds_add_rtn_u32` of `0 - x`, `x * -1` or `~x + 1`) is written as a compare-exchange loop
+/// with the same result, the old value returned as the atomic returned it
+/// (`bitcode/sub_loops.rs`). NVIDIA's compiler refuses the pipeline of a compute program with
+/// such an atomic as out of memory (E_OUTOFMEMORY, 0x8007000E), and its dispatches are then
+/// dropped for the whole run: weatherParticle `CS_BeginUpdate` (compute `7f61193d2c0e5f22`),
+/// whose `ds_add_rtn_u32` adds a negated count, in the player's session of 1 Dec on an RTX 5070.
+/// (`ds_sub_u32` is a loop already, `Lower::lds_sub`.) `VICTORY_LDS_ATOMIC_SUB_LOOP=1` turns it
+/// on; off by default. The loop is right on every card, so the switch is not tied to the
+/// adapter's vendor: a launcher on NVIDIA can set it (other cards take the atomic). Read
+/// once: part of the translation, so the shader cache keys on it (`victory-gpu`'s does).
+/// Counted in [`switch_counts`] as [`SUB_LOOPS`]. From readmet3xt-lab/foxhound 10d0d7c
+/// (trustno1-coder/VIctory-NVIDIA #1939, Marvisak/VIctory #3619 by notquiteog).
+pub fn lds_atomic_sub_loop() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_ATOMIC_SUB_LOOP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_ATOMIC_SUB_LOOP").is_some_and(|v| v != "0"))
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the depth and stencil
@@ -480,7 +504,8 @@ pub fn early_depth_counts() -> [u64; 5] {
 /// ([`wave64_paired`]), a meeting before an LDS atomic in a loop made a fence alone
 /// (`VICTORY_LDS_LOOP_ATOMICS`, `LdsOrder::looped` in `lower.rs`), a meeting of an exchange
 /// between host waves left out, an exchange of the halves' answers taken from an earlier one
-/// ([`lean_exchanges`]).
+/// ([`lean_exchanges`]), an atomic addition on LDS of a negated value made a compare-exchange
+/// loop ([`lds_atomic_sub_loop`]).
 pub(crate) const SHAPED: usize = 0;
 pub(crate) const DISJOINT: usize = 1;
 pub(crate) const UNORDERED: usize = 2;
@@ -488,19 +513,21 @@ pub(crate) const PAIRED: usize = 3;
 pub(crate) const LOOPED: usize = 4;
 pub(crate) const LEAN: usize = 5;
 pub(crate) const ANSWERED: usize = 6;
+pub(crate) const SUB_LOOPS: usize = 7;
 
-static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 pub(crate) fn switch_counted(what: usize) {
     SWITCH_COUNTS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the translation's card-side switches did since the start, by [`SHAPED`],
-/// [`DISJOINT`], [`UNORDERED`], [`PAIRED`], [`LOOPED`], [`LEAN`] and [`ANSWERED`]: the one way
+/// [`DISJOINT`], [`UNORDERED`], [`PAIRED`], [`LOOPED`], [`LEAN`], [`ANSWERED`] and
+/// [`SUB_LOOPS`]: the one way
 /// a run can show that they acted, as the card's time alone cannot. Translations served from
 /// the shader cache are not counted, and a program emitted in several forms before one is kept
 /// counts in each.
-pub fn switch_counts() -> [u64; 7] {
+pub fn switch_counts() -> [u64; 8] {
     SWITCH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 

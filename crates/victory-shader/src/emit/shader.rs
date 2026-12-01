@@ -670,6 +670,16 @@ impl Shader {
                 }
             }
         }
+        // Atomic additions on LDS of a negated value as compare-exchange loops
+        // (`VICTORY_LDS_ATOMIC_SUB_LOOP`): after the clean-up, so the operand
+        // is looked at as it is written (constants folded, copies gone), and
+        // with no feature coming or going (foxhound 10d0d7c, after
+        // Marvisak/VIctory#3619).
+        if super::lds_atomic_sub_loop() {
+            for _ in 0..self.m.atomic_subtracts() {
+                super::switch_counted(super::SUB_LOOPS);
+            }
+        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a). An amplification program
