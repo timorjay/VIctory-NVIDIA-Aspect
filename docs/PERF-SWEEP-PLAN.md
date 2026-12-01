@@ -481,10 +481,15 @@ one; one checkpoint launch A/B at the end of the speed items instead of every fi
 | 5 | A4 (counter `b7d9024`, read from chain 24): `PLACED_CACHE`'s miss count here, then `PLACED_SHARDS` (another fork) if it misses often: 55 % of the list threads' contended waits were on that map there | 0.5-2 | done, not ported: 7,400 lookups a frame answered by the thread's cache, 160 through the map's lock |
 | 6 | D1: table constant buffers read through the raw twin, shown on the host copy: no fill, scratch copy or view (shader cache key: cold and warm runs, picture). Weighed against row 1 of the old order: fewer fresh tables did not move the frame. The worker found it built already as `CBV_IN_PLACE` (shader side `emit/cbv_raw.rs`) and `DIRECT_CONSTANTS`, both measured without gain; the raw twins need a 2^22-view heap, which NVIDIA does not give. What is left is the tables past the host heap's end (D5-like) | covered (not built) |
 | 7 | M2: the title's writes to cached non-coherent memory found by its own cache flushes instead of guards (faults 7.2 ms, protection changes 6.8, guard spins about 8 ms of CPU a frame): count faults by memory class, scan for the flush loops, a verify mode, then measure. Counters (`1d57f73`): guards 804 faults and 10.9 ms a frame in the handler, 6.2 ms of it in cached non-coherent memory, 2.7 in CPU-only memory (why guarded: to find), 2.0 GPU read-only; the title's code has 8 clwb sites, all one-line loops, run natively here. Next: the 8 loops patched to report their ranges, a verify mode against the guards (worker) | counted; worker |
+| 7a | Small upload and shared buffers placed in 64 MiB blocks made once (12.4 #3: VIctory-lap 9e11324, another fork `pool/small.rs`): `HostList::upload` makes a committed, residency-waited buffer per upload on the recording and submitting threads. First the memory line's made counts over a minute | Another fork -1.5 +- 1.1, lap -1.08 +- 1.37 | worker |
+| 7b | The driver's background shader work off while the world draws, on in menus and loading (12.4 #1: another fork, `D3D12_BACKGROUND=world`; upstream PR #4727 always off). Warm runs here show those threads nearly idle, so the gain is the 9-15 minutes after a translation change, and stability (device losses with it on, upstream); also keeps translation A/Bs fair | 24.9 -> 26.1 fps there, fresh translations | worker (small ports) |
+| 7c | Small ports (12.4 #6-8): wide textures detiled a band of block columns at a time (upstream PR #4545, 1.1-2.4x faster detile); a guarded texture's blind hash at most once a frame (foxhound 3ec2d19); placed-constant buffers held at reset go back to the pool (upstream PR #4319) | small each | worker (small ports) |
+| 7d | The same constant bytes filled once per list, slots re-pointed on the card (12.4 #2: another fork): the half `CBV_ONCE` lacked (+4.70 ms with the shared fill on the CPU). On the submitting thread, which has slack now | Another fork -0.39 frame, -0.99 submitting | worker |
+| 7e | Written-to textures refreshed by rows of layout blocks (12.4 #4: upstream PR #4808, `TEXTURE_ROWS`); measure the texture pass first | no figures | to do |
 | 8 | M4 (fence signals set early where no writeback was asked), M5 (large GPU writes to cached non-coherent memory left on the card). Counters (`7090eec`): 26 plain fence signals a frame, 21 behind bytes written back, 0.28 ms each from the landing's start; bottom-of-pipe writes carry flush 0x0 or 0x800, undecoded: M4 to the end (no safe rule). Cached non-coherent copy-back 0.14 MB and 0.08 ms a frame: M5 closed | M4 at the end; M5 closed |
 | 9 | Hitches: the pipeline book in play, then `victory warm`; the 10 s pipeline wait. `-Warm` on the play cache found no book (the 30 Nov session ran with `PIPELINE_BOOK=0`): the session runs with the book on, `-Warm` after it | stutter, not fps | in the session |
 | 10 | Wall items: the heap mirror's `SyncedHeaps` wait (4.8 %), `safe_copy`. The profile of 1 Dec 13:15 (launcher with the winners, `TAKE_BLOCKS`, `JOIN_HELD`): the submitting thread now waits 31 % of its samples (`release_held` 60 -> 27 %), so its work no longer sets the frame; moved behind the recording threads' items | up to 0.5 now | at the end |
-| 11 | D4: content-keyed tables (#10), if D1 or D2 paid | unknown | after 3, 6 |
+| 11 | D4: content-keyed tables (#10), if D1 or D2 paid: neither did (D1 covered, D2 worse) | unknown | at the end |
 | 12 | T4: helpers on a list of processors (one in-run, beside another batch) | 0.3-1 | to do |
 | 13 | VRAM (`ROOM_REAL`/`ROOM_BY_BLOCKS` in a heavy scene, `SMALL_WHEN_FULL`, XMem one view per page, merge stripes) and memory (placed-texture records 2-5 MB/min; write-combined buffers barely used) | memory | to do |
 | 14 | A5: texture queue by due frame, blocks made outside the pool's lock, heap-pass spans, landing limit once a batch | unknown | at the end |
@@ -492,9 +497,10 @@ one; one checkpoint launch A/B at the end of the speed items instead of every fi
 | 16 | The submitting thread's helper join (`refresh_front`'s `wide_each`: 2.3 ms a frame of waiting, of which about 5-27 % reaches the frame; `ONE_JOIN` +1.09 ms) | up to 0.5 | at the end |
 | 17 | M6: whole 64-byte lines merged for cached non-coherent memory only | 0.1-0.3 | at the end |
 | 18 | `DRAW_MAP` (victory-rx580, 12.1 #5): one frame's draws written out; built earlier if an item needs it | diagnostic | at the end |
+| 18b | From 12.4, not ranked there: draws that wait for a landing instead of being dropped for want of slots (naixue2233); LRU bounds on loose title-memory copies (Marvisak ab99a148, a device removal after 542 windows in a second of streaming); upstream's hardware ray tracing (PR #4693, a picture gain with rays on, not fps) | - | at the end |
 | 19 | PGO; the rewrite-branch candidates | unknown | at the end |
 | 20 | Bindless beyond constant buffers (D5) | - | parked |
-| 21 | **The player's session** (one hour, prepared build and settings; `VICTORY_AB=keys` flips three A/B switches in place): indoor reflections (`AMBIENT_REFLECT` vs `REFLECT_MOST`); blinkers with `WAITING_AGAIN`, `LAZY_TEXTURES=0`; hair edges with `EARLY_DEPTH`; the phone call's voice and audio by ear; `AMBIENT_ALPHA=4` indoors; the overlay at 50 %; the black-glass fix in play; flicker with `AMBIENT_TYPICAL_BOUND`; part 5 P3's foliage and ghosting with and without `-RayTracing`; `PAIRED_FOR` ghosting; bodies near people with `FILL_TITLE=1`; whatever rows 3-13 changed in the picture; the PlayStation prompts' checks 2-9 if #22 is built | - | after the speed items |
+| 21 | **The player's session** (one hour, prepared build and settings; `VICTORY_AB=keys` flips three A/B switches in place): indoor reflections (`AMBIENT_REFLECT` vs `REFLECT_MOST`); blinkers with `WAITING_AGAIN`, `LAZY_TEXTURES=0`; hair edges with `EARLY_DEPTH`; the phone call's voice and audio by ear; `AMBIENT_ALPHA=4` indoors; the overlay at 50 %; the black-glass fix in play; flicker with `AMBIENT_TYPICAL_BOUND`; part 5 P3's foliage and ghosting with and without `-RayTracing`; `PAIRED_FOR` ghosting; bodies near people with `FILL_TITLE=1`; whatever rows 3-13 changed in the picture; far vehicles and boats turning flat lime green (with `WC_NO_BACK`, seen in cxchhh; if seen, Biskwit's narrower `WC_ON_CARD`, 12.4 #5, keeps most of its gain); the PlayStation prompts' checks 2-9 if #22 is built | - | after the speed items |
 | 22 | PlayStation button prompts (12.2) | - | to do (not speed) |
 | 23 | Docs (CHANGES, settings, cpu-switches) | - | with each batch |
 | 24 | System settings: VBS, HAGS, SMT, PCIe x8 | - | after the code list |
@@ -534,6 +540,19 @@ PR #4635's even present pace (smoothness, not mean fps; conflicts with `SEND_THR
 RwLock (beside A4), Hydra's scoped global barriers (once the card is the wall), VIctory-lap's root-argument cache,
 VIctory-xmem PR #47 (face confetti, if seen). Set aside as the doc says (already here, measured, or not this tree's
 code).
+
+
+### 12.4 The second repo watch of 1 Dec (doc "VINA repo watch: 1 Dec, 00:04-12:04 Athens")
+
+182 of 183 watched repos read for the six hours after the 06:04 watch, checked against `4cf578d`. Eight items, none a
+picture cost; their figures are the sources' own. Taken into the order above: #3 upload pool (row 7a), #1 background
+shader work (7b), #6-8 small ports (7c), #2 constants once on the card (7d), #4 texture rows (7e), #5 `WC_ON_CARD` as a
+session check (row 21), the three unranked leads (18b). Ranked here by the recording threads first: the profile of
+1 Dec 13:15 has the submitting thread waiting 31 % of its samples. Set aside as the doc did (already here, measured, or
+no figures): `SYNC_THREADS`, NVIDIA min/max forms, `LEGACY_PLAIN`, the sampler-place precompile, another fork's micro PRs,
+upstream's memory-guard and 32 GB-host PRs, DLSS presets, early depth, `FILL_TITLE_FILLS`, MiniVI, native DXR forks,
+naixue2233's other ports, mimalloc/LTO. Watch-list candidates (101Leafy/victory-leafy, Steenax6/VIctory-NVID,
+Jineggegg/VIctory, x86/VIctory-NVIDIA's memory-class branch for M2/M5, and others) are the watch's own business.
 
 ## 5. Log
 
