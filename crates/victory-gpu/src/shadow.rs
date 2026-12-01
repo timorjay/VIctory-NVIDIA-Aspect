@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+// The card's reads of copies in the PC's memory, counted.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod bus;
 pub(crate) mod checks;
 mod memo;
 pub(crate) mod rebar;
@@ -140,6 +143,10 @@ pub(crate) struct Shadow {
     /// its refreshes are done by the card (`crate::host::merge`,
     /// `VICTORY_CARD_MERGE`).
     merge: Option<Box<crate::host::merge::Side>>,
+    /// Where the buffer shaders read lies, and the frames it was read in
+    /// ([`bus`]).
+    #[cfg(feature = "diagnostics")]
+    bus: bus::Seen,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -5366,6 +5373,8 @@ impl Shadow {
             place: None,
             stamp: Default::default(),
             merge: None,
+            #[cfg(feature = "diagnostics")]
+            bus: Default::default(),
         }
     }
 

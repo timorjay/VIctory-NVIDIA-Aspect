@@ -9632,6 +9632,7 @@ impl HostList {
                     {
                         refreshes += 1;
                         refreshed += *len as u64;
+                        crate::shadow::bus::refreshed(shadow, *len);
                     }
                     batch.add(shadow, *address, *len);
                     continue;
