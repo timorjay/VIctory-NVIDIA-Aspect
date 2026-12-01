@@ -201,6 +201,200 @@ static SNAPSHOT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::a
 /// many bytes (one constant buffer of the most a view shows).
 const SNAPSHOT_BUFFER: u64 = 64 << 10;
 
+/// Whether the [`SNAPSHOT_BUFFER`]-sized buffers [`HostList::place_constant`]
+/// reads constants into come from a pool of spares and go back to it once
+/// their list was reset (`VICTORY_PLACED_POOL=1`; off by default; also by
+/// `VICTORY_AB`: buffers taken while it is on go back, whatever it is then).
+///
+/// Before: each recording that read such constants made a buffer of its own
+/// on the card (`Host::uav_buffer`: made not resident, then made resident and
+/// waited for, on the title's recording thread) and let go of it at its
+/// reset. Now one nothing else holds at the reset (the list's submissions
+/// have all run) is a spare at once ([`placed_back`]). One a descriptor slot
+/// still shows then (`HostHeap::keep_ref` after `constant_at`, or the slot's
+/// old view retired behind the submissions running when it was written
+/// again) is parked, and asked about again at later resets ([`placed_later`]):
+/// a spare once nothing holds it, let go as before if still held after
+/// [`WAIT_MS`]. So no buffer goes to another list while a slot may show it or
+/// a submission may read it through one. A spare is in the common state: a
+/// buffer decays to it when the submission that used it finishes, and its
+/// first copy in the next list (at offset 0) promotes it as a new one's does.
+/// Not with `VICTORY_SLOT_HOLDS=0` (slots then hold nothing to ask about).
+///
+/// Acts only where the constants are read at a copy's place at all
+/// (`VICTORY_PLACED_SNAPSHOT`, `VICTORY_PLACED_SHARED`, both off by default).
+/// Counted on the snapshot line (diagnostics): taken from the pool, made,
+/// back at the reset, back later, let go.
+///
+/// Source: trustno1-coder/VIctory-NVIDIA PR #4319 by Lyrnc (b692d926a, the
+/// placed constants' buffers from the card's scratch pool; 5cdf70517, the
+/// ones a slot held at the reset parked until nothing does, `place::Waiting`):
+/// on an RTX 5080 there every such buffer was still held at its list's reset,
+/// 20,185-22,153 a run let go instead of reused. That tree's card scratch pool
+/// (`uav_pool`) is not here; this pool is the placed constants' own.
+pub(super) fn pooled() -> bool {
+    static HOLDS: OnceLock<bool> = OnceLock::new();
+    crate::asked!("VICTORY_PLACED_POOL")
+        && *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"))
+}
+
+/// Spare buffers of [`SNAPSHOT_BUFFER`] bytes ([`pooled`]): in the common
+/// state, named by nothing.
+static SPARE_SNAPSHOTS: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+/// The most spares kept (4 MiB of the card's memory); more are let go.
+const SPARE_MOST: usize = 64;
+
+/// How long a parked buffer may stay held before it is let go as before: a
+/// slot that shows it so long is not one a draw writes again each frame.
+const WAIT_MS: u64 = 10_000;
+
+/// The most buffers parked at once; the oldest go past it.
+const WAIT_MOST: usize = 4096;
+
+/// How many parked buffers one look asks about ([`placed_later`]).
+const WAIT_SCAN: usize = 64;
+
+/// Diagnostics, since the last snapshot line ([`pooled`]): buffers taken
+/// from the pool, made because it had none, back to it at their list's
+/// reset, back later once nothing held them, let go (held past [`WAIT_MS`],
+/// parked past [`WAIT_MOST`], or the pool full), and the milliseconds those
+/// back later were parked.
+#[cfg(feature = "diagnostics")]
+static POOL_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+fn pool_counted(at: usize, n: u64) {
+    if n > 0 {
+        POOL_STATS[at].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Things something else still held when they were given back, each with
+/// when it was parked (ms), the oldest first.
+pub(super) struct Waiting<T> {
+    items: std::collections::VecDeque<(T, u64)>,
+}
+
+impl<T> Waiting<T> {
+    pub(super) const fn new() -> Self {
+        Waiting { items: std::collections::VecDeque::new() }
+    }
+
+    /// Parks `things` at `now`; those past `most` come back, the oldest
+    /// first, to be let go.
+    pub(super) fn park(&mut self, things: Vec<T>, now: u64, most: usize) -> Vec<T> {
+        self.items.extend(things.into_iter().map(|t| (t, now)));
+        let past = self.items.len().saturating_sub(most);
+        self.items.drain(..past).map(|(t, _)| t).collect()
+    }
+
+    /// Asks about at most `scan` of them, the oldest first: those `held` no
+    /// more come out first (with the milliseconds they were parked, summed);
+    /// those held for `wait` ms or more come out second, to be let go; the
+    /// others go to the back.
+    pub(super) fn look(&mut self, now: u64, scan: usize, wait: u64, held: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>, u64) {
+        let (mut free, mut gone, mut waited) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..scan.min(self.items.len()) {
+            let Some((t, at)) = self.items.pop_front() else { break };
+            if !held(&t) {
+                waited += now.saturating_sub(at);
+                free.push(t);
+            } else if now.saturating_sub(at) >= wait {
+                gone.push(t);
+            } else {
+                self.items.push_back((t, at));
+            }
+        }
+        (free, gone, waited)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Buffers of placed constants something still held at their list's reset.
+static PLACED_WAITING: Mutex<Waiting<ID3D12Resource>> = Mutex::new(Waiting::new());
+
+/// A spare from the pool ([`pooled`]), if it has one.
+fn spare_snapshot() -> Option<ID3D12Resource> {
+    SPARE_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).pop()
+}
+
+/// `free` (named by nothing, in the common state) to the pool; what does not
+/// fit is let go. Returns how many were let go.
+fn to_spares(mut free: Vec<ID3D12Resource>) -> usize {
+    if free.is_empty() {
+        return 0;
+    }
+    let gone = {
+        let mut spares = SPARE_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let room = SPARE_MOST.saturating_sub(spares.len());
+        let gone = free.split_off(room.min(free.len()));
+        spares.append(&mut free);
+        gone
+    };
+    let n = gone.len();
+    // Let go outside the lock, behind the submissions running now.
+    gone.into_iter().for_each(retire_resource);
+    n
+}
+
+/// The buffers of placed constants of a list that was reset ([`pooled`];
+/// every submission of the list has run, and the list holds none of them any
+/// more): to the pool if nothing else holds them, else parked until nothing
+/// does. The parked ones are asked about here too ([`placed_later`]).
+pub(super) fn placed_back(done: Vec<ID3D12Resource>) {
+    if !done.is_empty() {
+        let (free, held): (Vec<_>, Vec<_>) = done.into_iter().partition(|b| references(b) == 1);
+        let _back = free.len() as u64;
+        let _full = to_spares(free) as u64;
+        #[cfg(feature = "diagnostics")]
+        {
+            pool_counted(2, _back - _full);
+            pool_counted(4, _full);
+        }
+        if !held.is_empty() {
+            let gone = PLACED_WAITING.lock().unwrap_or_else(|e| e.into_inner()).park(held, now_ms(), WAIT_MOST);
+            #[cfg(feature = "diagnostics")]
+            pool_counted(4, gone.len() as u64);
+            // Let go outside the lock.
+            drop(gone);
+        }
+    }
+    placed_later();
+}
+
+/// Parked buffers of placed constants ([`placed_back`]) that nothing else
+/// holds any more go to the pool (a slot's old view is let go once the
+/// submissions running when the slot was written again have finished, so
+/// nothing reads it through one now); those held past [`WAIT_MS`] are let
+/// go; at most [`WAIT_SCAN`] are asked about. Never waits for the lock.
+fn placed_later() {
+    let (free, gone, _waited) = {
+        let Ok(mut waiting) = PLACED_WAITING.try_lock() else { return };
+        if waiting.is_empty() {
+            return;
+        }
+        waiting.look(now_ms(), WAIT_SCAN, WAIT_MS, |b| references(b) > 1)
+    };
+    let _later = free.len() as u64;
+    let _full = to_spares(free) as u64;
+    #[cfg(feature = "diagnostics")]
+    {
+        pool_counted(3, _later - _full);
+        pool_counted(4, _full + gone.len() as u64);
+        pool_counted(5, _waited);
+    }
+    drop(gone);
+}
+
 /// What a recording keeps for [`HostList::place_constant`]; emptied with the
 /// list's other steps.
 #[derive(Default)]
@@ -219,18 +413,29 @@ pub(super) struct Snapshots {
     /// list's copy (`[src, end)`, the buffer and its address), read again by
     /// later draws while nothing of this list may have written them since.
     shared_made: Vec<(usize, usize, ID3D12Resource, u64)>,
+    /// With [`pooled`]: the buffers this recording took or made, for the
+    /// pool once the list is reset ([`Snapshots::take_pooled`], [`placed_back`]).
+    pooled: Vec<ID3D12Resource>,
 }
 
 impl Snapshots {
     /// Emptied as a new one is, its list keeping the room `room` says
     /// (`VICTORY_DEFERRED_ROOM`, [`super::room`]).
     pub(super) fn emptied(&mut self, room: &mut super::room::Emptier) {
-        let Snapshots { written, buffer, given_back, ran, shared_made } = self;
+        let Snapshots { written, buffer, given_back, ran, shared_made, pooled } = self;
         room.empty(written);
         given_back.clear();
         shared_made.clear();
+        // (Taken at the reset before this: [`Snapshots::take_pooled`].)
+        pooled.clear();
         *buffer = None;
         *ran = false;
+    }
+
+    /// At the list's reset, before the rest is let go: the buffers for the
+    /// pool ([`pooled`], [`placed_back`] once the list holds them no more).
+    pub(super) fn take_pooled(&mut self) -> Vec<ID3D12Resource> {
+        std::mem::take(&mut self.pooled)
     }
 
     /// A buffer copy done on the CPU at submission writes title memory
@@ -293,6 +498,16 @@ fn last_cover<T>(written: &[(usize, usize, T)], from: usize, to: usize) -> Optio
 /// [`SNAPSHOT_STATS`] on a line of its own, at the frame line.
 #[cfg(feature = "diagnostics")]
 pub(super) fn snapshot_line(frames: f64) {
+    let [taken, made, back, later, gone, waited] = std::array::from_fn(|i| POOL_STATS[i].swap(0, Ordering::Relaxed));
+    if taken + made + back + later + gone > 0 {
+        tracing::info!(
+            "placed constants' buffers since the last line (VICTORY_PLACED_POOL is {}): {taken} reused from the pool, {made} made \
+             (none spare); back to it {back} at their list's reset, {later} later once no slot showed them ({:.0} ms parked on \
+             average); {gone} let go (held too long, too many parked, or the pool full)",
+            if pooled() { "on" } else { "off" },
+            waited as f64 / later.max(1) as f64,
+        );
+    }
     let [n, bytes, other, again] = std::array::from_fn(|i| SNAPSHOT_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if n == 0.0 && again == 0.0 {
         return;
@@ -928,10 +1143,31 @@ impl HostList {
             Some(ready) => ready,
             None => {
                 let cap = room.max(SNAPSHOT_BUFFER);
-                let buffer = host.uav_buffer(cap)?;
-                name(&buffer, || "constants read at a copy's place".into());
+                // A spare of the pool's size ([`pooled`]), else a new one.
+                let pool = cap == SNAPSHOT_BUFFER && pooled();
+                let buffer = match pool.then(spare_snapshot).flatten() {
+                    Some(spare) => {
+                        #[cfg(feature = "diagnostics")]
+                        pool_counted(0, 1);
+                        spare
+                    }
+                    None => {
+                        let buffer = host.uav_buffer(cap)?;
+                        name(&buffer, || "constants read at a copy's place".into());
+                        #[cfg(feature = "diagnostics")]
+                        if pool {
+                            pool_counted(1, 1);
+                        }
+                        buffer
+                    }
+                };
                 self.keep(&buffer);
-                self.deferred().placed.buffer = Some((buffer.clone(), cap, room));
+                let mut deferred = self.deferred();
+                if pool {
+                    deferred.placed.pooled.push(buffer.clone());
+                }
+                deferred.placed.buffer = Some((buffer.clone(), cap, room));
+                drop(deferred);
                 (buffer, 0)
             }
         };
@@ -993,6 +1229,41 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    /// [`super::pooled`]: parked things come out once nothing holds them, the
+    /// oldest first; one held past the wait comes out to be let go; the others
+    /// go to the back, so each look asks about others. (trustno1-coder/VIctory-NVIDIA
+    /// PR #4319, 5cdf70517.)
+    #[test]
+    fn parked_things_come_back_once_nothing_holds_them() {
+        use super::Waiting;
+        let mut waiting: Waiting<u32> = Waiting::new();
+        assert!(waiting.park(vec![1, 2, 3], 0, 8).is_empty());
+        // Held: 1 and 3. Two asked about: 2 comes out, 1 goes to the back.
+        let (free, gone, waited) = waiting.look(100, 2, 10_000, |t| *t != 2);
+        assert_eq!((free, gone, waited), (vec![2], vec![], 100));
+        assert_eq!(waiting.len(), 2);
+        // The next look starts at 3, then 1; nothing let go yet.
+        let (free, gone, _) = waiting.look(200, 1, 10_000, |_| true);
+        assert!(free.is_empty() && gone.is_empty());
+        // 3 is let go: nothing holds it now; 1 is still held, past the wait: let go.
+        let (free, gone, waited) = waiting.look(10_000, 8, 10_000, |t| *t == 1);
+        assert_eq!((free, gone, waited), (vec![3], vec![1], 10_000));
+        assert_eq!(waiting.len(), 0);
+        assert!(waiting.is_empty());
+    }
+
+    /// No more than the most are parked: the oldest go first.
+    #[test]
+    fn parking_past_the_most_lets_the_oldest_go() {
+        use super::Waiting;
+        let mut waiting: Waiting<u32> = Waiting::new();
+        assert!(waiting.park(vec![1, 2], 0, 3).is_empty());
+        assert_eq!(waiting.park(vec![3, 4, 5], 1, 3), vec![1, 2]);
+        assert_eq!(waiting.len(), 3);
+        let (free, _, waited) = waiting.look(2, 8, 10_000, |_| false);
+        assert_eq!((free, waited), (vec![3, 4, 5], 3));
+    }
+
     /// Copies of other lists count only where the last one that meets the
     /// constants wrote all of them, in this frame or the one before
     /// ([`super::shared`]).

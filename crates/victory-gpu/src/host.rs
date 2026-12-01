@@ -1255,9 +1255,10 @@ fn create() -> windows::core::Result<Host> {
         // for minutes after pipelines were made or loaded) is switched off.
         // An experiment: while those threads ran, the same shot took
         // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
-        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
-        // whether the card is slower with the shaders it then keeps is not
-        // known.
+        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default; on
+        // an RTX 3080 (another fork) the card's work a frame was the same
+        // with the shaders it then keeps. `world` switches the work off only
+        // while the world is drawn ([`crate::driver_background`]).
         if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
@@ -1269,6 +1270,9 @@ fn create() -> windows::core::Result<Host> {
             );
             tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
         }
+        // The driver's background work while the title runs: off in the world
+        // with `world`, or as `VICTORY_AB` turns it ([`crate::driver_background`]).
+        crate::driver_background::start();
         // Which features the switches and the research list depend on are there.
         crate::census::log(&device);
         // The process heap's free pages given back now and then, if asked.
@@ -8138,8 +8142,12 @@ impl HostList {
         let keep = room::deferred_keep();
         let pooled = keep == room::Keep::Anew && deferred_pool();
         let fresh = pooled.then(|| SPARE_DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).pop()).flatten();
+        // The placed constants' buffers for their pool (`VICTORY_PLACED_POOL`),
+        // given back below once this list holds them no more.
+        let placed_pooled;
         let old = {
             let mut deferred = self.deferred();
+            placed_pooled = deferred.placed.take_pooled();
             self.refreshed_gen.moved();
             match keep {
                 room::Keep::Anew => {
@@ -8159,6 +8167,10 @@ impl HostList {
                 spares.push(spare);
             }
         }
+        // (The old steps, kept objects and snapshot buffers let go above:
+        // what still holds one now is a descriptor slot, or a slot's old view
+        // retired behind the submissions running then.)
+        place::placed_back(placed_pooled);
         // Emptied, keeping room for [`RESET_ROOM`] entries: a list that once
         // named thousands of textures kept a table that size through every
         // later recording, and pooled host lists record any title list, so

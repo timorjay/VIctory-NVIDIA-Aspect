@@ -193,6 +193,9 @@ struct Last {
     /// its once-a-frame hash while it is hot and cooled; 0: none.
     still_since: u64,
     cool_hashed: u64,
+    /// [`blind_once`]: the frame (+1) of its last blind hash that found no
+    /// change; 0: none (and again when one finds a change).
+    blind_still: u64,
     /// [`skip_hash`]: its hashes in a row that found a change, the checks
     /// that detiled without a hash since the last hash, and whether the
     /// staging buffer holds bytes detiled after `hash` was taken.
@@ -292,6 +295,37 @@ fn cool() -> bool {
     crate::asked!("VICTORY_TEXTURE_COOL")
 }
 
+/// Whether a guarded texture the guard saw no write to is blind-hashed at
+/// most once a frame while that hash finds no change
+/// (`VICTORY_TEXTURE_BLIND_ONCE=1`; off by default; also by `VICTORY_AB`):
+/// once a blind hash (hot, or on its turn) found it as it was, its later
+/// checks that frame pass over it, unless the guard sees a write or a look
+/// behind found a change ([`behind`]). A change found clears the mark, so a
+/// texture that is changing is still hashed at every check.
+///
+/// A hot texture used in several submissions a frame (some 28) was hashed
+/// at each. Here the turns are once a frame already ([`turn_once`], on), and
+/// a hot texture is once a frame after [`cool_frames`] still frames with
+/// [`cool`] (off); this takes the hot ones from their first still hash, and
+/// keeps hashing them at every check while they change. A change made after
+/// the frame's still hash is seen at the next frame's first check: at most a
+/// frame late. Counted on the frame line (diagnostics). To check in the
+/// title with `VICTORY_AB` cycling it: the boot logo and intro videos, a
+/// loading animation.
+///
+/// Source: readmet3xt-lab/foxhound 3ec2d19 by leixner (`blind_frame`,
+/// `should_blind_hash`).
+fn blind_once() -> bool {
+    crate::asked!("VICTORY_TEXTURE_BLIND_ONCE")
+}
+
+/// [`blind_once`]: whether a check in `frame` passes over a texture: the
+/// guard saw no write to it (`unwritten`), no look behind found a change
+/// (`found`), and its blind hash this frame found none (`blind_still`).
+fn blind_still_this_frame(unwritten: bool, found: bool, blind_still: u64, frame: u64) -> bool {
+    unwritten && !found && blind_still != 0 && blind_still == frame.wrapping_add(1)
+}
+
 /// [`cool`]: frames without a change before a hot texture is cooled
 /// (`VICTORY_TEXTURE_COOL_FRAMES`, 16).
 fn cool_frames() -> u64 {
@@ -374,6 +408,20 @@ fn partial() -> bool {
     crate::asked!("VICTORY_TEXTURE_PARTIAL")
 }
 
+/// Whether a texture whose row of layout blocks is wider than 512 KiB (a
+/// 4096-wide texture of 64 KiB blocks: about 2 MB) is detiled a band of
+/// about 256 KiB of block columns at a time over the rows of a block,
+/// instead of a whole row at a time, which let a block's cache lines go
+/// before the next row came back to them (`VICTORY_DETILE_BANDS=1`; off by
+/// default; also by `VICTORY_AB`, from the next texture detiled).
+/// `victory_formats::texture::Layout::walk_bands`; the bytes are the same
+/// either way (its test compares both orders over many layouts). 1.1-2.4x
+/// the detiling's speed on 4096-square layouts in the source
+/// (trustno1-coder/VIctory-NVIDIA PR #4545).
+fn detile_bands() -> bool {
+    crate::asked!("VICTORY_DETILE_BANDS")
+}
+
 /// Whether a new staging buffer lies in CPU write-back memory (the shared
 /// buffers' custom heap, `D3D12_CPU_PAGE_PROPERTY_WRITE_BACK`,
 /// `D3D12_MEMORY_POOL_L0`) instead of the upload heap, which is
@@ -417,6 +465,10 @@ fn switched(slot: usize, n: u64) {
     SWITCHED[slot].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Diagnostics: checks [`blind_once`] passed over since the last frame line.
+#[cfg(feature = "diagnostics")]
+static BLIND_ONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// For the frame line (`crate::host::split_line`): what the texture switches
 /// above did since the last line, per frame.
 #[cfg(feature = "diagnostics")]
@@ -424,6 +476,14 @@ pub(crate) fn line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let n: [u64; 8] = std::array::from_fn(|i| SWITCHED[i].swap(0, Relaxed));
     let behind = behind::line(frames);
+    let blind_once_skipped = BLIND_ONCE.swap(0, Relaxed);
+    if blind_once_skipped > 0 {
+        tracing::info!(
+            per_frame = format_args!("{:.1}", blind_once_skipped as f64 / frames.max(1e-9)),
+            on = blind_once(),
+            "guarded texture checks passed over: their blind hash this frame found no change (VICTORY_TEXTURE_BLIND_ONCE)"
+        );
+    }
     if n.iter().all(|&n| n == 0) && behind.is_none() {
         return;
     }
@@ -558,6 +618,22 @@ mod turn_tests {
         let due = |frame: u64, n: u64| frame.wrapping_add((at >> 16) as u64).is_multiple_of(n);
         assert_eq!((0..64).filter(|&f| due(f, every(0, 64))).count(), 8);
         assert_eq!((0..64).filter(|&f| due(f, every(3, 64))).count(), 1);
+    }
+
+    /// [`super::blind_once`]: a texture whose blind hash in frame 10 found no
+    /// change (marked 11) is passed over for the rest of frame 10 only, not
+    /// after a write the guard saw or a change a look behind found, and not
+    /// when nothing was marked (0) or a change cleared the mark.
+    #[test]
+    fn a_still_blind_hash_holds_for_the_rest_of_its_frame() {
+        use super::blind_still_this_frame as still;
+        assert!(still(true, false, 11, 10));
+        assert!(!still(true, false, 11, 11), "the next frame hashes again");
+        assert!(!still(true, false, 11, 9));
+        assert!(!still(false, false, 11, 10), "a seen write is hashed");
+        assert!(!still(true, true, 11, 10), "a look behind found a change");
+        assert!(!still(true, false, 0, 10), "nothing marked");
+        assert!(!still(true, false, 0, u64::MAX), "no frame wraps onto the empty mark");
     }
 }
 
@@ -2371,6 +2447,15 @@ impl Staging {
                     last.still_since = frame;
                 }
             }
+            // Its blind hash this frame found no change ([`blind_once`]):
+            // passed over before anything below is noted of this check.
+            if blind_still_this_frame(unwritten, last.behind == behind::Behind::Found, last.blind_still, frame)
+                && blind_once()
+            {
+                #[cfg(feature = "diagnostics")]
+                BLIND_ONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return 0;
+            }
             let mut hot = hot_textures() && frame < last.hot_until;
             // Cooled ([`cool`]): hashed at its first check of the frame only.
             if hot && unwritten && cool() && frame >= last.still_since.saturating_add(cool_frames()) {
@@ -2432,7 +2517,15 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = self.reading_now(size) else {
-                return self.refresh_unlocked(last, size);
+                let known = last.hash;
+                let read = self.refresh_unlocked(last, size);
+                // ([`blind_once`]: as `judge` notes it.)
+                if last.hash != known {
+                    last.blind_still = 0;
+                } else if blind && read > 0 && known.is_some() {
+                    last.blind_still = crate::frame::current().wrapping_add(1);
+                }
+                return read;
             };
             mapped
         } else if exact_no_wait() {
@@ -2528,6 +2621,8 @@ impl Staging {
     /// and its turns every [`hash_every`] frames again ([`turn_max`]).
     fn found_blind(&self, last: &mut Last) {
         last.turn_backoff = 0;
+        // Hashed at its next check again ([`blind_once`]).
+        last.blind_still = 0;
         if hot_textures() {
             let frame = crate::frame::current();
             last.hot_until = frame + blind_hot_frames();
@@ -2545,6 +2640,8 @@ impl Staging {
         let size = tiled.len();
         if skip {
             switched(0, 1);
+            // (Detiled as changed: hashed at its next check again, [`blind_once`].)
+            last.blind_still = 0;
             // A seen write: what the memory holds now is not known. A
             // changer: the hash stays the last one taken, for the next.
             if !blind {
@@ -2572,6 +2669,10 @@ impl Staging {
         last.skipped = 0;
         if known == Some(hash) {
             last.changed_run = 0;
+            if blind {
+                // (Noted with the switch off as well: it may be turned on.)
+                last.blind_still = crate::frame::current().wrapping_add(1);
+            }
             if unhashed && !self.detile(tiled) {
                 last.forget();
             }
@@ -2582,6 +2683,8 @@ impl Staging {
             return size;
         }
         last.hash = Some(hash);
+        // A change, seen or not: hashed at its next check again ([`blind_once`]).
+        last.blind_still = 0;
         if known.is_some() {
             last.changed_run = last.changed_run.saturating_add(1);
         }
@@ -2794,6 +2897,9 @@ impl Staging {
 
     /// [`Staging::detile`] on the PC, into `room`.
     fn detile_here(&self, room: &StagingMemory, tiled: &[u8]) {
+        // (A plain read when it is what it was: an A/B's turn reaches the
+        // next texture detiled.)
+        victory_formats::texture::set_detile_bands(detile_bands());
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
