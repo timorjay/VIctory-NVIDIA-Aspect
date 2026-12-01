@@ -910,7 +910,8 @@ fn log_memory() {
             "memory, texture blocks by what they hold: {} empty ({:.0} MB), {} a quarter or less ({:.0} MB free in \
              them), {} to a half ({:.0} MB free), {} to three quarters ({:.0} MB free), {} more ({:.0} MB free); \
              drained (VICTORY_BLOCK_DRAIN): {} marked now ({:.0} MB free in them), since the start {} marked, {} \
-             emptied, {} given up, {} host copies let go {:.0} MB",
+             emptied, {} given up, {} host copies let go {:.0} MB; made high residency priority since the start \
+             (VICTORY_RESIDENCY_PRIORITY): {} {:.0} MB, {} refused",
             o[0],
             mb(o[1]),
             o[2],
@@ -928,6 +929,9 @@ fn log_memory() {
             drained[2],
             drained[3],
             mb(drained[4]),
+            crate::priority::HIGH[0].load(Relaxed),
+            mb(crate::priority::HIGH[1].load(Relaxed)),
+            crate::priority::HIGH[2].load(Relaxed),
         );
         let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
         tracing::info!(

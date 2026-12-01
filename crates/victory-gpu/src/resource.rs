@@ -523,6 +523,8 @@ fn twin_texture(
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
+    // Shaders write it (`VICTORY_RESIDENCY_PRIORITY`).
+    crate::priority::high(&host.device, &texture);
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -3917,6 +3919,11 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // What the host renders to or writes: kept on the card before the
+        // textures the title fills (`VICTORY_RESIDENCY_PRIORITY`).
+        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+            crate::priority::high(&host.device, t);
+        }
     }
     texture
 }
