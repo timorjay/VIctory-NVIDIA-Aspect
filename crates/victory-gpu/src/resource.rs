@@ -19,6 +19,10 @@ use crate::object::{
 /// `VICTORY_DEAD_COPIES`: dead host copies let go whatever the card's fill.
 pub(crate) mod dead;
 
+/// `VICTORY_BLOCK_DRAIN`: idle host copies in drained texture blocks let go.
+#[cfg(windows)]
+mod drain;
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -519,6 +523,8 @@ fn twin_texture(
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
+    // Shaders write it (`VICTORY_RESIDENCY_PRIORITY`).
+    crate::priority::high(&host.device, &texture);
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -2330,6 +2336,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             r.host.refused.store(true, Relaxed);
             return None;
         };
+        // Whose copy it is, if it lies in a texture block: a drained block's
+        // copies are found by it (`crate::pool::drain`).
+        crate::pool::drain::owner(windows::core::Interface::as_raw(&texture) as usize, this as usize);
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -3080,6 +3089,9 @@ pub(crate) fn let_go_idle() {
     if let Some(pass) = dead_pass {
         bytes += dead::sweep(&all, pass);
     }
+    // Idle copies in drained texture blocks (`VICTORY_BLOCK_DRAIN=1`;
+    // without it, nothing); over the line they count against what must go.
+    bytes += drain::sweep(&all);
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -3907,6 +3919,11 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // What the host renders to or writes: kept on the card before the
+        // textures the title fills (`VICTORY_RESIDENCY_PRIORITY`).
+        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+            crate::priority::high(&host.device, t);
+        }
     }
     texture
 }
