@@ -42,6 +42,8 @@ mod test_agility {
 }
 
 mod ambient;
+#[cfg(windows)]
+mod barrier_idle;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "harness", not(feature = "diagnostics")))]
