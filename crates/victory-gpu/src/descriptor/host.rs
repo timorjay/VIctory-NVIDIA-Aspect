@@ -2142,6 +2142,33 @@ const BLOCK_STRIPES: usize = 16;
 /// No block is taken while fewer than one dynamic slot in this many is free.
 const BLOCK_ROOM: u32 = 8;
 
+/// A view heap with fewer than one dynamic slot in this many free is short
+/// of them ([`slots_short`]).
+const SHORT_SHARE: u32 = 8;
+
+/// When a view heap was last short of dynamic slots (fewer than one in
+/// [`SHORT_SHARE`] free, or a table found no run), in `coarse_ms`; 0: never.
+static SHORT_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A view heap is short of dynamic slots now ([`SHORT_AT`]).
+fn slots_short_now() {
+    // (Coarse: at most one store a millisecond from all threads.)
+    let now = crate::host::coarse_ms().max(1);
+    if SHORT_AT.load(std::sync::atomic::Ordering::Relaxed) != now {
+        SHORT_AT.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether a view heap was short of dynamic slots in the last second: work
+/// that would hold more slots at once waits for them then
+/// (`VICTORY_JOIN_HELD`: a joined submission keeps every part's lists, and
+/// their tables' slots, until the last part lands; at the title's loading
+/// bursts that left draws without slots and dropped them).
+pub(crate) fn slots_short() -> bool {
+    let at = SHORT_AT.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && crate::host::coarse_ms().saturating_sub(at) < 1000
+}
+
 /// Since the last frame line ([`dyn_blocks`]): tables handed out of a
 /// block, blocks taken, tables placed the old way with the switch on, slots
 /// of blocks given back unused, times every block gave its slots back
@@ -2537,10 +2564,16 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
+            if !self.sampler {
+                slots_short_now();
+            }
             return None;
         };
         taken.set(first, first + n, true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let left = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed).saturating_sub(n as u32);
+        if !self.sampler && left < self.dynamic / SHORT_SHARE {
+            slots_short_now();
+        }
         *next = ((first + n) % end) as u32;
         Some(first as u32)
     }

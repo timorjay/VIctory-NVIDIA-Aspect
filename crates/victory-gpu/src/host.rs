@@ -4259,9 +4259,11 @@ fn joins_asked() -> (usize, usize) {
 /// `VICTORY_JOIN_LISTS` (8 parts if the first is 1). `None` (each part
 /// alone, as before) without submissions sent ahead ([`late`]) or without
 /// everything refreshed in front of the steps ([`refresh_front`]), which
-/// joined parts need.
+/// joined parts need, or while a view heap is short of dynamic slots
+/// (`crate::descriptor::host::slots_short`): joined parts hold their tables'
+/// slots together, and at the title's loading bursts that dropped draws.
 pub(crate) fn join_held() -> Option<(usize, usize)> {
-    if !crate::asked!("VICTORY_JOIN_HELD") || !late() || !refresh_front() {
+    if !crate::asked!("VICTORY_JOIN_HELD") || !late() || !refresh_front() || crate::descriptor::host::slots_short() {
         return None;
     }
     let (parts, lists) = joins_asked();

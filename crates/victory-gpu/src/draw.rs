@@ -570,6 +570,13 @@ pub(crate) fn bind_line(frames: f64) {
             tracing::info!("tables past the host heap's end per frame, by the title slot they reach from (131,072 a step): {}", at.join(", "));
         }
     }
+    let no_slots = NO_SLOTS.take();
+    if no_slots > 0 {
+        tracing::info!(
+            "draws dropped since the last line because a table found no free dynamic slots: {no_slots} ({:.2} a frame)",
+            no_slots as f64 / frames
+        );
+    }
     #[cfg(windows)]
     {
         let [cached, locked, created] = crate::resource::PLACED_LOOKS.each_ref().map(|n| n.take() as f64 / frames);
@@ -2269,6 +2276,8 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                #[cfg(feature = "diagnostics")]
+                NO_SLOTS.add(1);
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -5841,6 +5850,11 @@ static FRESH_WHY: [crate::striped::Striped; 5] = [const { crate::striped::Stripe
 /// in place, and how many lie past the host's 1,000,000 views.
 #[cfg(feature = "diagnostics")]
 static PAST_AT: [crate::striped::Striped; 12] = [const { crate::striped::Striped::new() }; 12];
+
+/// Draws and dispatches dropped since the last frame line because a table
+/// found no free dynamic slots (their warning is said once).
+#[cfg(feature = "diagnostics")]
+static NO_SLOTS: crate::striped::Striped = crate::striped::Striped::new();
 
 /// Constant buffer views in tables made afresh since the last frame line, by
 /// their title address: 256-byte aligned (the host's rule), 16 only, other.
