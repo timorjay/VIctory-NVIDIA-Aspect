@@ -6,7 +6,9 @@
 //!    shaders' code, which changes when a translation does, our root
 //!    signature, the graphics state). The library is saved under the cache
 //!    folder; the host refuses a library of another adapter or driver, and
-//!    an entry whose description differs, so neither is ever used.
+//!    an entry whose description differs, so neither is ever used. (A
+//!    driver may accept another's library and refuse each pipeline in it:
+//!    a stamp beside the library has it discarded first, [`driver_checked`].)
 //! 2. The title pipelines a run drew or dispatched with are listed by a key
 //!    known when the title creates them (their shader containers and
 //!    graphics state); the next run hands those to the workers at
@@ -466,6 +468,9 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
+/// The adapter and driver the library in [`LIBRARY_FILE`] was filled under,
+/// one line ([`driver_stamp`], [`driver_checked`]).
+const DRIVER_FILE: &str = "host-pipelines.driver";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
@@ -486,7 +491,10 @@ fn library() -> Option<&'static Library> {
             {
                 unlisted(d);
             }
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+            let blob = match DIR.get() {
+                Some(d) if driver_checked(d) => Blob::of(d),
+                _ => Blob::None,
+            };
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
@@ -509,6 +517,113 @@ fn unlisted(dir: &std::path::Path) {
                 "the host pipeline library of before the static samplers' kept order is let go: its pipelines are made again"
             ),
             Err(e) => tracing::warn!(error = %e, file = name, "an old host pipeline library could not be removed; it is used as it is"),
+        }
+    }
+}
+
+/// The adapter (vendor, device, subsystem and revision ids) and the driver's
+/// version this run's host has, as [`DRIVER_FILE`] holds them; `None` where
+/// neither is known.
+fn driver_stamp() -> Option<String> {
+    let host = crate::host::host()?;
+    let driver = host.driver();
+    let ids = host.adapter_ids();
+    if driver == 0 && ids.is_none() {
+        return None;
+    }
+    let [vendor, device, subsys, rev] = ids.unwrap_or_default();
+    let part = |shift: u32| (driver >> shift) & 0xffff;
+    Some(format!(
+        "vendor={vendor:#06x} device={device:#06x} subsys={subsys:#010x} rev={rev:#04x} driver={}.{}.{}.{}",
+        part(48),
+        part(32),
+        part(16),
+        part(0)
+    ))
+}
+
+/// What a save writes beside a library it replaced: the stamp of this run's
+/// adapter and driver, where the library of another one could not be removed
+/// at the start ([`driver_checked`]).
+static RESTAMP: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether the library in `dir` may be loaded: it was filled under this
+/// run's adapter and driver, as [`DRIVER_FILE`] beside it says.
+///
+/// After a driver update the host may accept the library's file as a whole
+/// and still refuse each stored pipeline as it is loaded (`E_INVALIDARG`):
+/// every pipeline is then compiled again at its first use, up to 5 s each,
+/// and the device was removed (0x887A0005) minutes later; a library made
+/// under the new driver loaded and ran without either (another fork, an RTX 4060 Ti from driver 616.64 to 621.01). So a library
+/// whose stamp names another adapter or driver is removed with one waiting
+/// beside it ([`NEXT_FILE`]), one line in the log, and a fresh one is
+/// started. A library with no stamp (kept before the stamp was) is kept and
+/// stamped as this driver's. Where it cannot be removed it is not loaded,
+/// and the next save that replaces it writes the stamp ([`RESTAMP`]). Only
+/// read ([`use_pipeline_library_read_only`]): another driver's library is
+/// not loaded, and nothing is written.
+///
+/// On by default: it acts only after a change of adapter or driver.
+/// `VICTORY_LIBRARY_DRIVER_CHECK=0`: no stamp is read or written, as before.
+/// After zmasi (its first layer,
+/// the stamp beside the library; not its replacement of the library while
+/// the title runs).
+fn driver_checked(dir: &std::path::Path) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_DRIVER_CHECK").is_none_or(|v| v != "0")) {
+        return true;
+    }
+    let Some(now) = driver_stamp() else {
+        return true;
+    };
+    let path = dir.join(DRIVER_FILE);
+    let read = std::fs::read_to_string(&path).ok();
+    // Written now, or by the next save where it cannot be.
+    let stamp = |now: String| {
+        if write_atomically(&path, now.as_bytes()).is_err() {
+            *RESTAMP.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        }
+    };
+    let Some(was) = read.as_deref().map(str::trim).filter(|was| !was.is_empty()) else {
+        // None yet, or a library kept before the stamp was: taken as this
+        // driver's.
+        if !read_only() {
+            stamp(now);
+        }
+        return true;
+    };
+    if was == now {
+        return true;
+    }
+    if read_only() {
+        tracing::info!(was, now = %now, "the host pipeline library was filled under another adapter or driver: not loaded (only read here)");
+        return false;
+    }
+    let mut mb = 0;
+    let mut kept = None;
+    for name in [LIBRARY_FILE, NEXT_FILE] {
+        let file = dir.join(name);
+        let Ok(meta) = std::fs::metadata(&file) else { continue };
+        mb += meta.len() >> 20;
+        if let Err(e) = std::fs::remove_file(&file) {
+            kept = Some(e);
+        }
+    }
+    match kept {
+        None => {
+            tracing::info!(was, now = %now, mb, "the host pipeline library was filled under another adapter or driver: discarded, a fresh one is started");
+            stamp(now);
+            true
+        }
+        Some(e) => {
+            *RESTAMP.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+            tracing::warn!(
+                error = %e,
+                was,
+                mb,
+                "the host pipeline library was filled under another adapter or driver and could not be removed: not loaded, a fresh one is started"
+            );
+            false
         }
     }
 }
@@ -893,6 +1008,13 @@ pub(crate) fn save(now: bool) {
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        // Another driver's library that could not be removed at the start
+        // is replaced now: the stamp says whose this one is.
+        if let Some(stamp) = RESTAMP.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && let Err(e) = write_atomically(&dir.join(DRIVER_FILE), stamp.as_bytes())
+        {
+            tracing::warn!(error = %e, "the host pipeline library's driver stamp not written");
         }
         crate::host::trail(|| {
             format!(

@@ -4481,8 +4481,9 @@ impl HostHeap {
         }
     }
 
-    /// Whether slot `index` is backed by a made host descriptor (tests).
-    #[cfg(test)]
+    /// Whether slot `index` is backed by a made host descriptor, possibly
+    /// from an older view of the title's (the full-card pass asks it before
+    /// looking at a placed texture's memory: `draw::refused_before_looking`).
     pub(crate) fn made(&self, index: u32) -> bool {
         self.made.get(index).is_some_and(|key| key != 0)
     }

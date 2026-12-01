@@ -1253,6 +1253,58 @@ fn full_card_pass() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
 }
 
+/// Whether the full-card pass refuses a placed texture's slot before it
+/// asks the system what of the texture's memory is mapped
+/// (`VICTORY_FULL_REFUSE_EARLY=1`; off by default; with `VICTORY_AB` naming
+/// it, on and off while the title runs). See [`refused_before_looking`].
+///
+/// Before: with the card past its line, every due slot of a placed texture
+/// had its memory asked for (`texture::mapped_bytes`, a `VirtualQuery` of the
+/// kernel's) and took the lock of the slots found away
+/// (`HostHeap::texture_slot_here`) before the pass found it could only hold
+/// it back. In a 4-hour run on a 6 GB RTX 3060 Laptop upstream the card had
+/// no room in 99.9 % of five-second windows, 97.4 % of the slots taken were
+/// held back again, and the queries took 31 to 70 ms of each five seconds.
+///
+/// Source: the draw.rs half of trustno1-coder/VIctory-NVIDIA PR #3832 by
+/// KuNQil-o (not merged there; its texture queue half is not ported). This
+/// tree has no first-upload admission, so what can still be done with such a
+/// slot on a full card is a small copy (`make_small_for`) or letting an
+/// older host copy go.
+fn full_refuse_early() -> bool {
+    crate::asked!("VICTORY_FULL_REFUSE_EARLY")
+}
+
+/// With the card past its line ([`full_refuse_early`]): whether the slot of a
+/// placed texture (`resource`, as its view holds it) can only be refused, so
+/// its memory need not be asked for. Not where the slot has a host copy made
+/// from any view (`made`, [`crate::descriptor::host::HostHeap::made`]): one
+/// made from this view is brought up to date with no new memory
+/// (`reupload_when_full`), and one that shows an older view still needs the
+/// look at its memory, so that its copy is let go when the texture is
+/// streamed out (`texture_slot_gone`), which is what makes room. Nor where a small copy may be made
+/// ([`make_small_for`]); where it may not, counted as that counts.
+fn refused_before_looking(made: bool, resource: &[u32; 14], small_made: u32, memory: Option<[u64; 4]>) -> bool {
+    use crate::resource::SMALL_WHY;
+    if made {
+        return false;
+    }
+    if !crate::resource::small_when_full() {
+        return true;
+    }
+    let why = if small_made >= SMALL_PER_PASS {
+        7
+    } else if !crate::resource::small_room(memory) {
+        8
+    } else if resource[0] == 1 {
+        9
+    } else {
+        return false;
+    };
+    SMALL_WHY[why].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// Whether a texture that has its host copy is still brought up to date
 /// while the card has no room for new ones (`VICTORY_REUPLOAD_WHEN_FULL=0`:
 /// no).
@@ -3138,6 +3190,21 @@ impl State {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                // On a full card, one that can only be refused is refused
+                // before its memory is asked for, as below
+                // ([`full_refuse_early`]).
+                if !room && full_refuse_early() && refused_before_looking(host.made(index), &resource, small_made, memory) {
+                    refused += 1;
+                    if full_card_pass() {
+                        tells.tell(index, write, Told::Held(frame + most));
+                        if refused > 1024 {
+                            break;
+                        }
+                    } else if refused > 256 {
+                        break;
+                    }
+                    continue;
+                }
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
