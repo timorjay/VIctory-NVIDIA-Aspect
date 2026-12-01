@@ -7953,6 +7953,8 @@ impl HostList {
         if self.pristine.swap(false, Ordering::AcqRel) {
             // Reset or made, left open, nothing recorded since: as a reset
             // leaves it.
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::ResetsPristine, 1);
             self.changed_something();
             self._alive.used();
             return;
@@ -8061,7 +8063,14 @@ impl HostList {
             self.prelude_ahead();
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+        {
+            let ns = started.elapsed().as_nanos() as u64;
+            crate::copystat::add(crate::copystat::C::ResetNs, ns);
+            if std::thread::current().name() != Some("victory-reaper") {
+                crate::copystat::add(crate::copystat::C::ResetsElsewhere, 1);
+                crate::copystat::add(crate::copystat::C::ResetElsewhereNs, ns);
+            }
+        }
     }
 
     /// [`reset_aside`]: the prelude, if the list has one that is not open
