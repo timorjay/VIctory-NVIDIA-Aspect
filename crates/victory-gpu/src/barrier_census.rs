@@ -5,7 +5,9 @@
 //! earlier work, for whom (the title's barrier groups, pipeline syncs and
 //! state barriers, our uses of title textures, copies at their place, the
 //! indirect clamps and launches), and how many of those waits the title's
-//! own scopes would let go or narrow (`crate::list::groups`). Uses of a texture
+//! own scopes would let go or narrow (`VICTORY_GROUPS_NOTHING_BEFORE`,
+//! `VICTORY_GROUPS_SCOPED`): the "would" counts are kept whatever the
+//! switches say, so one run shows what they could do. Uses of a texture
 //! already in the state asked for record nothing and are counted apart:
 //! they cost the recording thread a lookup, not the card a wait.
 
@@ -31,10 +33,14 @@ pub(crate) enum C {
     TitleUav,
     TitleAlias,
     TitleBuffers,
-    /// The title's barrier group calls, then those recorded as the UAV
-    /// barrier on everything.
+    /// The title's barrier group calls, then what was recorded for them: the
+    /// UAV barrier on everything, nothing, one global barrier of their
+    /// scopes; and the scoped calls the device or list could not take.
     Groups,
     GroupsFull,
+    GroupsNone,
+    GroupsScoped,
+    GroupsNoEnhanced,
     /// What the calls' barriers allow, whatever the switches: nothing to
     /// wait for, a scoped wait, or not read (unknown, split or "all",
     /// nothing after).
@@ -159,8 +165,9 @@ pub(crate) fn line(frames: f64) {
     let g = |x: C| c[x as usize];
     tracing::info!(
         "barriers per frame, the title's: {:.0} barrier group calls ({:.0} global, {:.0} texture, {:.0} buffer barriers in them) \
-         recorded as {:.0} UAV barriers on everything; their barriers allow: {:.0} nothing to wait for, {:.0} a scoped wait, \
-         {:.0} not read, {:.0} split or sync all, {:.0} nothing after; \
+         recorded as {:.0} UAV barriers on everything, {:.0} nothing, {:.0} scoped global barriers ({:.0} scoped asked but \
+         the device or list took none); their barriers allow: {:.0} nothing to wait for, {:.0} a scoped wait, {:.0} not read, \
+         {:.0} split or sync all, {:.0} nothing after (VICTORY_GROUPS_NOTHING_BEFORE {}, VICTORY_GROUPS_SCOPED {}); \
          {:.0} pipeline syncs; {:.0} state barrier calls: {:.0} transitions recorded, {:.0} none (the state already there, or \
          no host texture), {:.0} split \
          first halves, {:.0} UAV, {:.0} aliasing, {:.0} naming buffers (a UAV barrier on everything each)",
@@ -169,11 +176,20 @@ pub(crate) fn line(frames: f64) {
         k[1],
         k[2],
         g(C::GroupsFull),
+        g(C::GroupsNone),
+        g(C::GroupsScoped),
+        g(C::GroupsNoEnhanced),
         g(C::WouldNone),
         g(C::WouldScoped),
         g(C::WouldUnread),
         g(C::WouldSplitOrAll),
         g(C::WouldNothingAfter),
+        u8::from(crate::list::groups::nothing_before()),
+        match crate::list::groups::scoped() {
+            None => "off",
+            Some(true) => "widened",
+            Some(false) => "exact",
+        },
         g(C::Syncs),
         g(C::TitleCalls),
         g(C::TitleMoved),

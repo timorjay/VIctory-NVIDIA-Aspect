@@ -18,7 +18,7 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) mod groups;
 #[cfg(windows)]
 pub(crate) mod thin;
@@ -2616,26 +2616,25 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
+/// write (the title's buffer barriers order compute passes), or with
+/// `VICTORY_GROUPS_NOTHING_BEFORE` / `VICTORY_GROUPS_SCOPED` what the
+/// barriers' own scopes ask for ([`groups`], [`groups_recorded`]).
 extern "system" fn barrier_groups(this: This, count: u32, given: *const u8) {
-    // Diagnostics: counted, read for the barrier census ([`census_groups`]),
-    // and left out under `VICTORY_BARRIER_TEST=groups`.
+    // Diagnostics: counted (and left out under `VICTORY_BARRIER_TEST=groups`,
+    // `groups_recorded`).
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-        census_groups(count, given);
-        if crate::copystat::barrier_test() & 1 != 0 {
-            return;
-        }
     }
-    #[cfg(not(all(windows, feature = "diagnostics")))]
-    let _ = given;
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        if groups_recorded(list, count, given) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         crate::barrier_census::add(crate::barrier_census::C::GroupsFull, 1);
         // SAFETY: the same layout; no resource named.
@@ -2644,18 +2643,65 @@ extern "system" fn barrier_groups(this: This, count: u32, given: *const u8) {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, given);
 }
 
-/// A barrier group call's barriers, read and counted by shape and by what
-/// they allow (`groups`, `crate::barrier_census`).
-#[cfg(all(windows, feature = "diagnostics"))]
-fn census_groups(count: u32, given: *const u8) {
+/// [`barrier_groups`]' wait, when it is not the UAV barrier on everything:
+/// true if the call is done, with nothing recorded (no barrier names an
+/// earlier stage, `VICTORY_GROUPS_NOTHING_BEFORE`) or one global barrier of
+/// the barriers' scopes (`VICTORY_GROUPS_SCOPED`, `_EXACT`; [`groups`]).
+/// Diagnostics builds read every call, for the barrier census, and leave the
+/// wait out under `VICTORY_BARRIER_TEST=groups` (timing only).
+#[cfg(windows)]
+fn groups_recorded(list: &crate::host::HostList, count: u32, given: *const u8) -> bool {
+    use groups::Order;
+    let (nothing, scoped) = (groups::nothing_before(), groups::scoped());
+    if !cfg!(feature = "diagnostics") && !nothing && scoped.is_none() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
     let mut seen = Vec::new();
     // SAFETY: the title passes `count` groups (or none at all from a thin
     // list's stream, `thin`: read as not read).
-    let folded = unsafe { groups::fold(count, given, |kind, scopes, layouts| seen.push((kind, scopes, layouts))) };
-    crate::barrier_census::groups(&seen, folded.order(true));
+    let folded = unsafe {
+        groups::fold(count, given, |_kind, _scopes, _layouts| {
+            #[cfg(feature = "diagnostics")]
+            seen.push((_kind, _scopes, _layouts));
+        })
+    };
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::barrier_census::groups(&seen, folded.order(true));
+        if crate::copystat::barrier_test() & 1 != 0 {
+            return true;
+        }
+    }
+    match folded.order(scoped.unwrap_or(true)) {
+        Order::Nothing if nothing => {
+            #[cfg(feature = "diagnostics")]
+            crate::barrier_census::add(crate::barrier_census::C::GroupsNone, 1);
+            true
+        }
+        Order::Scoped(s) if scoped.is_some() => {
+            // SAFETY: an open list.
+            let done = unsafe { groups::record_scoped(&list.list, s) };
+            #[cfg(feature = "diagnostics")]
+            crate::barrier_census::add(
+                if done {
+                    crate::barrier_census::C::GroupsScoped
+                } else {
+                    crate::barrier_census::C::GroupsNoEnhanced
+                },
+                1,
+            );
+            done
+        }
+        Order::Unknown(why) => {
+            let _ = why;
+            false
+        }
+        _ => false,
+    }
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

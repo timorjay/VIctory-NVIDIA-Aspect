@@ -21,22 +21,22 @@
 //! barriers into one scope ([`Order`]):
 //!
 //! - every barrier's sync before is none: nothing earlier is waited for, so
-//!   no wait at all would be needed;
-//! - otherwise the union of the stages and accesses, which one global
-//!   barrier of the enhanced kind could order instead of the UAV barrier: a
-//!   draw after a compute pass would no longer wait for earlier draws to
-//!   finish when the title said it waits for compute only, and caches would
-//!   be flushed only for the accesses named. Widened (`Folded::order`) so
-//!   that our stand-ins are covered: any shader stage stands for all of them
-//!   (ours may run a title stage as another: indirect clamps and launches
-//!   read arguments in shaders, ray tracing stand-ins run as compute), and an
+//!   no wait at all is needed (`VICTORY_GROUPS_NOTHING_BEFORE`, exact);
+//! - otherwise the union of the stages and accesses, as one global barrier
+//!   of the enhanced kind instead of the UAV barrier
+//!   (`VICTORY_GROUPS_SCOPED`): a draw after a compute pass no longer waits for
+//!   earlier draws to finish when the title said it waits for compute only,
+//!   and caches are flushed only for the accesses named. Widened so that our
+//!   stand-ins are covered: any shader stage stands for all of them (ours
+//!   may run a title stage as another: indirect clamps and launches read
+//!   arguments in shaders, ray tracing stand-ins run as compute), and an
 //!   indirect argument read after also counts as a shader read.
+//!   `VICTORY_GROUPS_SCOPED_EXACT` takes the title's scopes as they are, for
+//!   a measure of what the widening costs.
 //!
 //! Anything not read here (a split barrier, sync "all", bits or kinds or
-//! layouts the PC does not have, groups at no address, absurd counts) needs
-//! the UAV barrier, as before. Here the barrier census
-//! (`crate::barrier_census`) counts what the calls allow; the waits recorded
-//! are as before.
+//! layouts the PC does not have, groups at no address, absurd counts) keeps
+//! the UAV barrier, as before.
 
 /// Barrier kinds: global, texture, buffer (`D3D12_BARRIER_TYPE`).
 pub(crate) const KINDS: usize = 3;
@@ -265,6 +265,82 @@ pub(crate) unsafe fn fold(count: u32, groups: *const u8, mut each: impl FnMut(us
         }
     }
     folded
+}
+
+/// Whether a barrier group call that names no earlier stage records no wait
+/// (`VICTORY_GROUPS_NOTHING_BEFORE=1`; off by default; with `VICTORY_AB`
+/// naming it, on and off while the title runs).
+pub(crate) fn nothing_before() -> bool {
+    crate::asked!("VICTORY_GROUPS_NOTHING_BEFORE")
+}
+
+/// Whether a barrier group call's wait is one global barrier of its scopes,
+/// widened for our stand-ins (`VICTORY_GROUPS_SCOPED=1`: `Some(true)`), or of
+/// its scopes as they are (`VICTORY_GROUPS_SCOPED_EXACT=1`: `Some(false)`),
+/// instead of the UAV barrier on everything; `None` if neither (both off by
+/// default; with `VICTORY_AB` naming them, on and off while the title runs).
+/// Exact wins if both are on.
+pub(crate) fn scoped() -> Option<bool> {
+    if crate::asked!("VICTORY_GROUPS_SCOPED_EXACT") {
+        Some(false)
+    } else {
+        crate::asked!("VICTORY_GROUPS_SCOPED").then_some(true)
+    }
+}
+
+/// Whether this device takes enhanced barriers (read once).
+fn enhanced() -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    })
+}
+
+/// Records `s` as one global barrier of the enhanced kind into `list`: false
+/// if the device or the list cannot (the caller records the UAV barrier).
+///
+/// # Safety
+/// An open list.
+pub(crate) unsafe fn record_scoped(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList, s: Scopes) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC, D3D12_BARRIER_TYPE_GLOBAL,
+        D3D12_GLOBAL_BARRIER, ID3D12GraphicsCommandList7,
+    };
+    use windows::core::Interface;
+    if !enhanced() {
+        return false;
+    }
+    let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() else {
+        return false;
+    };
+    let all = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(s.sync_before as i32),
+        SyncAfter: D3D12_BARRIER_SYNC(s.sync_after as i32),
+        AccessBefore: D3D12_BARRIER_ACCESS(s.access_before as i32),
+        AccessAfter: D3D12_BARRIER_ACCESS(s.access_after as i32),
+    }];
+    // SAFETY: the caller's; the barrier outlives the call.
+    unsafe {
+        list.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+        }]);
+    }
+    true
 }
 
 #[cfg(test)]
