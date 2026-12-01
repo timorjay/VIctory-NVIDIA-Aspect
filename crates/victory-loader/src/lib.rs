@@ -24,6 +24,8 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+// The title's cache-line write-backs counted at load (plan item M2).
+pub mod flush_sites;
 // LOCAL (victory-perf, via our wt5): VICTORY_RENDER_SCALE / VICTORY_OWN_UPSCALER / VICTORY_NO_WATCHDOG title patches.
 #[cfg(windows)]
 mod hooks;

@@ -177,6 +177,13 @@ pub fn run(
     victory_hle::modules::bvh_builder::bound();
     if execute {
         let size = image.info().size_of_image as usize;
+        // Diagnostics: the title's cache-line write-backs counted, before any patch changes its
+        // code (plan item M2; nothing is changed).
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: the image stays mapped, its sections readable.
+        unsafe {
+            victory_loader::flush_sites::log_census(&image_name, image.base(), size, &image.info().sections)
+        };
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
         // The title's own code changed for its build (VICTORY_TITLE_*; each off without its
