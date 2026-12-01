@@ -118,7 +118,8 @@ pub(super) fn bit(block: usize) -> u64 {
 /// The stripes of blocks `[first, last)`, a bit each.
 pub(super) fn mask(first: usize, last: usize) -> u64 {
     let (from, to) = (first / 64, last.div_ceil(64));
-    if from >= to {
+    // (An empty range, inside one word or not, names no stripe.)
+    if first >= last || from >= to {
         0
     } else if to - from >= STRIPES {
         u64::MAX
