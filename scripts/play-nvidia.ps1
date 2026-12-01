@@ -134,6 +134,13 @@ $settings = @{
     # call looks for a launch stage only with MESH_LAUNCH on (INDIRECT_LEAN, 79f620aa). In-run (1 Dec, 33 phases): frame
     # -0.22 +- 0.14 ms, CPU -6.4 ms.
     VICTORY_INDIRECT_LEAN = '1'
+    # The frame's chain runs through both the recording threads and the submission on the title's thread (the wait
+    # chain of 1 Dec, VICTORY_TIMELINE: about 10 ms of each a frame), so a cut of either alone moved nothing (each
+    # measured at 0.0 to +0.7 fps before). Both together: the submission's preparing off the title's thread
+    # (ASYNC_SUBMIT) and the constant-buffer tables kept in place on the recording threads (CBV_IN_PLACE; a shader
+    # cache key of its own). Launches at the test spot, 2 Dec, 3 rounds: 24.7 -> 26.6 fps (+1.9, every round ahead;
+    # +1.2 in 3 rounds the night before), p95 41.5-44.4 -> 38.9-41.2 ms, preparing 27 -> 22.5 ms, draws the same.
+    VICTORY_ASYNC_SUBMIT = '1'; VICTORY_CBV_IN_PLACE = '1'
     # Not VICTORY_JOIN_HELD (plan item M3, -0.4 ms of frame in-run): with it, draws were dropped for want of
     # dynamic descriptor slots, thousands at loading and 17-28 a frame in play (1 Dec, counted on the tables line),
     # also with its wait while slots are short. Off until that is fixed.
