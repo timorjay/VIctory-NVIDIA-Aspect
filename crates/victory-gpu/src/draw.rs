@@ -545,6 +545,7 @@ static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::n
 /// For the frame-rate line (`split_line`), with either switch on.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn bind_line(frames: f64) {
+    crate::indirect::lean::line(frames);
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
     let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
     let [cbv, halves, past, all, in_place] = std::array::from_fn(|i| FRESH_WHY[i].take() as f64 / frames);
@@ -5213,9 +5214,12 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
-        match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+        if batches() == 2 {
+            if let Some(batch) = &mut self.batch {
+                batch.wrote = true;
+            }
+        } else {
+            self.end_batch(crate::indirect::lean::Ended::Dispatched);
         }
         if batches() == 2 {
             self.launch_wrote = true;
@@ -5228,22 +5232,30 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            self.end_batch(crate::indirect::lean::Ended::Stored);
             self.launch_ordered = false;
+        }
+    }
+
+    /// The open batch, if any, ends for `why` (counted on the frame line,
+    /// `crate::indirect::lean`).
+    fn end_batch(&mut self, why: crate::indirect::lean::Ended) {
+        if self.batch.take().is_some() {
+            crate::indirect::lean::ended(why);
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
-        self.batch = None;
+        self.end_batch(crate::indirect::lean::Ended::Copied);
         self.launch_ordered = false;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
-            self.batch = None;
+            self.end_batch(crate::indirect::lean::Ended::Waited);
         }
         if std::mem::take(&mut self.launch_wrote) {
             self.launch_ordered = false;
@@ -5351,19 +5363,23 @@ impl State {
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
-            self.batch = None;
+            self.end_batch(crate::indirect::lean::Ended::List);
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
             self.synced();
         }
         let (id, offset) = (args.id(), args.offset(arguments));
-        if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
-        {
-            return Some((b.scratch.clone(), at));
+        let refused = match &mut self.batch {
+            Some(b) => match b.table.place(id, offset, kind) {
+                Some(at) => return Some((b.scratch.clone(), at)),
+                None => Some(b.table.refused(id)),
+            },
+            None => None,
+        };
+        if let Some(why) = refused {
+            self.end_batch(why);
         }
-        self.batch = None;
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
@@ -5385,6 +5401,10 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        use crate::indirect::lean::{self, Route};
+        // (`VICTORY_INDIRECT_TIMES`: this call's CPU time, in three parts.)
+        let mut times = lean::Times::start();
+        lean::called(kind, max == 1 && count.is_none());
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(any(feature = "diagnostics", feature = "harness"))]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5472,7 +5492,9 @@ impl State {
             && crate::launch::on()
             && let Some(ran) = self.launched(list, &args, arguments, args.offset(arguments), (stride, max, len), p)
         {
-            if !ran {
+            if ran {
+                lean::ran(Route::Launched, false);
+            } else {
                 why("prepare failed, or no budget for the launch");
             }
             return ran;
@@ -5510,6 +5532,11 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
+        let route = match (&batch, &hit) {
+            (Some(_), _) => Route::Batched,
+            (None, Some(_)) => Route::Window,
+            (None, None) => Route::Clamped,
+        };
         let (bounded, at) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
@@ -5568,12 +5595,25 @@ impl State {
                 (bounded, 0)
             }
         };
+        // (Whether the host list had the pipeline the execution binds: one
+        // that could have joined the one before it, as far as the pipeline
+        // goes. Counted with diagnostics.)
+        #[cfg(feature = "diagnostics")]
+        let kept = match kind {
+            DISPATCH => Some(p),
+            _ => self.graphics_pipeline().map(|(g, _)| g),
+        }
+        .is_some_and(|g| self.host_pipeline == g.pso.as_raw() as usize);
+        #[cfg(not(feature = "diagnostics"))]
+        let kept = false;
+        times.mark(0);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        times.mark(1);
         if !ran {
             why("prepare failed");
             return false;
@@ -5662,6 +5702,8 @@ impl State {
         } else {
             DRAWN.add(1);
         }
+        lean::ran(route, kept);
+        times.done();
         true
     }
 }

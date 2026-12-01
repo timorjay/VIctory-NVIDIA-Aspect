@@ -220,6 +220,19 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// Why [`Table::place`] refused a record of the host copy `id` (for the
+    /// frame line, `super::lean`).
+    pub(crate) fn refused(&self, id: u64) -> super::lean::Ended {
+        use super::lean::Ended;
+        if !self.sources.contains(&id) {
+            Ended::Source
+        } else if self.times.len() as u32 >= JOBS {
+            Ended::Full
+        } else {
+            Ended::Other
+        }
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
@@ -237,6 +250,7 @@ impl Table {
             self.times[i as usize] += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
             unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
+            super::lean::placed(true);
             return Some(place(i));
         }
         let i = self.times.len() as u32;
@@ -245,6 +259,7 @@ impl Table {
         }
         self.times.push(1);
         self.known.insert(key, i);
+        super::lean::placed(false);
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
