@@ -705,11 +705,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        RETIREMENTS[0].add(1);
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIREMENTS[1].add(1);
     retired_queue()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -721,11 +721,11 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        RETIREMENTS[0].add(1);
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIREMENTS[1].add(1);
     retired_queue().lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
@@ -848,8 +848,9 @@ enum Reaped {
 unsafe impl Send for Reaped {}
 
 /// Objects [`retire`] dropped at once (no submission was running) and
-/// kept until a running submission finished, since the start.
-static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// kept until a running submission finished, since the start (striped:
+/// the recording threads retire 20,000 slots' views a frame).
+static RETIREMENTS: [crate::striped::Striped; 2] = [const { crate::striped::Striped::new() }; 2];
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
@@ -924,8 +925,8 @@ pub(crate) fn removal_context() -> String {
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::library_removal_note(),
-        RETIREMENTS[0].load(Ordering::Relaxed),
-        RETIREMENTS[1].load(Ordering::Relaxed),
+        RETIREMENTS[0].load(),
+        RETIREMENTS[1].load(),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
