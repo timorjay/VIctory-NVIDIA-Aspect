@@ -140,6 +140,14 @@ pub(crate) enum C {
     /// card (`VICTORY_CBV_ONCE`, `host::cbv_once`).
     CbvShared,
     CbvOffCard,
+    /// With `VICTORY_CBV_ONCE_CARD` (`host::card_steps::shared_on_card`):
+    /// table constant views given a fill of their own (the first of their
+    /// bytes since their list last wrote title memory), views that joined
+    /// such a fill instead (a fill and a scratch piece saved each), and the
+    /// slots of shared fills the steps done on the card re-pointed.
+    CbvCardAlone,
+    CbvCardShared,
+    CbvCardSlots,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1440,6 +1448,15 @@ pub(crate) fn log(frames: f64) {
              fills those copies took off the card: {:.1}",
             c[C::CbvShared as usize],
             c[C::CbvOffCard as usize],
+        );
+    }
+    let (alone, shared) = (c[C::CbvCardAlone as usize], c[C::CbvCardShared as usize]);
+    if alone + shared > 0.0 {
+        tracing::info!(
+            "  table constant views per frame (VICTORY_CBV_ONCE_CARD): {alone:.0} filled alone, {shared:.0} joined an earlier \
+             view's fill of the same bytes ({:.1} %, fills saved); slots of shared fills re-pointed on the card: {:.1}",
+            100.0 * shared / (alone + shared),
+            c[C::CbvCardSlots as usize],
         );
     }
     // What is compared after submissions, largest first, and how much of

@@ -117,7 +117,9 @@ impl Fills {
 
     /// The fill `(dst, src, len, to)` of a list whose [`Slots`] are `slots`:
     /// bound over a slab, and not to be copied, if it can be (whether it
-    /// was). Else its slot shows its upload memory, as recorded.
+    /// was). Else its slot shows its upload memory, as recorded. (A fill
+    /// several slots show, `FillTo::Slots`, is never bound: it is filled, and
+    /// every one of them shows its upload memory, as recorded.)
     pub(super) fn bind(&mut self, slots: &mut Slots, dst: usize, src: usize, len: usize, to: &Option<card_steps::FillTo>) -> bool {
         let Some(card_steps::FillTo::Slot(heap, index)) = *to else {
             return false;
