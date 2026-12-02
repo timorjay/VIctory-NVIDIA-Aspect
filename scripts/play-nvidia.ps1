@@ -54,8 +54,13 @@ $settings = @{
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     # Device-removed data: only the faulting address (cheapest; breadcrumbs cost time on every submission).
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'faults'; VICTORY_SKIP_PIPELINES = 'none'
-    # Deferred list recording can wash out the whole 3D scene on NVIDIA (7900XTX fork issues #112 and #62).
-    VICTORY_THIN = '0'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'
+    # Thin lists: the title's list calls are written down and translated by 8 threads of ours, so the title's own
+    # threads go on (list/thin.rs). They once washed out the 3D scene (7900XTX fork issues #112 and #62) and here
+    # refused 600-1,100 tables a frame; with VICTORY_CBV_IN_PLACE none is refused. With them on, idle host lists are
+    # kept and their allocators not made again at 30 s (both cycles grew memory 0.5-1 GB a minute). Launches of 2 Dec
+    # at the test spot, 300 s, 2 rounds: 29.6 / 29.4 fps against 27.4 / 27.5, lowest 5 % 28.1 / 28.3 against
+    # 26.1 / 26.6, memory flat, the same draws dropped, the captured frames the same. -More @{VICTORY_THIN='0'}: off.
+    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'
     # Cheap picture fixes, on in both sets:
     # - Overbright views: without rays the light probes keep the sky's light indoors. The fog is bounded by 1.5 times
     #   the light around, and what the title left by 2 times the estimate (was 4; ambient.rs).
