@@ -24,10 +24,24 @@
 //! steps and is a fill of at most `VICTORY_SMALL_FILL_ON_CARD_BYTES` (4096)
 //! bytes, the copy's place is one title memory is not given at submission
 //! (flights may write its source or its destination: `Placed::waits` says
-//! `ForReaders`), and no step left on the CPU reads its destination. That
-//! copy is kept off title memory at submission even if the flights land
-//! before its step is prepared (`Taken::steps` names it, and
-//! `run_deferred` does not count it `free`), as the plan saw it.
+//! `ForReaders`), no step left on the CPU and no other copy at its place
+//! reads its destination ([`reads_title`]), and no refresh of another host
+//! copy than its destination's meets it ([`apart`]). That copy is kept off
+//! title memory at submission even if the flights land before its step is
+//! prepared (`Taken::steps` names it, and `run_deferred` does not count it
+//! `free`), as the plan saw it. So the only things that see its destination
+//! during the submission are the card's work in the queue's order: what
+//! stands ahead of it sees what was there, what stands behind it its bytes.
+//!
+//! The same hole stood open for copies at their place the plan does not let
+//! through: one that flights may write (title memory not given it at
+//! submission) and a second, free one behind it that copies the first's
+//! destination out of title memory, without its bytes, for a step on the CPU
+//! to read. `VICTORY_PLACED_WAITS` refused only where its source is taken
+//! on the CPU for the list (`cpu`). With this switch on, any copy at its
+//! place counts as reading its source on the CPU, and that check runs
+//! whatever `VICTORY_PLACED_WAITS` says. (With the switch off, and without
+//! steps on the card, as before: `place::read_by` has the same narrowing.)
 //!
 //! Why the bytes the card reads are the ones the CPU would have read after
 //! the wait. After the wait the CPU does the steps in order: the fill, ahead
@@ -51,12 +65,10 @@
 //! the copy's bytes where they are known at submission (left out of the plan
 //! with it on): 94 % of the fills waited for in the player's session.
 //!
-//! What differs from the wait: what differs for every submission with such
-//! a copy that does not wait for the flights. Title memory gets the copy's
-//! bytes when the submission lands, not at submission (later submissions
-//! that read them find them declared and wait, or take them to the card),
-//! and a refresh behind the copy of another host copy of its destination
-//! reads title memory without them.
+//! What differs from the wait: title memory gets the copy's bytes when the
+//! submission lands, not at submission (later submissions that read them
+//! find them declared and wait, or take them to the card), as for every
+//! submission with such a copy that does not wait for the flights.
 //!
 //! Counted on a frame line after the steps' (`steps done on the card`):
 //! submissions not held for it, the fills and their bytes; and, with the
@@ -86,7 +98,8 @@ fn most() -> usize {
 const BEHIND: &str = "a step done on the card stands behind a copy at its place and reads or writes its bytes";
 const NOT_SMALL: &str = "a step done on the card ahead of a copy at its place, in its way, is not a small fill (VICTORY_SMALL_FILL_ON_CARD)";
 const FREE: &str = "a copy at its place that title memory takes at submission meets a fill done on the card";
-const CPU_READ: &str = "a step left on the CPU reads what a copy at its place writes, a small fill done on the card ahead of it";
+const CPU_READ: &str = "a step left on the CPU, or another copy at its place, reads what a copy at its place writes, a small fill done on the card ahead of it";
+const ELSEWHERE: &str = "a refresh of another host copy reads what a copy at its place writes, a small fill done on the card ahead of it";
 
 /// For one plan ([`super::plan_in`]): the most bytes of a fill let through
 /// (`None`: the switch is off), and what was let through, by place among
@@ -115,6 +128,41 @@ impl Small {
     pub(super) fn placed(&self) -> impl Iterator<Item = usize> + '_ {
         self.placed.iter().copied()
     }
+
+    /// Whether the switch is on for this plan.
+    pub(super) fn on(&self) -> bool {
+        self.most.is_some()
+    }
+}
+
+/// Whether `d`, left on the CPU, may read title memory in `range` at
+/// submission: as [`reads_on_cpu`] says, and with the switch on also a copy
+/// at its place whatever it says of its source. Such a copy that is free at
+/// its step (no flight in the air writes its source or destination then,
+/// which a landing after the plan can make so) copies its source out of
+/// title memory into title memory (`Placed::prepare`), and what it puts
+/// there is read on the CPU by the steps behind it: a chain through it is a
+/// read of `range` on the CPU.
+pub(super) fn reads_title(small: &Small, d: &Does, range: (usize, usize)) -> bool {
+    reads_on_cpu(d, range) || small.on() && matches!(*d, Does::Placed { src, len, .. } if src < range.1 && range.0 < src + len)
+}
+
+/// After the plan, for the copies let through: whether a refresh in the
+/// submission brings another host copy than the destination's
+/// (`shadow_of`: by address, of the copy at that place) up to date over
+/// what one writes. It would read title memory without the copy's bytes
+/// (kept off it at submission) where the wait gave them; refused.
+pub(super) fn apart(small: &Small, does: &[Does], shadow_of: impl Fn(usize) -> Option<usize>) -> Result<(), &'static str> {
+    for &p in &small.placed {
+        let Does::Placed { dst, len, .. } = does[p] else {
+            continue;
+        };
+        let shadow = shadow_of(p).ok_or(ELSEWHERE)?;
+        if super::elsewhere(does, shadow, dst, dst + len) {
+            return Err(ELSEWHERE);
+        }
+    }
+    Ok(())
 }
 
 /// The copy at its place `p` of `does` meets what `taken` takes to the card;
@@ -144,7 +192,8 @@ pub(super) fn let_through(
         return Err(NOT_SMALL);
     }
     let to = (dst, dst + len);
-    if does.iter().enumerate().any(|(i, d)| i != p && !taken[i] && reads_on_cpu(d, to)) {
+    let seen: &Small = small;
+    if does.iter().enumerate().any(|(i, d)| i != p && !taken[i] && reads_title(seen, d, to)) {
         return Err(CPU_READ);
     }
     small.fills.extend(ahead);
@@ -272,6 +321,52 @@ mod tests {
         assert_eq!(planned(&[fill(9000, 64, true), copy], 4096), (Ok(vec![(0, 0)]), vec![]));
     }
 
+    /// (Found by the random walk below.) A copy at its place that flights may
+    /// write is kept off title memory at submission; a free copy behind it
+    /// copies its destination out of title memory without its bytes, and a
+    /// step on the CPU reads that. With the switch on the plan refuses, so
+    /// the submission waits; with it off, as before.
+    #[test]
+    fn a_free_copy_reading_a_kept_one_is_a_read_on_the_cpu() {
+        let does = [
+            placed(0, 38, 4, true),
+            placed(26, 0, 6, false),
+            fill(26, 7, false),
+            fill(12, 6, true),
+        ];
+        assert_eq!(planned(&does, 6).0, Err(super::super::PLACED_WAITS));
+        assert_eq!(plan_in(&does, 2, false, &mut Small::default(), &mut None), Ok(vec![(3, 0)]));
+        // The second copy may read it whatever the flights say of it.
+        let mut does = does;
+        does[1] = placed(26, 0, 6, true);
+        assert_eq!(planned(&does, 6).0, Err(super::super::PLACED_WAITS));
+        // Reading elsewhere, nothing in the way.
+        does[1] = placed(26, 4, 6, false);
+        assert_eq!(planned(&does, 6), (Ok(vec![(3, 0)]), vec![]));
+    }
+
+    /// A copy let through: another copy at its place that reads what it
+    /// writes, ahead of it or behind, refuses; so does a refresh of another
+    /// host copy over it, and only of another.
+    #[test]
+    fn what_could_see_a_copy_let_through_without_its_bytes_refuses() {
+        let copy = placed(2000, 3000, 64, true);
+        for other in [placed(5000, 2010, 8, false), placed(5000, 2010, 8, true)] {
+            assert_eq!(planned(&[fill(2032, 64, true), copy, other], 4096).0, Err(CPU_READ));
+            assert_eq!(planned(&[other, fill(2032, 64, true), copy], 4096).0, Err(CPU_READ));
+        }
+        let mut small = with(4096);
+        let refresh = |shadow| Does::Refresh { shadow, from: 1990, to: 2001 };
+        let does = [fill(2032, 64, true), copy, refresh(8)];
+        assert_eq!(plan_in(&does, 2, false, &mut small, &mut None), Ok(vec![(0, 0)]));
+        assert_eq!(apart(&small, &does, |p| (p == 1).then_some(7)), Err(ELSEWHERE));
+        assert_eq!(apart(&small, &does, |_| None), Err(ELSEWHERE));
+        let does = [fill(2032, 64, true), copy, refresh(7), Does::Refresh { shadow: 8, from: 2064, to: 3000 }];
+        let mut small = with(4096);
+        assert_eq!(plan_in(&does, 2, false, &mut small, &mut None), Ok(vec![(0, 0)]));
+        assert_eq!(apart(&small, &does, |_| Some(7)), Ok(()));
+    }
+
     /// Counted once per fill, whatever the copies it stands ahead of.
     #[test]
     fn fills_ahead_of_two_copies_count_once() {
@@ -294,7 +389,7 @@ mod tests {
             (seed >> 16) % n
         };
         let (mut through, mut refused) = (0, 0);
-        for _ in 0..20_000 {
+        for _ in 0..60_000 {
             let does: Vec<Does> = (0..2 + random(7))
                 .map(|_| {
                     let (at, other, len) = (random(40) as usize, random(40) as usize, 1 + random(8) as usize);
@@ -331,9 +426,12 @@ mod tests {
                     memory.copy_within(src..src + len, dst);
                 }
             }
-            // Without it: the CPU's steps, with title memory given only the
-            // copies at their place that flights do not write (and none let
-            // through); then the card's, in front of the lists.
+            // Without it: the CPU's steps, with title memory given the copies
+            // at their place that are free at their step, out of title memory:
+            // those flights never wrote, and (`landed`: the flights landed
+            // between the plan and the steps) those they did, but never one
+            // let through. Then the card's, in front of the lists.
+            let landed = random(2) == 0;
             let taken = |i: usize| chosen.iter().any(|c| c.0 == i);
             let mut cpu = start.clone();
             for (i, d) in does.iter().enumerate().filter(|&(i, _)| !taken(i)) {
@@ -343,9 +441,11 @@ mod tests {
                         cpu.copy_within(src..src + len, dst);
                     }
                     Does::Fill { src, len, .. } => assert_eq!(cpu[src..src + len], wanted[i][..], "step {i} of {does:?}"),
-                    Does::Placed { dst, src, len, readers: false, .. } => {
-                        assert!(!small.placed.contains(&i));
-                        cpu.copy_within(src..src + len, dst);
+                    Does::Placed { dst, src, len, readers, .. } => {
+                        assert!(readers || !small.placed.contains(&i));
+                        if !readers || landed && !small.placed.contains(&i) {
+                            cpu.copy_within(src..src + len, dst);
+                        }
                     }
                     _ => {}
                 }
