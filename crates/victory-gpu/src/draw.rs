@@ -495,6 +495,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// The far tables kept that the list bound (`VICTORY_FAR_TABLES`;
+    /// `crate::descriptor::host::far`): title heap, copy; given back with
+    /// its dynamic slots.
+    far_held: Vec<(usize, u32)>,
     /// The block of them the list's tables are handed out of now
     /// (`VICTORY_LIST_BLOCKS`, [`take_slots`]): its place in `dynamic`, and
     /// its next free slot.
@@ -627,6 +631,7 @@ pub(crate) fn bind_line(frames: f64) {
 
 impl Drop for State {
     fn drop(&mut self) {
+        crate::descriptor::release_far(&self.far_held);
         // (`VICTORY_DYN_BLOCKS`: under one take of each heap's lock.)
         if crate::descriptor::host::dyn_blocks() {
             return crate::descriptor::release_dynamic_all(&self.dynamic);
@@ -646,9 +651,12 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.far_held.is_empty() {
             return;
         }
+        // (The far tables it bound may be made again or let go from now on.)
+        crate::descriptor::release_far(&self.far_held);
+        self.far_held.clear();
         if self.tables_gone {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
@@ -1642,6 +1650,11 @@ impl State {
         let mut direct_ready = std::mem::take(&mut self.direct_ready);
         let mut root_srv_slots = std::mem::take(&mut self.root_srv_slots);
         let mut root_uav_slots = std::mem::take(&mut self.root_uav_slots);
+        // (The far tables it bound go back here, as the drop below would
+        // give them back.)
+        let mut far_held = std::mem::take(&mut self.far_held);
+        crate::descriptor::release_far(&far_held);
+        far_held.clear();
         fresh_tables.clear();
         direct_ready.clear();
         root_srv_slots.clear();
@@ -1651,6 +1664,7 @@ impl State {
         self.direct_ready = direct_ready;
         self.root_srv_slots = root_srv_slots;
         self.root_uav_slots = root_uav_slots;
+        self.far_held = far_held;
         self.pipeline = pipeline as usize;
     }
 
@@ -4779,9 +4793,14 @@ impl State {
         }
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
-        // title's slots there have no host slot of their own.
+        // title's slots there have no host slot of their own. (With
+        // `VICTORY_FAR_TABLES` such a table is noted in `past` too, made afresh
+        // for other reasons as well or not: kept across lists if only for
+        // this.)
+        let far = crate::descriptor::host::far::on();
+        let mut past: Few<u8, 16> = Few::default();
         for u in used.iter().filter(tables) {
-            if fresh.contains(&u.slot) {
+            if fresh.contains(&u.slot) && (!far || past.contains(&u.slot)) {
                 continue;
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
@@ -4795,9 +4814,14 @@ impl State {
                 continue;
             };
             if index >= host.count() {
-                fresh.push(u.slot);
-                #[cfg(feature = "diagnostics")]
-                PAST_AT[(index >> 17).min(PAST_AT.len() as u32 - 1) as usize].add(1);
+                if far {
+                    past.push(u.slot);
+                }
+                if !fresh.contains(&u.slot) {
+                    fresh.push(u.slot);
+                    #[cfg(feature = "diagnostics")]
+                    PAST_AT[(index >> 17).min(PAST_AT.len() as u32 - 1) as usize].add(1);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4920,8 +4944,30 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (used.as_ptr() as usize, used.len(), STORES.get(), TESTED_DEPTH.get().0);
+            // (`VICTORY_FAR_TABLES`: a table made afresh only for reaching past
+            // the host heap's end, not made in this list yet, is bound from a
+            // copy kept of the same records (or of the same but its constant
+            // buffer views, made again), or made into slots kept for such
+            // tables, `crate::descriptor::host::far`; brought up to date below
+            // as a table made in the list is. Not one made afresh for a 16-bit
+            // view shown converted, or for constants of its own: as before.)
+            if far && past.contains(&slot) && !self.fresh_tables.contains_key(&key) {
+                use crate::descriptor::host::far::{Why, bind, excluded};
+                let halves = half.iter().any(|&(s, _)| s == slot);
+                let constants = used.iter().any(|u| u.root == RootType::Table && u.slot == slot && u.kind == ResourceType::Cbv)
+                    && (!in_place || indexed.iter().any(|index| index.table_slot == slot));
+                if halves || constants {
+                    excluded(if halves { Why::Halves } else { Why::Constants });
+                } else if let Some(first) = bind(host, std::ptr::from_ref(heap) as usize, table, n, &mut self.far_held) {
+                    self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default(), far: true });
+                }
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
+                // (A far table kept: its constant buffer views are brought up
+                // to date here too, every one of them, as a table made afresh
+                // copied every one.)
+                let far_copy = known.far;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && entries().all(|u| u.kind != ResourceType::Uav);
@@ -4937,7 +4983,7 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                for u in entries().filter(|u| u.kind != ResourceType::Cbv) {
+                for u in entries().filter(|u| far_copy || u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
@@ -4948,10 +4994,27 @@ impl State {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && let Some(kind) = view_kind(&view)
-                    {
-                        readable(list, kind, &view);
+                    if let Some(view) = crate::descriptor::view(handle) {
+                        if let Some(kind) = view_kind(&view) {
+                            readable(list, kind, &view);
+                        } else if far_copy && matches!(view, View::Constant(..)) {
+                            readable(list, ResourceType::Cbv, &view);
+                        }
+                    }
+                }
+                if far_copy {
+                    // The constant buffer views no entry names and no index
+                    // picks (a program may index past its entries).
+                    for k in 0..n {
+                        if entries().any(|u| u.table_offset_dwords / 8 == k) || selected.binary_search(&k).is_ok() {
+                            continue;
+                        }
+                        let handle = table + u64::from(k) * 32;
+                        if crate::descriptor::record_at(handle).is_some_and(crate::descriptor::names_constant)
+                            && let Some(view) = crate::descriptor::view(handle)
+                        {
+                            readable(list, ResourceType::Cbv, &view);
+                        }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -4978,7 +5041,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default(), far: false });
             crate::slow_calls::fresh_table();
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
@@ -6077,6 +6140,11 @@ struct FreshTable {
     /// again took memory for its first reader.)
     epoch: u64,
     ready: Few<((usize, usize, bool, usize), bool), 2>,
+    /// A far table kept across lists (`VICTORY_FAR_TABLES`), not made in
+    /// this list: its constant buffer views show their host copies, brought
+    /// up to date by every draw that binds it, as a table kept in place has
+    /// them (`VICTORY_CBV_IN_PLACE`), not copies of the list's own.
+    far: bool,
 }
 
 /// Whether direct table entries are left as they are when nothing they
