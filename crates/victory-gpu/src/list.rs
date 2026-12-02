@@ -412,6 +412,26 @@ fn idle_ms() -> u64 {
 /// lists idle 30 s small.
 #[cfg(windows)]
 fn idle_ms_for(set: Option<&str>, thin: bool) -> u64 {
+    allocator_trim_ms_for(set, thin)
+}
+
+/// How old a host list's command allocator may grow before its reset makes
+/// it again (`crate::host`'s `allocator_trim_ms`, `VICTORY_ALLOCATOR_TRIM_S`),
+/// from the variable's value (`set`) and whether thin lists are asked for:
+/// the value in seconds; unset or unreadable, 30, and with thin lists 0
+/// (never). Read the same way as [`idle_ms_for`].
+///
+/// Why not with thin lists (runs thinfix-thin and thinfix-thintrim of
+/// 2026-12-02, 300 s each at the test spot, thin lists with their idle lists
+/// kept): with the trim, private memory still grew 728 MB a minute and host
+/// lists were made again in bursts every 30-31 s (the circulating lists'
+/// allocators were made at the load and come of age together, and with thin
+/// lists their resets fall on the threads that translate, behind the title);
+/// with it off, 22 MB a minute, no bursts, 30.0 fps median and 29.8 at the
+/// lowest 5 % against 29.6 and 26.4. The allocators then stay as large as
+/// the largest recording each took, which the memory line showed flat.
+#[cfg(windows)]
+pub(crate) fn allocator_trim_ms_for(set: Option<&str>, thin: bool) -> u64 {
     match set.and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(s) => s * 1000,
         None if thin => 0,
@@ -3308,6 +3328,16 @@ mod tests {
         assert_eq!(idle_ms_for(None, true), 0);
         assert_eq!(idle_ms_for(Some("x"), true), 0);
         assert_eq!(idle_ms_for(Some("30"), true), 30_000);
+    }
+
+    /// The allocators' trim: 30 s, or the value asked for; with thin lists
+    /// never unless asked for.
+    #[test]
+    fn allocators_are_made_again_at_30_s_and_with_thin_lists_never() {
+        assert_eq!(allocator_trim_ms_for(None, false), 30_000);
+        assert_eq!(allocator_trim_ms_for(Some("0"), false), 0);
+        assert_eq!(allocator_trim_ms_for(None, true), 0);
+        assert_eq!(allocator_trim_ms_for(Some("30"), true), 30_000);
     }
 
     /// Part 3's P9: newer lists' 0x470 is `OMSetSampleMaskX`

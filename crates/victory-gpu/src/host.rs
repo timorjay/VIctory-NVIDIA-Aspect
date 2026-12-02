@@ -1628,11 +1628,13 @@ mod tests {
 /// title list comes next, so in time each held the largest one's room
 /// (findings: lists' allocators 9 GB of an AMD PC's 40-46 GB; upstream of
 /// trustno1-coder/VIctory-NVIDIA, 1,600 allocators held about 2.3 GB). Made
-/// again, it holds what the last 30 s of recordings needed.
+/// again, it holds what the last 30 s of recordings needed. With thin lists
+/// and the variable unset: never (`list::allocator_trim_ms_for`).
 fn allocator_trim_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
     *MS.get_or_init(|| {
-        std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30) * 1000
+        let set = std::env::var("VICTORY_ALLOCATOR_TRIM_S").ok();
+        crate::list::allocator_trim_ms_for(set.as_deref(), crate::list::thin::wanted())
     })
 }
 
