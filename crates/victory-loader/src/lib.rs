@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 // The title's cache-line write-backs counted at load (plan item M2).

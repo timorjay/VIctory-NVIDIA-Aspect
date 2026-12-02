@@ -21,6 +21,9 @@ mod fast;
 pub use victory_gpu::frame_phase;
 
 pub mod modules;
+// Native 1:1 mouse aiming and vehicle input (ported from trustno1-coder/VIctory-NVIDIA 2f0b541b and later).
+#[cfg(windows)]
+pub mod mousehook;
 mod registry;
 pub mod runtime;
 // LOCAL (ReTerryDavis/ReVIctory, zeex64): calls of ours in the title's texture level pump

@@ -238,6 +238,8 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    // The native mouse (`VICTORY_MNK=1`) reads raw mouse motion sent to the window.
+    super::gameinput::register_raw_mouse(hwnd);
 }
 
 extern "system" fn window_proc(
@@ -249,6 +251,8 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        // The native mouse lets the cursor go at once.
+        super::gameinput::on_window_unfocused(hwnd);
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -261,6 +265,9 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    if super::gameinput::native_mouse_active() && let Some(result) = native_mouse(hwnd, message, wparam, lparam) {
+        return result;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
@@ -270,6 +277,49 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// The native mouse's share of the window's messages (`VICTORY_MNK=1`, ported
+/// from trustno1-coder/VIctory-NVIDIA): raw motion while the mouse is captured,
+/// the cursor hidden then, capture on a click and its release on focus loss,
+/// and the wheel for the weapon wheel. `Some`: the message is handled and the
+/// title does not see it.
+fn native_mouse(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    use super::gameinput as input;
+
+    match message {
+        wm::WM_SETCURSOR if (lparam & 0xffff) == wm::HTCLIENT as isize => {
+            // SAFETY: a system cursor.
+            unsafe {
+                wm::SetCursor(if input::mouse_captured() {
+                    std::ptr::null_mut()
+                } else {
+                    wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
+                });
+            }
+            return Some(1);
+        }
+        wm::WM_INPUT if input::mouse_captured() => {
+            input::on_raw_input(hwnd, lparam);
+            // The system's cleanup of the input, which `WM_INPUT` asks of every window.
+            // SAFETY: the message as the system sent it.
+            return Some(unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) });
+        }
+        wm::WM_KILLFOCUS => input::on_window_unfocused(std::ptr::null_mut()),
+        wm::WM_NCDESTROY => input::on_window_unfocused(hwnd),
+        wm::WM_ACTIVATEAPP if wparam == 0 => input::on_window_unfocused(std::ptr::null_mut()),
+        wm::WM_LBUTTONDOWN if input::on_client_lbutton_down(hwnd) => return Some(0),
+        wm::WM_LBUTTONUP => input::on_mouse_button_up(1),
+        wm::WM_RBUTTONUP => input::on_mouse_button_up(2),
+        wm::WM_MBUTTONUP => input::on_mouse_button_up(4),
+        wm::WM_MOUSEWHEEL if input::mouse_captured() => {
+            input::on_mouse_wheel(((wparam >> 16) as u16) as i16);
+            return Some(0);
+        }
+        wm::WM_MOVE | wm::WM_SIZE => input::refresh_cursor_clip(hwnd),
+        _ => {}
+    }
+    None
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
