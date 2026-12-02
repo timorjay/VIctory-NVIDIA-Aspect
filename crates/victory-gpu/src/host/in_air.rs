@@ -49,6 +49,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
+// Page mapping calls over what flights in the air declared they write.
+mod remaps;
+pub(crate) use remaps::remapped;
+
 /// Title queues told apart; flights of more count as not known.
 const QUEUES: usize = 16;
 
@@ -160,6 +164,7 @@ struct Order {
     /// neither; on memory values by a flight's write, by none.
     passed: [u64; 5],
     logged: u64,
+    remaps: remaps::Remaps,
 }
 
 impl Order {
@@ -388,7 +393,7 @@ pub(super) fn waited(kind: &'static str, at: usize, us: u64) {
 }
 
 /// For the frame-rate line: the waits for flights over reads by queue, and
-/// the queues' waits passed.
+/// the queues' waits passed; then the page mapping calls over flights.
 pub(super) fn line(frames: f64) {
     with(|o| {
         let waits = std::mem::take(&mut o.waits);
@@ -433,6 +438,7 @@ pub(super) fn line(frames: f64) {
                 per(passed[4]),
             );
         }
+        remaps::line(o, frames);
     });
 }
 

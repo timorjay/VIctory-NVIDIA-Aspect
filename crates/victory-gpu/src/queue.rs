@@ -1440,6 +1440,10 @@ extern "system" fn copy_page_mappings(
             map(to, from, len)
         }
     };
+    // Diagnostics: the spans mapped or unmapped (address, bytes), for the
+    // count of those under flights in the air (`crate::host::in_air`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut remapped: Vec<(u64, u64)> = Vec::new();
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
             continue;
@@ -1458,9 +1462,15 @@ extern "system" fn copy_page_mappings(
                 3 => true,
                 _ => false,
             };
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if r.kind < 3 && len > 0 {
+                remapped.push((at, len));
+            }
             at += len;
         }
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::host::in_air::remapped(this as usize, &remapped, _flags);
     // Aside, unless a page it maps over is in the pool it maps from: the
     // pages come from the pool when the thread maps them, not when asked.
     #[cfg(windows)]
