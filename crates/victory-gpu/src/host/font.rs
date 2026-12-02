@@ -20,8 +20,10 @@ pub(super) const GLYPH: (u32, u32) = (5, 7);
 /// below.
 pub(super) const CELL: (u32, u32) = (6, 9);
 
-/// Seven rows of five dots, the leftmost the highest bit. Small letters are
-/// the caller's to make capitals; a character without a picture is a box.
+/// Seven rows of five dots, the leftmost the highest bit. Small letters
+/// have pictures of their own (the overlay's two columns use them; the
+/// numbers panel makes its letters capitals); a character without a picture
+/// is a box.
 #[rustfmt::skip]
 pub(super) const fn glyph(c: u8) -> [u8; 7] {
     match c {
@@ -77,6 +79,34 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
         b',' => [0, 0, 0, 0, 0b01100, 0b00100, 0b01000],
         b'!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
         b'?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0, 0b00100],
+        b'a' => [0, 0, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111],
+        b'b' => [0b10000, 0b10000, 0b10110, 0b11001, 0b10001, 0b10001, 0b11110],
+        b'c' => [0, 0, 0b01110, 0b10000, 0b10000, 0b10001, 0b01110],
+        b'd' => [0b00001, 0b00001, 0b01101, 0b10011, 0b10001, 0b10001, 0b01111],
+        b'e' => [0, 0, 0b01110, 0b10001, 0b11111, 0b10000, 0b01110],
+        b'f' => [0b00110, 0b01001, 0b01000, 0b11100, 0b01000, 0b01000, 0b01000],
+        b'g' => [0, 0b01111, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
+        b'h' => [0b10000, 0b10000, 0b10110, 0b11001, 0b10001, 0b10001, 0b10001],
+        b'i' => [0b00100, 0, 0b01100, 0b00100, 0b00100, 0b00100, 0b01110],
+        b'j' => [0b00010, 0, 0b00110, 0b00010, 0b00010, 0b10010, 0b01100],
+        b'k' => [0b10000, 0b10000, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010],
+        b'l' => [0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        b'm' => [0, 0, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001],
+        b'n' => [0, 0, 0b10110, 0b11001, 0b10001, 0b10001, 0b10001],
+        b'o' => [0, 0, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110],
+        b'p' => [0, 0, 0b11110, 0b10001, 0b11110, 0b10000, 0b10000],
+        b'q' => [0, 0, 0b01101, 0b10011, 0b01111, 0b00001, 0b00001],
+        b'r' => [0, 0, 0b10110, 0b11001, 0b10000, 0b10000, 0b10000],
+        b's' => [0, 0, 0b01110, 0b10000, 0b01110, 0b00001, 0b11110],
+        b't' => [0b01000, 0b01000, 0b11100, 0b01000, 0b01000, 0b01001, 0b00110],
+        b'u' => [0, 0, 0b10001, 0b10001, 0b10001, 0b10011, 0b01101],
+        b'v' => [0, 0, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        b'w' => [0, 0, 0b10001, 0b10001, 0b10101, 0b10101, 0b01010],
+        b'x' => [0, 0, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001],
+        b'y' => [0, 0, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
+        b'z' => [0, 0, 0b11111, 0b00010, 0b00100, 0b01000, 0b11111],
+        b'%' => [0b11000, 0b11001, 0b00010, 0b00100, 0b01000, 0b10011, 0b00011],
+        b'\'' => [0b01100, 0b00100, 0b01000, 0, 0, 0, 0],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
     }
 }
@@ -114,7 +144,8 @@ mod tests {
     fn the_pictures_fit_and_differ() {
         let all: Vec<u8> = (b'0'..=b'9')
             .chain(b'A'..=b'Z')
-            .chain(*b"./- ><*:_=()+,!?")
+            .chain(*b"./- ><*:_=()+,!?%'")
+            .chain(b'a'..=b'z')
             .collect();
         for (i, a) in all.iter().enumerate() {
             assert!(drawable(*a), "{} has a picture", *a as char);
@@ -127,8 +158,8 @@ mod tests {
                 assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
             }
         }
-        assert!(drawable(b'm'), "small letters are drawn as capitals");
-        for c in [b'#', b'%', 0xE9] {
+        assert_ne!(glyph(b'm'), glyph(b'M'), "small letters have pictures of their own");
+        for c in [b'#', b'|', 0xE9] {
             assert!(!drawable(c), "{c:#x} has no picture");
         }
     }
@@ -140,6 +171,8 @@ mod tests {
         assert_eq!(glyph(b'.'), [0, 0, 0, 0, 0, 12, 12]);
         assert_eq!(glyph(b'-')[3], 31);
         assert_eq!(glyph(b' '), [0; 7]);
+        assert_eq!(glyph(b'l'), [12, 4, 4, 4, 4, 4, 14]);
+        assert_eq!(glyph(b'%')[0], 24);
     }
 
     /// Each format's two pixels are as wide as one of its pixels, and differ.

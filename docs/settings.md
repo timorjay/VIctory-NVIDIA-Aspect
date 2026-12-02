@@ -520,11 +520,18 @@ Also in, off by default:
   captured when that file appears, as with F9; `VICTORY_CAPTURE_POWERS_UNTIL=<n>`
   leaves out the powers of two above frame n. `scripts\autotest.ps1` uses both.
 - `VICTORY_OVERLAY=1` (`play-nvidia.ps1 -Overlay`): a box at the top left of the
-  picture, black at 50 % opacity with outlined white letters, of fps and ms a
-  frame, draws and those dropped, video memory in use of the budget, and host
-  pipelines being made, painted again once a second. Captures never show it.
-  `scripts\autotest.ps1` and `ab.ps1` turn it on in every run since
-  2026-11-30 (`-NoOverlay`: off).
+  picture, dark at 60 % opacity, a line each with a dim label and its value:
+  build and time since the start, card, output and window sizes, render scale and
+  upscaler asked for, fps (red below 30) and 1 % low, ms a frame and the longest,
+  draws and host pipelines being made, CPU use (the process's and the system's),
+  the submitting thread's preparing and waiting times, the three busiest threads,
+  the card's 3D load, video memory in use of the budget and the card's own use,
+  the process's and the PC's memory, then dropped draws, shared memory and the
+  A/B keys. Read and painted again once a second on a thread of its own (lowest
+  priority). Captures never show it. `scripts\autotest.ps1` and `ab.ps1` turn it
+  on in every run since 2026-11-30 (`-NoOverlay`: off).
+  `VICTORY_OVERLAY_COUNTERS=0` leaves out its reading of Windows' GPU counters
+  (the 3D load and the card's own memory use).
 - Picture switches to judge by eye (2026-11-30; [CHANGES.md](../CHANGES.md)):
   - `VICTORY_WAITING_AGAIN=1`: a texture whose view is written again, in a
     later frame, into a slot that waits for it gets its host copy then (the
