@@ -162,6 +162,13 @@ $settings = @{
     # 27.15 fps (n.s.), p95 lower; the best of the four card-side shader switches, none of which moved the frame
     # clearly (WAVE_MEETINGS_LEAN, DISJOINT_BARRIERS, WATERFALL_SHAPE +0.15 to +0.3, all four +0.15: off). Shader key.
     VICTORY_LEAN_EXCHANGES = '3'
+    # 1 GB of the title's memory windows (its own allocator's vertices, indices and constants, read by the card over
+    # the bus every frame: 704 windows, 2.9 GB) kept on the card. On the old base it took 2.4 ms off the card and
+    # nothing off the frame; with the night's cuts the card sets the frame more often. Launches of 2 Dec, 2 rounds each
+    # against the launcher (4): 27.3 -> 28.15 fps with 1 GB (+0.9; lowest 5 % 27.0-27.5, p95 36.4-37.1 ms; +0.9 GB of
+    # video memory), 27.85 with 2 GB (+1.8 GB). A window goes to the card only while a fifth of its budget is free:
+    # textures keep their room, and near the budget later windows stay in the PC's memory as before.
+    VICTORY_CARD_WINDOWS_MB = '1024'
     # Not VICTORY_JOIN_HELD (plan item M3, -0.4 ms of frame in-run): with it, draws were dropped for want of
     # dynamic descriptor slots, thousands at loading and 17-28 a frame in play (1 Dec, counted on the tables line),
     # also with its wait while slots are short. Off until that is fixed.
