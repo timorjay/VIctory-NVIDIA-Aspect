@@ -269,8 +269,8 @@ on each, for 2.6 ms of frame: nearer a quarter). To settle with a measured delay
 
 | # | Item | Status |
 |---|---|---|
-| 11 | Memory Integrity | checked 30 Nov: virtualization-based security **running**, Memory Integrity (HVCI) **not** running. Turning VBS off is the user's call (a Windows setting) |
-| 28 | Hardware GPU scheduling and SMT, one run each | HAGS not set (the Windows default, off on Windows 10); the user's call; also T2 |
+| 11 | Memory Integrity | checked 30 Nov: virtualization-based security **running**, Memory Integrity (HVCI) **not** running. Dropped 2 Dec: no Windows setting is a fix, since users can't be expected to change theirs; the gain has to be the runtime's own |
+| 28 | Hardware GPU scheduling and SMT, one run each | HAGS not set (the Windows default, off on Windows 10). Dropped 2 Dec with #11: no system setting is a fix |
 | 1 | Thin lists (`VICTORY_THIN=1`, then `VICTORY_THIN_THREADS=6`), whole runs (toggling `ASYNC_SUBMIT` in a run ends the title). The launcher keeps 0 after whiteout on an AMD fork; three NVIDIA forks run it (edsuuu 25.3 -> 27.5 fps). Watch whiteout, noise on clothes (P3 fixes it), dynamic slots | to measure: launch A/B, before P3; highest-scored code item (6.4) |
 | P6 | `VICTORY_PICKED_WRITES=1` (torn, flashing skinned triangles) | to measure: in-run A/B and captures |
 | 19 | `VICTORY_FORWARD_PLACED` alone (-1.54, -1.11 ms in the split run) | to measure; may overlap T1 |
@@ -346,7 +346,7 @@ reading system memory at about 23 GB/s against 720 GB/s; PR #2734 (RTX 4090) a c
 | Title memory used in place on the RTX 5070; a "zero duplication" memory rewrite; a move to unified-memory hardware or a Mac for fps | **not taken** (measured slower everywhere) |
 | Bindless descriptors (#3), one raw view over title memory (#5), coherence by demand (#18) | already in section 9 (step 3): the structural changes that aim at where the time goes |
 | Upstream PR #3102's discrete-card mode: an image of title memory kept in video memory, changes found on the card (-46 % to -50 % a submission, synthetic, RTX 5070 Ti; open, unmerged, no in-game figure) | **to watch**; it acts on the submitting thread, so it matters once thin lists (#1) move the wall there: look again after #1 |
-| Settle the bus question here: one run with the graphics slot at PCIe 4.0 x8 in the BIOS (if fps does not move, the bus is no limit) | the user's (a BIOS setting): with the system settings, after the code list |
+| Settle the bus question here: one run with the graphics slot at PCIe 4.0 x8 in the BIOS (if fps does not move, the bus is no limit) | the user's (a BIOS setting): a diagnostic only, later if the bus question is still open (the other system settings were dropped 2 Dec) |
 
 ### 9.5.1 Leila (part 3.5, added 30 Nov)
 
@@ -506,7 +506,7 @@ The overlay's DROPPED number (draws and dispatches not run on the host) is about
 | 20b | PlayStation button prompts (12.2), before the session at the player's request (1 Dec): `VICTORY_PROMPTS` auto/xbox/playstation, Sony pads read directly, the prompt movie rebuilt and handed over at the title's read; the brief's five commits. Merged (`3f83fa6`), `VICTORY_PROMPTS=auto` in the launcher; tests pass (clippy stops at victory-gpu's older lints, row 25) | built; checks in the session |
 | 21 | **The player's session** (one hour, prepared build and settings; `VICTORY_AB=keys` flips three A/B switches in place): indoor reflections (`AMBIENT_REFLECT` vs `REFLECT_MOST`); blinkers with `WAITING_AGAIN`, `LAZY_TEXTURES=0`; hair edges with `EARLY_DEPTH`; the phone call's voice and audio by ear; `AMBIENT_ALPHA=4` indoors; the overlay at 50 %; the black-glass fix in play; flicker with `AMBIENT_TYPICAL_BOUND`; part 5 P3's foliage and ghosting with and without `-RayTracing`; `PAIRED_FOR` ghosting; bodies near people with `FILL_TITLE=1`; whatever rows 3-13 changed in the picture; far vehicles and boats turning flat lime green (with `WC_NO_BACK`, seen in cxchhh; if seen, Biskwit's narrower `WC_ON_CARD`, 12.4 #5, keeps most of its gain); the PlayStation prompts' checks 2-9 (row 20b) and how Settings > Controls labels are drawn | - | after the speed items |
 | 23 | Docs (CHANGES, settings, cpu-switches) | - | with each batch |
-| 24 | System settings: VBS, HAGS, SMT, PCIe x8 | - | after the code list |
+| 24 | PCIe x8 run (a diagnostic; VBS, HAGS and SMT dropped 2 Dec) | - | later, if still relevant |
 | 25 | Clippy's older lints (CI red); upstream PR #4635 (present pace) | - | later |
 
 **Done in this list:** `HEAP_HOOKS` removed (slower, -0.8 fps; its generated site tables failed the asset policy; `4275911`). Chain 15's in-run groups (results in the log); the launch A/Bs of `HEAP_HOOKS` (-0.8 fps, slower), `GUARD_REST=500`, `HASH_WIDE`, `LOCK_SPREAD`, `JOIN_PARTS` 4 and `SUBMIT_FRAMES` 3 (no difference; all stay as they were); part 5's ports (precompiled compute pipelines on; `RELAY_EACH`, `TABLED_BITS` noise, off), pushed `8e5abac`. Measured in the old order: `CBV_IN_PLACE` (off), `TITLE_HIGHEST` (off), the repo watch (off but `WAIT_RESIDENT=textures`; two again in row 1), the copy-destination barriers and the driver stamp (on, `cf2513b`), T5 dropped (0.2 of 8 ms of resets off the reaper), `FILL_TITLE` (no frame cost; picture in the session).
@@ -642,3 +642,4 @@ night's set the wait chain alternates between the card (7-19 ms of a 28-29 ms ch
 | 2026-12-02 | The repo watch of 1-2 Dec: four ports (the depth-plane twins' barriers, the LDS atomic loop on, `TEXTURE_STAGE_SHORT` and `GUARD_SHARDS` off). History rewritten upstream of this work; local commits moved onto it and pushed (`16c0745c`). Section 12.5 is the order now |
 | 2026-12-02 | Part 9 (night): six cuts on in the launcher (`7fccc4ab`); the slow list calls traced to tables past the host heap's end; `FAR_TABLES`, `GUARD_PAGES`, `HEAP_PASS_AHEAD`, `WC_NO_BACK_KB=64`, `SUBMIT_FRAMES=2` and the card's shader switches measured and left off; the overlay panel; section 12.6 is the order now |
 | 2026-12-02 | Morning: `CARD_WINDOWS_MB=1024` in the launcher (27.3 -> 28.15 fps); `SMALL_FILL_ON_CARD` (with the chain its random test found) and `PLACED_READS_TITLE` built, off; `FORWARD_PLACED`, `DYNAMIC_SLOTS=393216` measured and left off; the playtest cache prepared |
+| 2026-12-02 | The owner dropped the system settings (VBS or the hypervisor off, HAGS on, SMT off): users can't be expected to change their Windows settings, and a gain from them would not be the runtime's own. Only the PCIe x8 run stays, as a diagnostic for later |
