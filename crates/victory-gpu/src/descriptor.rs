@@ -661,6 +661,9 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    // The slots written since are due now: the texture pass ahead of the
+    // lists runs over them (`VICTORY_HEAP_PASS_AHEAD`; nothing waits here).
+    crate::draw::heap_pass_ahead();
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
