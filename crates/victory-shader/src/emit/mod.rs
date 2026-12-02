@@ -506,7 +506,8 @@ pub fn early_depth_counts() -> [u64; 5] {
 /// between host waves left out, an exchange of the halves' answers taken from an earlier one
 /// ([`lean_exchanges`]), an atomic addition on LDS of a negated value made a compare-exchange
 /// loop ([`lds_atomic_sub_loop`]), an image store of one packed word stored as an integer
-/// (`VICTORY_PACKED_WORD_STORE`, `packed.rs`).
+/// (`VICTORY_PACKED_WORD_STORE`, `packed.rs`), a node test of a shadow-ray program answered
+/// occluded while the structures are not built (`VICTORY_SHADOW_RAYS_OCCLUDED`, `intersect.rs`).
 pub(crate) const SHAPED: usize = 0;
 pub(crate) const DISJOINT: usize = 1;
 pub(crate) const UNORDERED: usize = 2;
@@ -516,8 +517,9 @@ pub(crate) const LEAN: usize = 5;
 pub(crate) const ANSWERED: usize = 6;
 pub(crate) const SUB_LOOPS: usize = 7;
 pub(crate) const PACKED: usize = 8;
+pub(crate) const OCCLUDED: usize = 9;
 
-static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static SWITCH_COUNTS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 pub(crate) fn switch_counted(what: usize) {
     SWITCH_COUNTS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -525,11 +527,11 @@ pub(crate) fn switch_counted(what: usize) {
 
 /// What the translation's card-side switches did since the start, by [`SHAPED`],
 /// [`DISJOINT`], [`UNORDERED`], [`PAIRED`], [`LOOPED`], [`LEAN`], [`ANSWERED`],
-/// [`SUB_LOOPS`] and [`PACKED`]: the one way
+/// [`SUB_LOOPS`], [`PACKED`] and [`OCCLUDED`]: the one way
 /// a run can show that they acted, as the card's time alone cannot. Translations served from
 /// the shader cache are not counted, and a program emitted in several forms before one is kept
 /// counts in each.
-pub fn switch_counts() -> [u64; 9] {
+pub fn switch_counts() -> [u64; 10] {
     SWITCH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -775,12 +777,14 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    // (whether its rays are shadow rays, answered occluded while the structures are not
+    // built: `VICTORY_SHADOW_RAYS_OCCLUDED`)
+    lower::intersect::for_program(container, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
-    }
+    })
 }
 
 /// The program of container `c` as this host runs it: the console program, but for the

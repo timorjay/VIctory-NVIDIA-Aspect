@@ -77,17 +77,17 @@ pub(crate) fn line(_frames: f64) {
 /// For the frame-rate line (`split_line`): what the translation's card-side switches
 /// (`VICTORY_WATERFALL_SHAPE`, `VICTORY_DISJOINT_BARRIERS`, `VICTORY_WAVE_MEETINGS_LEAN`,
 /// `VICTORY_WAVE64_PAIRED`, `VICTORY_LDS_LOOP_ATOMICS`, `VICTORY_LEAN_EXCHANGES`,
-/// `VICTORY_LDS_ATOMIC_SUB_LOOP`, `VICTORY_PACKED_WORD_STORE`) did in the programs translated
-/// so far, when that changed. They are read once and keyed in the cache, so this is the line
+/// `VICTORY_LDS_ATOMIC_SUB_LOOP`, `VICTORY_PACKED_WORD_STORE`, `VICTORY_SHADOW_RAYS_OCCLUDED`)
+/// did in the programs translated so far, when that changed. They are read once and keyed in the cache, so this is the line
 /// that shows a run with one on translated with it (a cold or new key: what the cache serves
 /// is not counted).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn switches_line(_frames: f64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let [shaped, disjoint, unordered, paired, looped, lean, answered, sub_loops, packed] =
-        victory_shader::emit::switch_counts();
-    let total =
-        shaped + disjoint + unordered + paired + looped + lean + answered + sub_loops + packed;
+    let counts = victory_shader::emit::switch_counts();
+    let [shaped, disjoint, unordered, paired, looped, lean, answered, sub_loops, packed, occluded] =
+        counts;
+    let total: u64 = counts.iter().sum();
     if total > 0 && LAST.swap(total, Ordering::Relaxed) != total {
         tracing::info!(
             "card-side switches of the translation, in programs translated so far: {shaped} waterfall loops proven by their shape \
@@ -97,7 +97,8 @@ pub(crate) fn switches_line(_frames: f64) {
              atomic in a loop (VICTORY_LDS_LOOP_ATOMICS), {lean} meetings of the host waves' exchanges left out and {answered} \
              exchanges of their answers taken from an earlier one (VICTORY_LEAN_EXCHANGES), {sub_loops} atomic additions on \
              LDS of a negated value made compare-exchange loops (VICTORY_LDS_ATOMIC_SUB_LOOP), {packed} image stores of \
-             one packed word stored as an integer (VICTORY_PACKED_WORD_STORE)"
+             one packed word stored as an integer (VICTORY_PACKED_WORD_STORE), {occluded} ray node tests of shadow programs \
+             answered occluded (VICTORY_SHADOW_RAYS_OCCLUDED)"
         );
     }
 }
@@ -190,6 +191,9 @@ fn build() -> [u8; 32] {
             // Saul5662: an image store of one packed word to all four channels stored as an
             // integer, bit for bit (R9G9B9E5 in R32_UINT; emit/packed.rs).
             "VICTORY_PACKED_WORD_STORE",
+            // After Stas Darevskiy: shadow rays answered occluded while the structures are not
+            // built (emit/intersect.rs).
+            "VICTORY_SHADOW_RAYS_OCCLUDED",
             // The host waves' exchanges with one meeting, their answers exchanged once
             // (emit/exchange.rs; the one-meeting exchange named in trustno1-coder 89cfae29).
             "VICTORY_LEAN_EXCHANGES",

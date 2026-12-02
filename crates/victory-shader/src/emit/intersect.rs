@@ -63,9 +63,84 @@ struct Ray {
 /// misses every node. While the structure builder is off the structures are
 /// never built, and a walk of what lies in their memory is not the console's.
 fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BVH_MISS.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1"))
 }
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`bvh_miss`], for its thread only.
+    pub(in crate::emit) static TEST_BVH_MISS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`shadow_rays_occluded`], for its thread only.
+    pub(in crate::emit) static TEST_SHADOW_RAYS_OCCLUDED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// Whether the program being translated on this thread traces shadow rays and they are
+    /// answered occluded while the structures are not built ([`for_program`]).
+    static OCCLUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_SHADOW_RAYS_OCCLUDED=1` (off by default): with [`bvh_miss`], the node tests of
+/// the title's shadow-ray programs ([`shadow_program`]) answer as occluding geometry would,
+/// not "nothing here". Read once: part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does). Counted in [`super::super::switch_counts`] as
+/// [`super::super::OCCLUDED`].
+///
+/// Why: `CS_RaytraceShadows_Mixed` (`0873f80dd84a3c5c`, the one traced-shadow program the
+/// launcher does not skip) traces one ray in a tile of pixels, at a jittered place, and
+/// stores the ray's entry (bit 15 set, the hit's distance in the high half) only when its
+/// walk ends on a triangle; its only two stores (`buffer_store_format_xyzw` at 0x1dc4 and
+/// 0x1e24) are behind that test. A miss leaves the entry as it was, which the title reads as
+/// lit. With [`bvh_miss`] every walk ends at its first node, so in shade every traced pixel
+/// came out lit, and the title's filter spread each into a small disc: a regular grid of
+/// white dots on walls, skin, clothes and railings in the shade (Stas Darevskiy, a balcony at
+/// dusk). With the structures not built the program writes nothing at all, as if it were
+/// skipped; occluded is the console's answer for every traced pixel in shade, which is where
+/// the dots were. Wrong for a traced pixel in sunlight, if the title traces any there: its
+/// entry says occluded where the console finds nothing (a grid of dark dots on sunlit
+/// surfaces would say so).
+pub(in crate::emit) fn shadow_rays_occluded() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADOW_RAYS_OCCLUDED.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_RAYS_OCCLUDED").is_some_and(|v| v == "1"))
+}
+
+/// Whether a container is one of the title's shadow-ray programs, `CS_RaytraceShadows*` by
+/// the name it carries (the `_Mixed` variant among them): not the other tracers
+/// (reflections, the screen probes, the visibility buffer, collision rays).
+pub(in crate::emit) fn shadow_program(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytraceShadows";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Runs `f` (the translation of `container`) with its node tests answered occluded if it is
+/// a shadow-ray program and [`shadow_rays_occluded`] is on.
+pub(in crate::emit) fn for_program<T>(container: &[u8], f: impl FnOnce() -> T) -> T {
+    let was = OCCLUSION.replace(shadow_rays_occluded() && shadow_program(container));
+    let out = f();
+    OCCLUSION.set(was);
+    out
+}
+
+/// The pointer a box of a shadow-ray program gives as its one child while the structures
+/// are not built ([`shadow_rays_occluded`]): a triangle (kind 0) one node past the
+/// structure's start, so that the program's own reads of the triangle's data stay inside the
+/// structure's memory, and not 0, which the title's walk takes for "no hit".
+pub(in crate::emit) const OCCLUDER: u32 = 8;
+
+/// Where along the ray the stand-in triangle is hit, as a share of its extent: just short of
+/// the ray's end (past its start, which the walk takes as the least distance), and never at
+/// infinity (an infinite extent is hit at 1e38).
+pub(in crate::emit) const OCCLUDER_AT: f32 = 0.996;
 
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
@@ -202,7 +277,19 @@ impl<'a> Lower<'a> {
         // LOCAL (from our wt5): with `VICTORY_BVH_MISS=1` every node is missed
         // without being read: a box returns no child and a triangle the
         // triangle miss, so a walk ends at its first node.
-        let boxes = if bvh_miss() {
+        // With `VICTORY_SHADOW_RAYS_OCCLUDED=1`, in a shadow-ray program
+        // ([`shadow_rays_occluded`]; after Stas Darevskiy): occluded, as the
+        // title's own structures would have it in shade. A box enters one
+        // child, a triangle every triangle test hits just short of the ray's
+        // end. Still nothing is read; instances and procedural nodes miss.
+        let occluded = bvh_miss() && OCCLUSION.get();
+        if occluded {
+            super::super::switch_counted(super::super::OCCLUDED);
+        }
+        let boxes = if occluded {
+            let none = self.s.m.i32(bvh::NONE);
+            [self.s.m.i32(OCCLUDER), none, none, none]
+        } else if bvh_miss() {
             [self.s.m.i32(bvh::NONE); 4]
         } else {
             self.bvh_boxes(at, kind, &ray, sort)
@@ -210,7 +297,17 @@ impl<'a> Lower<'a> {
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = if bvh_miss() {
+        let triangle = if occluded {
+            let c = self.cur;
+            let share = self.s.m.f32(OCCLUDER_AT.to_bits());
+            let t = self.s.m.bin(c, Bin::Mul, ray.extent, share);
+            let far = self.s.m.f32(1e38f32.to_bits());
+            let near = self.s.m.cmp(c, pred::OLT, t, far);
+            let t = self.s.m.select(c, near, t, far);
+            let t = self.as_int(t);
+            let [one, quarter] = [1.0f32, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+            [t, one, quarter, quarter]
+        } else if bvh_miss() {
             bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
         } else {
             self.bvh_triangle(at, kind, &ray)

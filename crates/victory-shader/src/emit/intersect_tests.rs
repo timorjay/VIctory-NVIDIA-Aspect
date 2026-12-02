@@ -701,3 +701,112 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+/// Shadow-ray programs are told by the name their container carries (the `_Mixed`
+/// variant's as the title's container has it): not the other tracers.
+#[test]
+fn shadow_ray_programs_are_told_by_name() {
+    use super::lower::intersect::shadow_program;
+    assert!(shadow_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(shadow_program(b"..CS_RaytraceShadows_Directional.."));
+    assert!(!shadow_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
+    assert!(!shadow_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
+    assert!(!shadow_program(b"..CS_CollisionRaytraced.."));
+    assert!(!shadow_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+}
+
+/// With `VICTORY_BVH_MISS` the node test reads nothing and misses; in a shadow-ray program
+/// with `VICTORY_SHADOW_RAYS_OCCLUDED` (after Stas Darevskiy) a box enters one child, the
+/// triangle at `OCCLUDER`, and a triangle is hit at 0.996 of the ray's extent (1e38 for a
+/// ray of no end) with I and J a quarter each; instances and procedural nodes miss either
+/// way, and other programs' rays miss as before. Lowered, validated and run on the card and
+/// WARP (skipped without an SM 6.6 device).
+#[test]
+fn shadow_rays_are_occluded_while_the_structures_are_not_built() {
+    use super::lower::intersect::{
+        OCCLUDER, OCCLUDER_AT, TEST_BVH_MISS, TEST_SHADOW_RAYS_OCCLUDED, for_program,
+    };
+    let shadows: &[u8] = b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped..";
+    let reflections: &[u8] = b"..CS_RaytraceReflections..";
+    let (scene, mut batches) = scene();
+    // And rays of no end, at a triangle and at a box.
+    let first = |kinds: std::ops::RangeInclusive<u32>| {
+        batches
+            .iter()
+            .flatten()
+            .flatten()
+            .find(|c| kinds.contains(&c.1))
+            .map(|c| c.0)
+            .expect("a node of those kinds")
+    };
+    let (triangle, boxed) = (first(0..=3), first(4..=5));
+    let endless = Ray::new([0.0; 3], [0.0, 0.0, 1.0], f32::INFINITY);
+    batches.push(vec![Some((triangle, 2, endless)), Some((boxed, 5, endless))]);
+    let lowered = |name: &[u8], occluded: bool| {
+        let was = (
+            TEST_BVH_MISS.replace(Some(true)),
+            TEST_SHADOW_RAYS_OCCLUDED.replace(Some(occluded)),
+        );
+        let shader = for_program(name, || build(true, Descriptor::Table));
+        TEST_BVH_MISS.set(was.0);
+        TEST_SHADOW_RAYS_OCCLUDED.set(was.1);
+        shader.expect("the program lowers").0
+    };
+    let miss = bvh::MISS.map(f32::to_bits);
+    let answer = |case: &Case, occluded: bool| match case {
+        None => BEFORE,
+        Some((_, 4 | 5, _)) if occluded => [OCCLUDER, bvh::NONE, bvh::NONE, bvh::NONE],
+        Some((_, 4 | 5, _)) => [bvh::NONE; 4],
+        Some((_, 0..=3, ray)) if occluded => {
+            let t = ray.extent * OCCLUDER_AT;
+            let t = if t < 1e38 { t } else { 1e38 };
+            [t, 1.0, 0.25, 0.25].map(f32::to_bits)
+        }
+        Some(_) => miss,
+    };
+    let occluded = lowered(shadows, true);
+    // Off, or another program's rays: they miss as before.
+    let missed = lowered(shadows, false);
+    assert_eq!(lowered(reflections, true).dxil, missed.dxil);
+    assert_ne!(occluded.dxil, missed.dxil);
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for (shader, on) in [(&occluded, true), (&missed, false)] {
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            for (b, batch) in batches.iter().enumerate() {
+                let data = buffer(&scene, batch, u64::from(NODES));
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(vec![0; 5]))],
+                            views: &[
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                for t in 0..THREADS as usize {
+                    let want = batch.get(t).map_or(BEFORE, |c| answer(c, on));
+                    let got = &out[0][4 * t..4 * t + 4];
+                    assert_eq!(got, want, "{label}, occluded {on}, batch {b} thread {t}");
+                }
+            }
+        }
+    }
+}
