@@ -21,6 +21,18 @@
 //! `v_mov_b32` copies, is taken: that is integer data for a 32-bit integer view, whatever the
 //! program does elsewhere. Every other store is as before (floats, scrubbed by its mode).
 //!
+//! Which programs (2 Dec, a textual scan of the disassembly of the 2,764 precompiled
+//! programs of the test cache, the same rule): 160 have such a store. Besides the
+//! reflections' and the diffuse light's temporal resolves (`CS_TemporalResolve2_Opaque_*`,
+//! `CS_TemporalResolve1_Alpha`, `CS_BilateralBlurAndUpdateHistory`,
+//! `CS_ScreenProbes_TemporalResolve*`): the clouds' reconstruction of their raymarch
+//! (`CS_ReconstructRaymarchClassifiedFull`/`NoAlpha`, `CS_ReconstructRaymarch_Low`/`_High`: three
+//! R9G9B9E5 words to 720x404 R32_UINT images, read back as R9G9B9E5) and their multiple
+//! scattering (`CS_CloudMultiScatteringCache*`), the sky view, the scene colour's temporal
+//! resolves and `CS_TAA2_Resolve`, shadow traces and denoisers. A lit cloud whose blue is
+//! just under 1.0 is such a NaN: in the session of 1 Dec, black blobs and holes ringed in black
+//! along the brightness contours of a storm's clouds (frames 46584, 46643, 46752).
+//!
 //! Ported from Saul5662 (GPL-3.0, as this tree), behind a switch here.
 
 use super::{Fields, Inst, Lower, Operand, Reg, Value};
