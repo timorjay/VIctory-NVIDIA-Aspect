@@ -88,6 +88,13 @@ $settings = @{
     # (7f61193d2c0e5f22), dropped all session. Exact (the loop returns what the atomic did); only programs with that
     # pattern change. Ported from foxhound 10d0d7c (b6f0073e); its card test runs here. Shader cache key.
     VICTORY_LDS_ATOMIC_SUB_LOOP = '1'
+    # A colour packed into one integer word (R9G9B9E5) and written to all four channels of an image store is stored as
+    # the integer it is (71b026c2, ported from Saul5662): through a float store, and the NaN scrub above, a word whose
+    # bits read as a NaN came out 0. The clouds' reconstruct packs its light so: bright cloud texels with blue just under
+    # 1 went black (the player's holes in the storm clouds, 1 Dec), and 160 programs store such words (the sky, the
+    # temporal resolves, reflections: white spots on glass). Launches of 2 Dec at the test spot, 2 rounds: 28.1 against
+    # 27.7 fps, the captured frames the same. Shader cache key.
+    VICTORY_PACKED_WORD_STORE = '1'
     # Wait for new shaders rather than skip their draws (a hitch the first time a place is seen). Each pipeline is
     # waited for at most once (VICTORY_PIPELINE_WAIT_ONCE, on by default): one that takes longer no longer stops the
     # picture in every frame it is in view (pipeline/make.rs).
