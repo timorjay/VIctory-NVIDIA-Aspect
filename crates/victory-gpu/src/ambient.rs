@@ -316,17 +316,63 @@ fn typical_bound() -> bool {
     crate::asked!("VICTORY_AMBIENT_TYPICAL_BOUND")
 }
 
-/// Whether [`typical_bound`]'s passes are made: its switch set, or named by
-/// `VICTORY_AB`. Not made otherwise, and the raise is the one before.
+/// `VICTORY_AMBIENT_INDOOR_BOUND=1` (off unless set; with `VICTORY_AB`
+/// naming it, in diagnostics builds, on and off while the title runs): the
+/// light the title's own resolve left is kept above the estimate only as far
+/// as its typical light this frame ([`typical_bound`]'s median) reaches the
+/// estimate. The multiple is `1 + (bound - 1) * min(typical / estimate, 1)`
+/// with `bound` as before (`VICTORY_AMBIENT_MOST`, by the fresh seconds):
+/// out of doors, where the title's probes hold the sky's light on most
+/// surfaces, it is `bound`, as before; indoors, where its resolve leaves most
+/// surfaces black and the typical light is about 0, it is 1.
+///
+/// Why: in a dark room the title's resolve still leaves the sky's light on a
+/// few surfaces (the player's session of 1 Dec, frame 36240 at 20:26:49: the
+/// pale shelves and the white bins of a shed at the picture's left and right
+/// edges, lit blue-white as under the open sky, the rest of the room dark;
+/// frame 41884, a pale wall at the left edge of a dark room). The raise
+/// keeps that light up to `most` (2) times the estimate while the surfaces
+/// the title left black get the estimate's share (0.8): up to two and a half
+/// times as bright, in the sky's hue (the raise's hue test keeps it wherever
+/// the estimate's hue is near enough the sky's). With this switch those
+/// surfaces are held to the estimate. Not seen yet: whether that is enough
+/// (the switch's A/B in front of such a surface tells).
+///
+/// With [`typical_bound`] also on, its bound applies as well (the larger
+/// of the two). Its passes are made when either switch may run.
+fn indoor_bound() -> bool {
+    crate::asked!("VICTORY_AMBIENT_INDOOR_BOUND")
+}
+
+/// Whether [`typical_bound`]'s passes are made: its switch or
+/// [`indoor_bound`]'s set, or named by `VICTORY_AB`. Not made otherwise, and
+/// the raise is the one before.
 fn typical_made() -> bool {
     static MADE: OnceLock<bool> = OnceLock::new();
     *MADE.get_or_init(|| {
-        let made = crate::switch::on("VICTORY_AMBIENT_TYPICAL_BOUND")
+        let typical = crate::switch::on("VICTORY_AMBIENT_TYPICAL_BOUND")
             || hold::ab_bit("VICTORY_AMBIENT_TYPICAL_BOUND").is_some();
-        if made {
+        if typical {
             tracing::info!(
                 "the title's own diffuse light bounded by the estimate or by its own typical light, whichever is \
                  more (VICTORY_AMBIENT_TYPICAL_BOUND)"
+            );
+        }
+        typical || indoor_made()
+    })
+}
+
+/// Whether [`indoor_bound`]'s raises are made: its switch set, or named by
+/// `VICTORY_AB`.
+fn indoor_made() -> bool {
+    static MADE: OnceLock<bool> = OnceLock::new();
+    *MADE.get_or_init(|| {
+        let made = crate::switch::on("VICTORY_AMBIENT_INDOOR_BOUND")
+            || hold::ab_bit("VICTORY_AMBIENT_INDOOR_BOUND").is_some();
+        if made {
+            tracing::info!(
+                "the title's own diffuse light above the estimate only as far as its typical light reaches the \
+                 estimate (VICTORY_AMBIENT_INDOOR_BOUND)"
             );
         }
         made
@@ -894,7 +940,19 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // after a jump of the light around it counts from nothing up, as its
     // history holds the place before.
     float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
+#ifdef INDOOR
+    // (`VICTORY_AMBIENT_INDOOR_BOUND`.) Above the estimate only as far as
+    // the title's typical light reaches it: where its resolve leaves most
+    // surfaces black (indoors, typical about 0) the few it leaves the sky's
+    // light on are no brighter than the estimate, not `most` times it (pale
+    // shelves and bins lit as under the open sky in a dark shed); out of
+    // doors (typical at the estimate or above) `bound` as before.
+    float e = max(dot(found, LUMA), 1e-6);
+    top = max(e * lerp(1.0, bound, saturate(cells[TYPICAL_AT].x * ramp / e)), 1e-6);
+#endif
+#ifndef INDOOR_ALONE
     top = max(top, cells[TYPICAL_AT].x * ramp * most);
+#endif
 #endif
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
@@ -914,6 +972,11 @@ const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const TYPICAL_BYTES: u64 = 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
+/// The defines of [`indoor_bound`]'s raises in [`SOURCE`]: with
+/// [`typical_bound`]'s bound, and alone.
+const INDOOR: &str = "TYPICAL\n#define INDOOR";
+const INDOOR_ALONE: &str = "TYPICAL\n#define INDOOR\n#define INDOOR_ALONE";
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
@@ -931,9 +994,9 @@ struct Pass {
     hold: Option<ID3D12PipelineState>,
     /// The hold of the reflections' history, as `hold` (`VICTORY_REFLECT_MOST`).
     history: Option<ID3D12PipelineState>,
-    /// The title's typical light and the raise that bounds by it too
-    /// ([`typical_bound`]): made only while that may run, both or none.
-    typical: Option<(ID3D12PipelineState, ID3D12PipelineState)>,
+    /// The title's typical light and the raises that bound by it
+    /// ([`typical_bound`], [`indoor_bound`]): made only while either may run.
+    typical: Option<Typical>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -941,6 +1004,30 @@ struct Pass {
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
+
+/// The title's typical light and the raises that bound by it.
+struct Typical {
+    typical: ID3D12PipelineState,
+    /// [`typical_bound`]'s raise.
+    raise: ID3D12PipelineState,
+    /// [`indoor_bound`]'s raise alone, and with [`typical_bound`]'s: made
+    /// only while it may run; `None` too if they did not compile.
+    indoor: Option<(ID3D12PipelineState, ID3D12PipelineState)>,
+}
+
+impl Typical {
+    /// The raise for the switches as they are now, or `None` for the one
+    /// before (neither on, or the indoor raises not made).
+    fn raise(&self, typical: bool, indoor: bool) -> Option<&ID3D12PipelineState> {
+        let indoor = if indoor { self.indoor.as_ref() } else { None };
+        match (indoor, typical) {
+            (Some((alone, _)), false) => Some(alone),
+            (Some((_, both)), true) => Some(both),
+            (None, true) => Some(&self.raise),
+            (None, false) => None,
+        }
+    }
+}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
@@ -985,7 +1072,20 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let typical = if typical_made() {
         match (pipeline("TYPICAL", s!("typical")), pipeline("TYPICAL", s!("raise"))) {
-            (Ok(typical), Ok(raise)) => Some((typical, raise)),
+            (Ok(typical), Ok(raise)) => {
+                let indoor = if indoor_made() {
+                    match (pipeline(INDOOR_ALONE, s!("raise")), pipeline(INDOOR, s!("raise"))) {
+                        (Ok(alone), Ok(both)) => Some((alone, both)),
+                        (Err(e), _) | (_, Err(e)) => {
+                            tracing::warn!(error = %e, "no bound of the title's light indoors by the estimate");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Some(Typical { typical, raise, indoor })
+            }
             (Err(e), _) | (_, Err(e)) => {
                 tracing::warn!(error = %e, "no bound by the title's typical light");
                 None
@@ -1324,13 +1424,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 // The title's typical light first, from what its resolve
                 // left, then the raise that bounds by it too
-                // (`VICTORY_AMBIENT_TYPICAL_BOUND`); else the raise as before.
-                let raise = match &pass.typical {
-                    Some((typical, raise)) if constant == 0.0 && typical_bound() => {
+                // (`VICTORY_AMBIENT_TYPICAL_BOUND`, `VICTORY_AMBIENT_INDOOR_BOUND`);
+                // else the raise as before.
+                let bounded = match &pass.typical {
+                    Some(t) if constant == 0.0 => {
+                        t.raise(typical_bound(), indoor_bound()).map(|raise| (&t.typical, raise))
+                    }
+                    _ => None,
+                };
+                let raise = match bounded {
+                    Some((typical, raise)) => {
                         run(typical, 1, 1, 1);
                         raise
                     }
-                    _ => &pass.raise,
+                    None => &pass.raise,
                 };
                 run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1496,12 +1603,54 @@ mod tests {
         assert_eq!(typical_of(&tally(&[(3.0, 63)])), 0.0);
     }
 
+    /// The raise's bound with `VICTORY_AMBIENT_INDOOR_BOUND` alone, as the
+    /// source has it: the estimate times a multiple that goes from 1 (the
+    /// title's typical light 0) to `bound` (typical at the estimate or above).
+    fn indoor_top(estimate: f32, bound: f32, typical: f32, ramp: f32) -> f32 {
+        let e = estimate.max(1e-6);
+        let reach = (typical * ramp / e).clamp(0.0, 1.0);
+        (e * (1.0 + (bound - 1.0) * reach)).max(1e-6)
+    }
+
+    /// Indoors (typical 0) the title's light is held to the estimate, not
+    /// `most` times it; out of doors the bound is as before; between, in
+    /// proportion; with the typical bound too, the larger of the two.
+    #[test]
+    fn the_indoor_bound_holds_to_the_estimate_indoors() {
+        // The shed: the estimate 0.3, the title black on most surfaces.
+        assert_eq!(indoor_top(0.3, 2.0, 0.0, 1.0), 0.3);
+        // A shelf the title left the sky's light on (1.5): held to 0.3, not
+        // 0.6 as without the switch.
+        let has = 1.5f32;
+        let held = has * (indoor_top(0.3, 2.0, 0.0, 1.0) / has).min(1.0);
+        assert!((held - 0.3).abs() < 1e-6, "{held}");
+        assert_eq!(typical_top(0.3, 2.0, 2.0, 0.0, 1.0), 0.6);
+        // Out of doors: the typical light at or above the estimate, as before.
+        assert_eq!(indoor_top(0.5, 2.0, 0.5, 1.0), 1.0);
+        assert_eq!(indoor_top(0.5, 2.0, 3.0, 1.0), 1.0);
+        // Half way.
+        let half = indoor_top(0.4, 2.0, 0.2, 1.0);
+        assert!((half - 0.6).abs() < 1e-6, "{half}");
+        // Fresh after a jump: the typical light counts from nothing up, and
+        // the fresh bound is 1 anyway.
+        assert_eq!(indoor_top(0.4, 1.0, 0.8, 0.0), 0.4);
+        // No estimate: nothing kept.
+        assert_eq!(indoor_top(0.0, 2.0, 0.0, 1.0), 1e-6);
+        // With the typical bound: dark asphalt below the camera out of doors
+        // keeps the sky's light, as that bound alone does.
+        let both = indoor_top(0.02, 2.0, 0.8, 1.0).max(0.8 * 2.0);
+        assert_eq!(both, typical_top(0.02, 2.0, 2.0, 0.8, 1.0));
+    }
+
     /// The rules tested above are the source's.
     #[test]
     fn the_typical_bound_is_the_sources() {
         for line in [
             "float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;",
             "top = max(top, cells[TYPICAL_AT].x * ramp * most);",
+            "float e = max(dot(found, LUMA), 1e-6);",
+            "top = max(e * lerp(1.0, bound, saturate(cells[TYPICAL_AT].x * ramp / e)), 1e-6);",
+            "#ifndef INDOOR_ALONE",
             "uint bin = l < exp2(-16.0) ? 0 : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));",
             "t = j == 0 ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / max(m, 1.0)));",
             "if (count >= 64) {",
@@ -1542,6 +1691,8 @@ mod tests {
             ("HISTORY", s!("history")),
             ("TYPICAL", s!("typical")),
             ("TYPICAL", s!("raise")),
+            (INDOOR, s!("raise")),
+            (INDOOR_ALONE, s!("raise")),
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"));
