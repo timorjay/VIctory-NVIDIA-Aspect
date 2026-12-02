@@ -3881,6 +3881,7 @@ impl HostHeap {
         if self.sampler || (super::names_constant(words) && listed_constants()) {
             return None;
         }
+        let _listed = crate::slow_calls::part(crate::slow_calls::Part::Listed);
         // (`VICTORY_LISTED_PLACE`: the record looked up once.)
         let once = listed_place();
         LIST_VIEWS.with(|views| {
@@ -5640,6 +5641,7 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    let _made = crate::slow_calls::part(crate::slow_calls::Part::MakeView);
     let host = host()?;
     let device = &host.device;
     match view {

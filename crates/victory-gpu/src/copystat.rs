@@ -1315,8 +1315,8 @@ pub(crate) fn record_begins() -> Option<std::time::Instant> {
 }
 
 /// A list call on this thread that began at `started` has returned
-/// ([`record_begins`]).
-pub(crate) fn recorded(started: std::time::Instant) {
+/// ([`record_begins`]); what it took.
+pub(crate) fn recorded(started: std::time::Instant) -> std::time::Duration {
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
     crate::timeline::called(took);
@@ -1341,7 +1341,7 @@ pub(crate) fn recorded(started: std::time::Instant) {
     // By thread, a couple of milliseconds at a time.
     if unsent < 2_000_000 {
         UNSENT.with(|u| u.set((unsent, calls)));
-        return;
+        return took;
     }
     UNSENT.with(|u| u.set((0, 0)));
     let id = thread_id();
@@ -1350,6 +1350,7 @@ pub(crate) fn recorded(started: std::time::Instant) {
         Some(r) => (r.1, r.2) = (r.1 + unsent, r.2 + calls),
         None => all.push((id, unsent, calls)),
     }
+    took
 }
 
 /// A submission is called on this thread (before it waits for the
@@ -1507,6 +1508,9 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    // Those list calls of 50 us or more: by method, and by part
+    // (`VICTORY_SLOW_CALLS`).
+    crate::slow_calls::line(frames);
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

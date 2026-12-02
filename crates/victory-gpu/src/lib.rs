@@ -146,6 +146,9 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+// What the title's slow list calls are (VICTORY_SLOW_CALLS for their parts).
+#[cfg(windows)]
+mod slow_calls;
 // Our threads' spinning and polling, cut and counted (VICTORY_SPIN_LESS, docs/spin-audit.md).
 #[cfg(windows)]
 pub mod spins;

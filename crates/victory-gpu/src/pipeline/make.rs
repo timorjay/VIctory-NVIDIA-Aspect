@@ -374,6 +374,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        // (Timed with `VICTORY_SLOW_CALLS`, for the list call under way.)
+        let _waiting = crate::slow_calls::part(crate::slow_calls::Part::Pipeline);
         start(p, REQUESTED);
         if first {
             prefetch(p);

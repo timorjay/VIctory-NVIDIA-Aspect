@@ -172,18 +172,26 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 /// hold (tables, constants, views, the pipeline, buffers) and the dispatches,
 /// which say themselves whether they record ([`may_record`]).
 #[cfg(windows)]
-fn with_state_quiet(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+fn with_state_quiet<F: FnOnce(&crate::host::HostList, &mut crate::draw::State)>(this: This, f: F) {
     let Some(list) = host_list_quiet(this) else { return };
     // (Not every call with `VICTORY_RECORD_SAMPLED`.)
     #[cfg(feature = "diagnostics")]
     let started = crate::copystat::record_begins();
+    // (Every call, and its parts, with `VICTORY_SLOW_CALLS`.)
+    #[cfg(feature = "diagnostics")]
+    let began = crate::slow_calls::begins();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut held = {
+        let _lock = crate::slow_calls::part(crate::slow_calls::Part::Lock);
+        state.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    f(list, &mut held);
+    drop(held);
+    // (A call of 50 us or more is counted by its method: `F`, the closure
+    // of the method that called.)
     #[cfg(feature = "diagnostics")]
-    if let Some(started) = started {
-        crate::copystat::recorded(started);
-    }
+    crate::slow_calls::ended::<F>(started.map(crate::copystat::recorded), began);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -1026,6 +1034,10 @@ pub(crate) static PADDED_CLOSE: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
+    // (Timed whole with `VICTORY_SLOW_CALLS`: the list-call timing leaves
+    // this call out, and most of the others timed so.)
+    #[cfg(windows)]
+    let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Close);
     #[cfg(feature = "diagnostics")]
     pad_close();
     #[cfg(windows)]
@@ -1047,6 +1059,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's list Reset");
+    #[cfg(windows)]
+    let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Reset);
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
         .lock()
@@ -1221,6 +1235,8 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
+    let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Barrier);
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1303,6 +1319,7 @@ impl Use {
 #[cfg(windows)]
 pub(crate) fn ensure_state_as(list: &crate::host::HostList, resource: This, state: u32, how: Use) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    let _states = crate::slow_calls::part(crate::slow_calls::Part::States);
     let moved = list.transition(resource, state);
     #[cfg(feature = "diagnostics")]
     crate::barrier_census::used(how, moved.is_some());
@@ -1358,6 +1375,8 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
+    let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Copy);
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1391,6 +1410,7 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
+        let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Copy);
         let Some(list) = host_list(this) else {
             return;
         };
@@ -1485,6 +1505,7 @@ extern "system" fn copy_texture_region(
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
+        let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Copy);
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(list), Some(&dst), Some(&src)) =
             (host_list(this), unsafe { dst.as_ref() }, unsafe {
@@ -1765,6 +1786,8 @@ extern "system" fn resolve(
     format: u32,
 ) {
     #[cfg(windows)]
+    let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Copy);
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1843,6 +1866,7 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     {
+        let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Clear);
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
             return;
@@ -1894,6 +1918,7 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+        let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Clear);
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
         else {
             return;
@@ -1930,6 +1955,8 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    #[cfg(windows)]
+    let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Copy);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2083,6 +2110,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
+        let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Barrier);
         with_state_quiet(this, |_, state| state.synced());
         if let Some(list) = host_list_quiet(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -2765,6 +2793,8 @@ extern "system" fn barrier_groups(this: This, count: u32, given: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
+    #[cfg(windows)]
+    let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Barrier);
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list_quiet(this)

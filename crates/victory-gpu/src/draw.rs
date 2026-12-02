@@ -2262,6 +2262,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        use crate::slow_calls::{Part, part};
+        // (Timed with its parts with `VICTORY_SLOW_CALLS`.)
+        let _bind = part(Part::Bind);
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2287,6 +2290,7 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
+            let _set = part(Part::SetPipeline);
             let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
                 .heaps
                 .iter()
@@ -2310,6 +2314,7 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            let _set = part(Part::SetPipeline);
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2325,6 +2330,7 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            let _set = part(Part::SetPipeline);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
@@ -2339,13 +2345,10 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(
-                list,
-                &t.used,
-                &t.host.root_indexed_views,
-                &t.host.half_views,
-                compute,
-            );
+            let made = {
+                let _tables = part(Part::Tables);
+                self.tables(list, &t.used, &t.host.root_indexed_views, &t.host.half_views, compute)
+            };
             STORES.set(true);
             #[cfg(feature = "diagnostics")]
             DECLARING.set(0);
@@ -2375,7 +2378,10 @@ impl State {
                 // The list state's room, or new vectors as before.
                 let kept = bind_scratch();
                 let mut room = if kept { std::mem::take(&mut self.scratch) } else { Scratch::default() };
-                let ready = self.memory_ready(list, t, compute, use_, &mut room);
+                let ready = {
+                    let _memory = part(Part::Memory);
+                    self.memory_ready(list, t, compute, use_, &mut room)
+                };
                 if kept {
                     let filled = [!room.addresses.is_empty(), !room.written.is_empty(), !room.constants.is_empty()];
                     BOUND[2].add(filled.iter().filter(|&&f| f).count() as u64);
@@ -2430,6 +2436,8 @@ impl State {
                     }
                 }
             }
+            // (To the end of the stage.)
+            let _root_views = part(Part::RootViews);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2822,6 +2830,7 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
+        let _pass = crate::slow_calls::part(crate::slow_calls::Part::HeapBuffers);
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
@@ -2913,6 +2922,7 @@ impl State {
                 "a draw of the title's decoration bake: textures picked by index are uploaded first (VICTORY_BAKE_TEXTURES_MS=0: not)"
             );
         }
+        let _pass = crate::slow_calls::part(crate::slow_calls::Part::EarlyTextures);
         let began = std::time::Instant::now();
         PASS_BUDGET.set(Some(budget));
         crate::texture::BAKING.set(bake && bake_exact());
@@ -3023,6 +3033,7 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
+        let _pass = crate::slow_calls::part(crate::slow_calls::Part::HeapTextures);
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -4968,6 +4979,7 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default() });
+            crate::slow_calls::fresh_table();
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -6159,6 +6171,7 @@ impl RecordHash {
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
+    let _readable = crate::slow_calls::part(crate::slow_calls::Part::Readable);
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // A constant buffer view of a table kept in place (`VICTORY_CBV_IN_PLACE`):
@@ -6210,6 +6223,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
+                let _upload = crate::slow_calls::part(crate::slow_calls::Part::Upload);
                 crate::texture::upload_from(list, *resource as This, first);
             }
             // A depth texture shaders also write: what they wrote, first.
