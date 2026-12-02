@@ -507,14 +507,24 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
-/// For the frame-rate line.
+/// The host's count of host lists made (`crate::host::LISTS`) at the last
+/// line ([`line`]).
+static MADE_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+/// For the frame-rate line. With it: host lists the host made since the
+/// last line, and idle ones in the pool now (`super::idle_lists`). Lists
+/// recycle when the first stays at 0 after the world has loaded; it was 300
+/// to 2,000 every 30 s while private memory grew (runs sbadd-thin of
+/// 2026-12-02), against none in the same runs without thin lists.
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let made = crate::host::LISTS[0].load(Relaxed);
+    let made_since = made.saturating_sub(MADE_BEFORE.swap(made, Relaxed));
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={})",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); host lists made since the last line {}, idle in the pool {}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -523,7 +533,9 @@ pub(crate) fn line(frames: f64) {
         s[4],
         s[4] * frames,
         s[5] / 1000.0,
-        in_order()
+        in_order(),
+        made_since,
+        super::idle_lists(),
     );
 }
 

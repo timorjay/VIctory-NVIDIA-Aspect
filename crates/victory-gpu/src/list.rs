@@ -352,6 +352,12 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// Idle host lists in the pool now ([`IDLE`]), for thin lists' line.
+#[cfg(windows)]
+fn idle_lists() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
@@ -367,10 +373,50 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 /// loads and stayed full: lists are taken newest first, so the oldest were
 /// never used again, each with its allocators and its prelude's (about
 /// 0.76 MB of private memory a list made; list review M-1, item E2).
+///
+/// With thin lists (`VICTORY_THIN=1`, [`thin`]) never, unless the variable
+/// is set ([`idle_ms_for`]).
 #[cfg(windows)]
 fn idle_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_LIST_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30) * 1000)
+    *MS.get_or_init(|| {
+        idle_ms_for(
+            std::env::var("VICTORY_LIST_IDLE_S").ok().as_deref(),
+            thin::wanted(),
+        )
+    })
+}
+
+/// [`idle_ms`] from the variable's value (`set`) and whether thin lists are
+/// asked for: the value in seconds; unset or unreadable, 30, and with thin
+/// lists 0 (never).
+///
+/// Why not with thin lists, as the memory lines of runs sbadd-thin-r1/r2 of
+/// 2026-12-02 read: there the pool held more than [`IDLE_KEEP`] lists, and
+/// they went into it together, when a burst of lists came back. Thirty
+/// seconds later all those past the 256 waited longer than that at once and
+/// were let go in one call, on the thread that resets landed lists and gives
+/// them back (the reaper), which gave none back meanwhile; the pool ran dry,
+/// and the threads that translate thin lists, which take a host list at
+/// each list's first call, made new ones (1.7 to 2.8 ms each, at most 2,000
+/// in a few seconds). Those filled the pool together again when they came
+/// back, past its 512 the rest were let go, and 30 s later it began anew,
+/// each time larger: host lists made 1,250 -> 8,227 in four minutes (1,194
+/// in all without thin lists), "made so far" 2,985 upload and 25,899 card
+/// buffers (452 and 9,126 without: the new lists' scratch chunks, budgets
+/// and argument buffers), the frame rate down to 12-15 fps once every 30 s,
+/// and private memory up 300 to 1,000 MB with each round, never given back.
+/// Without thin lists the pool never held 256 lists idle that long, and
+/// none was let go after the world loaded. Kept, the pool stays within its
+/// cap ([`IDLE_MOST`]); `trim_idle_lists` still makes the allocators of
+/// lists idle 30 s small.
+#[cfg(windows)]
+fn idle_ms_for(set: Option<&str>, thin: bool) -> u64 {
+    match set.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(s) => s * 1000,
+        None if thin => 0,
+        None => 30_000,
+    }
 }
 
 /// Idle host lists kept however long they wait: more than a frame's worth
@@ -3248,6 +3294,20 @@ mod tests {
         assert!(admit(&mut empty, (0..512).map(|i| (i, 1)).collect(), |e| e.1, IDLE_MOST).is_empty());
         assert_eq!(admit(&mut empty, vec![(512, 0)], |e| e.1, IDLE_MOST), [(512, 0)]);
         assert_eq!((empty.0.len(), empty.1), (512, 512));
+    }
+
+    /// Idle host lists are let go after 30 s unless the variable says
+    /// otherwise; with thin lists never, unless it is set.
+    #[cfg(windows)]
+    #[test]
+    fn idle_lists_wait_30_s_and_with_thin_lists_are_kept() {
+        assert_eq!(idle_ms_for(None, false), 30_000);
+        assert_eq!(idle_ms_for(Some("x"), false), 30_000);
+        assert_eq!(idle_ms_for(Some(" 5 "), false), 5_000);
+        assert_eq!(idle_ms_for(Some("0"), false), 0);
+        assert_eq!(idle_ms_for(None, true), 0);
+        assert_eq!(idle_ms_for(Some("x"), true), 0);
+        assert_eq!(idle_ms_for(Some("30"), true), 30_000);
     }
 
     /// Part 3's P9: newer lists' 0x470 is `OMSetSampleMaskX`
