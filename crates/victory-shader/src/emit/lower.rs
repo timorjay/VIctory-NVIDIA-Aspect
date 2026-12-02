@@ -45,6 +45,11 @@ pub(super) mod pixel_mask;
 #[path = "exchange.rs"]
 mod exchange;
 
+/// Image stores of one packed word to all four channels stored as an integer
+/// (`VICTORY_PACKED_WORD_STORE`), a child module for this file's size.
+#[path = "packed.rs"]
+pub(super) mod packed;
+
 /// Lowering tests of console wave64 programs on 32-lane hosts that reach this file's private
 /// analysis, a child module for this file's size.
 #[cfg(test)]
@@ -12226,6 +12231,26 @@ impl<'a> Lower<'a> {
                     &args,
                 );
                 self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            // One word put together from bit fields in all four channels: a
+            // packed texel (R9G9B9E5 in R32_UINT), stored bit for bit as an
+            // integer, unscrubbed (`packed.rs`; `VICTORY_PACKED_WORD_STORE`).
+            if !*d16
+                && packed::packed_word_store()
+                && let Some(word) = self.packed_word(inst, reg)
+            {
+                let x = self.i32_of(word)?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                let at = self.begin_guarded(guard);
+                let mut args = vec![h];
+                args.extend(cs);
+                args.extend([x; 4]);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+                self.end_guarded(at, &[]);
+                super::switch_counted(super::PACKED);
                 return Ok(());
             }
             let mut vals = Vec::new();
