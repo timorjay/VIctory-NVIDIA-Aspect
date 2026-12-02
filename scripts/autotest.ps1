@@ -101,6 +101,9 @@ $settings = @{}
 if (-not $NoBook) { $settings.VICTORY_PIPELINE_BOOK = '1' }
 if (-not $WatchIntro) { $settings.VICTORY_SKIP_BINK = '1' }
 if (-not $NoOverlay) { $settings.VICTORY_OVERLAY = '1' }
+# The launcher turns on mouse aiming (VICTORY_MNK=1), so a mouse moved during a test would turn the camera and
+# change the scene being measured. Tests leave the mouse out of the camera; -More can turn it back on.
+$settings.VICTORY_NATIVE_MOUSE = '0'
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $keys = @((0..[int](($Timeout - 8) / 3)) | ForEach-Object { '{0}:Enter' -f (8 + 3 * $_) })
 $settings.VICTORY_KEYS = $keys -join ','
