@@ -2379,9 +2379,13 @@ mod state {
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
-    /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
+    /// `DispatchMeshX(x, flags, records, payload)`: `x` groups; `flags` 1
+    /// launches the amplification stage, which writes its records (for a
+    /// later indirect call) at `records` and its payload at `payload`; 0
+    /// launches the mesh stage (a mesh stage may read a payload there).
+    /// shortcut: an amplification launch (`records` not 0) is dropped, with a
+    /// warning the first time; the title has no amplification stage. Its
+    /// flags and payload are not used.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -2392,7 +2396,7 @@ mod state {
         super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            ONCE.call_once(|| tracing::warn!("mesh dispatches that launch an amplification stage dropped"));
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
