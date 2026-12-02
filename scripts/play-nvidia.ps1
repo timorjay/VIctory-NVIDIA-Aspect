@@ -147,6 +147,21 @@ $settings = @{
     # cache key of its own). Launches at the test spot, 2 Dec, 3 rounds: 24.7 -> 26.6 fps (+1.9, every round ahead;
     # +1.2 in 3 rounds the night before), p95 41.5-44.4 -> 38.9-41.2 ms, preparing 27 -> 22.5 ms, draws the same.
     VICTORY_ASYNC_SUBMIT = '1'; VICTORY_CBV_IN_PLACE = '1'
+    # Five exact cuts of the night of 2 Dec, in-run at the test spot (33 phases; frame ms): the copy refreshes'
+    # askings take only their 4 MiB stripes of the guards' notes (GUARD_SHARDS, -0.45; CPU -12 ms), the heap pass looks
+    # again by the write journal instead of a fingerprint (HEAP_RECHECK_JOURNAL, -0.50), textures shaders wrote are
+    # copied back only while the title's CPU reads them (TEXTURE_BACK_READ, -0.53: 9 kept, 7 never read and skipped,
+    # each probed every 2 s), write-combined pieces of declared ranges over several classes of memory left on the card
+    # (WC_PIECES, -0.47), copies remember every range they took whole (RANGE_MEMO, -0.10). Together against the
+    # launcher in launches with captures (2 rounds): +0.25 fps (n.s.), preparing -0.5 and -1.4 ms, the picture the same.
+    # Not GUARD_PAGES (+1.73 ms: the card waited on us longer).
+    VICTORY_GUARD_SHARDS = '1'; VICTORY_HEAP_RECHECK_JOURNAL = '1'; VICTORY_TEXTURE_BACK_READ = '1'
+    VICTORY_WC_PIECES = '1'; VICTORY_RANGE_MEMO = '1'
+    # A console wave64's host halves exchange with one meeting, their answers once a block (LEAN_EXCHANGES=3; exact:
+    # every lane reads what it read before; card tests pass). Launches of 2 Dec, 2 rounds against the launcher: 26.75 ->
+    # 27.15 fps (n.s.), p95 lower; the best of the four card-side shader switches, none of which moved the frame
+    # clearly (WAVE_MEETINGS_LEAN, DISJOINT_BARRIERS, WATERFALL_SHAPE +0.15 to +0.3, all four +0.15: off). Shader key.
+    VICTORY_LEAN_EXCHANGES = '3'
     # Not VICTORY_JOIN_HELD (plan item M3, -0.4 ms of frame in-run): with it, draws were dropped for want of
     # dynamic descriptor slots, thousands at loading and 17-28 a frame in play (1 Dec, counted on the tables line),
     # also with its wait while slots are short. Off until that is fixed.
