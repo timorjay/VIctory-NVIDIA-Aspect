@@ -138,6 +138,7 @@ $worldAt = $null
 $readyAt = $null
 $warming = $false
 $measureLine = $null
+$measureEndLine = $null
 $ended = $null
 $reason = $null
 $reader = $null
@@ -201,6 +202,7 @@ try {
             Write-Progress -Id 2 -Activity 'autotest' -Status ("measuring: {0:0} s of {1}" -f ($elapsed - $readyAt), $Seconds) -PercentComplete ([math]::Min(99, 100 * ($elapsed - $readyAt) / $Seconds))
         }
         if ($readyAt -and $elapsed -ge $readyAt + $Seconds) {
+            $measureEndLine = $lineNo
             # One more frame after the measuring (the late picture), then done.
             if ($Captures) { New-Item -ItemType File -Force -Path $trigger | Out-Null; Start-Sleep -Seconds 3 }
             break
@@ -236,8 +238,11 @@ function Get-Time([string]$l) {
     return $null
 }
 function Get-First([string]$pattern) { $lines | Where-Object { $_ -match $pattern } | Select-Object -First 1 }
-# What is measured: from the line the log had reached when the measuring began.
-$measured = if ($measureLine) { $lines[[math]::Min($measureLine, $lines.Count - 1)..($lines.Count - 1)] } else { @() }
+# Only samples read during measurement. A run that ends on its own can have unread final lines.
+if ($null -eq $measureEndLine) { $measureEndLine = $lines.Count }
+$measured = if ($null -ne $measureLine -and $measureLine -lt $measureEndLine) {
+    $lines[$measureLine..($measureEndLine - 1)]
+} else { @() }
 $frameLine = 'victory_gpu::host: ([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) preparing.*?; ([\d.]+) on the GPU.*?\), (\d+) draws/frame'
 $frames = foreach ($l in $measured) {
     if ($l -match $frameLine) {
