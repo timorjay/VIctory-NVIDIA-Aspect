@@ -75,16 +75,24 @@ The parts can be used on their own in a diagnostics build:
 - `VICTORY_CAPTURE` saves the frames as shown.
 
 `-Overlay` (on `play-nvidia.ps1`, `autotest.ps1` and `ab.ps1`; `VICTORY_OVERLAY=1`
-in any build) draws a small box at the top left of the picture with the frame
-line's numbers, made again once a second: fps and ms a frame (as the window's
-caption), draws a frame and those dropped without a host pipeline, the card's
-memory in use of the system's budget (and the PC's memory shared with it), and the
-host pipelines still being made (the "being made" count of the frame line, which
-autotest waits on). White letters outlined in black, on a black box at half
-opacity, so the scene shows through it. It is off by default and then makes and
-records nothing; on, each present draws one blended box of about 414 x 76 pixels
-(1080p) over the swap chain's buffer. The saved frames are read before the box is laid on, so captures and the
-A/B frame comparison never show it. While the numbers panel (`VICTORY_PANEL`, F3)
-is shown, the overlay leaves it the corner.
+in any build) draws a box at the top left of the picture with the run's numbers,
+made again once a second, a line each with a dim label and its value: the build
+and time since the start (light blue), the card, the output and window sizes, the
+render scale and upscaler asked for, fps (red below 30) with the 1 % low, ms a
+frame with the longest frame, draws a frame with the host pipelines still being
+made (the "being made" count of the frame line, which autotest waits on), the
+process's and the system's CPU use, the submitting thread's preparing and waiting
+times, the three busiest threads, the card's 3D load (this process and all), the
+card's memory in use of the system's budget and the card's own use and size, the
+process's and the PC's memory, then draws dropped without a host pipeline, the PC's
+memory shared with the card and the A/B keys. Outlined letters on a dark box at
+60 % opacity, so the scene shows through it. It is off by default and then makes
+and records nothing; on, a thread of its own (lowest priority) reads and paints the
+numbers once a second, and each present draws one blended box of about 630 x 330
+pixels (1080p) over the swap chain's buffer. `VICTORY_OVERLAY_COUNTERS=0` leaves out
+Windows' GPU counters (the 3D load and the card's own use), whose collection walks
+every process's engines. The saved frames are read before the box is laid on, so
+captures and the A/B frame comparison never show it. While the numbers panel
+(`VICTORY_PANEL`, F3) is shown, the overlay leaves it the corner.
 
 For what to record in a report, see the [NVIDIA testing guide](../NVIDIA-TESTING.md).
