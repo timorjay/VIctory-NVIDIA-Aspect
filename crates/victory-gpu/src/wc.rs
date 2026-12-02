@@ -133,7 +133,7 @@ pub fn title_memory_protected(at: usize, len: usize, protect: u32, reserved: boo
     crate::classes::asked(at, len, protect);
     let (from, to) = (at as u64, at.saturating_add(len) as u64);
     #[cfg(feature = "diagnostics")]
-    class::protected(from, to, protect);
+    class::protected(from, to, protect, false);
     if reserved {
         let mut all = RESERVED.write().unwrap_or_else(|e| e.into_inner());
         cut(&mut all, from, to);
@@ -224,7 +224,7 @@ pub fn title_memory_class(at: usize, len: usize, protect: u32) {
     #[cfg(feature = "diagnostics")]
     if at != 0 && len != 0 {
         crate::classes::asked(at, len, protect);
-        class::protected(at as u64, at.saturating_add(len) as u64, protect);
+        class::protected(at as u64, at.saturating_add(len) as u64, protect, true);
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = (at, len, protect);
