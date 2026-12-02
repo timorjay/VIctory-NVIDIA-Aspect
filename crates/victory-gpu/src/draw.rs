@@ -29,6 +29,9 @@ mod heap_sweep;
 mod heap_sweep_tests;
 mod roots;
 mod stage_time;
+// `VICTORY_SAMPLE_MASK_RESET`: a pipeline set ends the sample mask; and the
+// order the title sets the two in, for the frame line.
+mod mask_reset;
 
 pub(crate) use heap_sweep::HeapSweep;
 
@@ -410,6 +413,10 @@ pub(crate) struct State {
     /// (`crate::pipeline::host_pipeline_masked`). `None`: every pixel (a list's
     /// reset, or `VICTORY_SAMPLE_MASK=0`).
     pixel_mask: Option<u32>,
+    /// Since `pixel_mask` was set: whether a draw took the masked twin, and
+    /// whether a pipeline was set after it ([`mask_reset`]).
+    mask_drawn: std::cell::Cell<bool>,
+    mask_carried: bool,
     /// Whether the last draw's pipeline was the masked twin
     /// ([`State::graphics_pipeline`]), so that its launch stage is the one asked
     /// for after it ([`State::launch_stage`]).
@@ -553,6 +560,7 @@ static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::n
 pub(crate) fn bind_line(frames: f64) {
     crate::indirect::lean::line(frames);
     stage_time::line(frames);
+    mask_reset::line(frames);
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
     let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
     let [cbv, halves, past, all, in_place] = std::array::from_fn(|i| FRESH_WHY[i].take() as f64 / frames);
@@ -1661,6 +1669,16 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // A mask in force: ended here with `VICTORY_SAMPLE_MASK_RESET`, else
+        // carried over to this pipeline's draws as before ([`mask_reset`]).
+        if self.pixel_mask.is_some() {
+            mask_reset::pipeline_over_mask(self.mask_drawn.get());
+            if mask_reset::on() {
+                self.pixel_mask = None;
+            } else {
+                self.mask_carried = true;
+            }
+        }
     }
 
     /// Whether a dispatch with the pipeline set now is dropped before it
@@ -1683,6 +1701,11 @@ impl State {
     /// the pixels of each quad it keeps (`victory_shader::emit::quad_pixels`).
     pub(crate) fn set_sample_mask(&mut self, mask: u64) {
         self.pixel_mask = victory_shader::emit::quad_pixels(mask);
+        self.mask_drawn.set(false);
+        self.mask_carried = false;
+        if self.pixel_mask.is_some() {
+            mask_reset::mask_set();
+        }
     }
 
     /// The host pipeline for a graphics draw, and whether it is the masked
@@ -1703,6 +1726,10 @@ impl State {
                         "a draw under a sample mask is drawn with a pixel shader that discards the pixels the mask leaves out (VICTORY_SAMPLE_MASK=0: every pixel)"
                     );
                 });
+                self.mask_drawn.set(true);
+                if self.mask_carried {
+                    mask_reset::carried();
+                }
                 Some((masked, true))
             }
             None => Some((p, false)),
