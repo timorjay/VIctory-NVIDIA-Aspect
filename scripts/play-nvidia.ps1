@@ -60,7 +60,11 @@ $settings = @{
     # kept and their allocators not made again at 30 s (both cycles grew memory 0.5-1 GB a minute). Launches of 2 Dec
     # at the test spot, 300 s, 2 rounds: 29.6 / 29.4 fps against 27.4 / 27.5, lowest 5 % 28.1 / 28.3 against
     # 26.1 / 26.6, memory flat, the same draws dropped, the captured frames the same. -More @{VICTORY_THIN='0'}: off.
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'
+    # Six threads translate (the runtime's own default is 8): with thin lists the frame waits on the title's own
+    # threads, and more of ours take their cores (a trace of 2 Dec: up to 3 ms a frame of threads woken with no core
+    # free). Launches of 200 s on 8 cores / 16 threads, 2 rounds: 6 threads 29.9 / 30.0 fps, lowest 5 % 27.9 / 28.4;
+    # 8: 28.7 / 30.0 and 26.3 / 26.7; 4: 28.7 / 28.7; 12: 27.8 / 27.2 with a stall to 8.9.
+    VICTORY_THIN = '1'; VICTORY_THIN_THREADS = '6'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'
     # Cheap picture fixes, on in both sets:
     # - Overbright views: without rays the light probes keep the sky's light indoors. The fog is bounded by 1.5 times
     #   the light around, and what the title left by 2 times the estimate (was 4; ambient.rs).
