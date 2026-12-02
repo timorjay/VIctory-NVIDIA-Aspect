@@ -9629,7 +9629,8 @@ impl HostList {
                     if crate::heap_marks::kept() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
-                    let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    // (`taken`: kept off it for fills on the card, `card_steps::small_fill`.)
+                    let free = !taken(i) && !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
                         // It writes title memory `[dst, dst + len)` alone

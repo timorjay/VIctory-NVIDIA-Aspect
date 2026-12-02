@@ -7,6 +7,9 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+// Small fills ahead of a copy at its place (`VICTORY_SMALL_FILL_ON_CARD`).
+mod small_fill;
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with slots of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
@@ -132,7 +135,9 @@ fn placed_order() -> bool {
     asked
 }
 
-/// Why [`plan`] refuses for [`place`].
+/// Why [`plan`] refuses for [`place`]. Without [`placed_order`] wherever the
+/// copy stands; `VICTORY_SMALL_FILL_ON_CARD` lets small fills ahead of it
+/// through ([`small_fill`]).
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
 /// Why [`plan`] refuses, with [`placed_order`], a copy at its place whose
@@ -534,6 +539,19 @@ fn reads_on_cpu(d: &Does, range: (usize, usize)) -> bool {
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+    plan_in(does, stage, by_order, &mut small_fill::Small::default(), behind)
+}
+
+/// [`plan`], where without `by_order` a copy at its place in the way of
+/// what is taken may let small fills ahead of it through ([`small_fill`]:
+/// `small` says how many bytes, and notes what it let through).
+fn plan_in(
+    does: &[Does],
+    stage: u32,
+    by_order: bool,
+    small: &mut small_fill::Small,
+    behind: &mut Option<(usize, usize)>,
+) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
@@ -597,8 +615,14 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             };
             let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
             *behind = found.map(|i| (p, i));
-            if !by_order || found.is_some() {
-                return Err(BEHIND_PLACED);
+            if by_order {
+                if found.is_some() {
+                    return Err(BEHIND_PLACED);
+                }
+            } else {
+                // (Refused wherever it stands, as before, unless small fills
+                // ahead of it may go: `VICTORY_SMALL_FILL_ON_CARD`.)
+                small_fill::let_through(small, does, &taken, p, found, in_the_way)?;
             }
             // (What writes its source is all ahead of it, then.)
             if touched(&written, from) {
@@ -868,12 +892,14 @@ fn lists_of(runs: &[&HostList]) -> Vec<(usize, usize, u64)> {
 /// What [`does_of`] and [`plan`] say of `runs` (in [`placed_order`]): the
 /// plan [`cut_for`] kept if it is of the same ([`plan_once`]), else made now.
 /// The kept one is let go either way, and not taken where fills take a
-/// copy's bytes (`forwards`: [`cut_for`] made it without them).
+/// copy's bytes (`forwards`: [`cut_for`] made it without them). `small`: as
+/// [`plan_in`]'s, for a plan made now.
 #[allow(clippy::type_complexity)]
 fn plan_of(
     written: &[(usize, usize)],
     runs: &[&HostList],
     forwards: &place::Forwards,
+    small: &mut small_fill::Small,
 ) -> (Vec<Does>, Vec<(usize, usize)>, Result<Vec<(usize, u32)>, &'static str>) {
     let by_order = placed_order();
     let kept = PLANNED.with(|p| p.borrow_mut().take());
@@ -889,7 +915,7 @@ fn plan_of(
         return (p.does, p.steps, p.chosen);
     }
     let (does, steps) = does_of(written, runs, forwards);
-    let chosen = plan(&does, stage(), by_order, &mut None);
+    let chosen = plan_in(&does, stage(), by_order, small, &mut None);
     (does, steps, chosen)
 }
 
@@ -1032,7 +1058,10 @@ static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
-/// list by address, their place in it).
+/// list by address, their place in it). `steps` also names the copies at
+/// their place that small fills ahead of them on the card need kept off
+/// title memory at submission ([`small_fill`]): their step does not count
+/// them free (`run_deferred`), whatever has landed since the plan.
 pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
@@ -1106,6 +1135,7 @@ impl Host {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                small_fill::fell_back(why);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
                 let _ = why;
@@ -1123,7 +1153,8 @@ impl Host {
     ) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let timed = Parts::begin();
-        let (does, steps, chosen) = plan_of(written, runs, forwards);
+        let mut small = small_fill::Small::asked();
+        let (does, steps, chosen) = plan_of(written, runs, forwards, &mut small);
         let chosen = chosen?;
         timed.part(0);
         if chosen.is_empty() {
@@ -1347,6 +1378,7 @@ impl Host {
         DONE[0].fetch_add(fills as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().filter(|op| !op.again).map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        small_fill::done(&small, &does);
         #[cfg(feature = "diagnostics")]
         {
             noted(&ops);
@@ -1355,7 +1387,8 @@ impl Host {
         spent.end();
         let taken = Taken {
             own,
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            // (And the copies at their place kept off title memory.)
+            steps: chosen.iter().map(|&(i, _)| steps[i]).chain(small.placed().map(|p| steps[p])).collect(),
             copied,
             slots: Mutex::new(slots),
         };
@@ -1414,6 +1447,7 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    small_fill::log(frames);
     let ms: [f64; 5] = std::array::from_fn(|i| PLAN_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let copies: [f64; 2] = std::array::from_fn(|i| PLAN_COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if ms.iter().sum::<f64>() > 0.0 {
