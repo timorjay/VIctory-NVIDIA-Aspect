@@ -126,6 +126,9 @@ mod popwatch;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
+// The title's waits after nothing that writes, owed to the next write (VICTORY_QUIET_WAITS).
+#[cfg(windows)]
+mod quiet_waits;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;

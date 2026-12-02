@@ -209,6 +209,9 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it can store anywhere a later command may read, textures
+    /// included ([`writes_images`]; `crate::quiet_waits`).
+    pub(crate) writes: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -402,6 +405,7 @@ fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) ->
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let writes = stores || programs.iter().any(writes_images);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -418,6 +422,7 @@ fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) ->
         used,
         stores,
         stores_by_address,
+        writes,
         picks: Default::default(),
     })
 }
@@ -595,6 +600,21 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Whether a console program can store to a texture (an image store or
+/// atomic), or code that does not decode: with [`stores`], whether a draw
+/// with it may write memory a later command reads (`crate::quiet_waits`).
+/// (The global data share is not translated: `lower::ds` refuses it.)
+#[cfg(windows)]
+fn writes_images(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.encoding == Encoding::Mimg && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+    })
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -670,6 +690,24 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 #[cfg(windows)]
 pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
     !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
+}
+
+/// Whether a draw or dispatch with the title pipeline `this` can store to
+/// memory through its shaders ([`Translated::writes`]; `crate::quiet_waits`),
+/// asked without translating or making anything: `None` while one of its
+/// shaders is not translated (or does not translate), and for none bound.
+/// The host pipelines made of them (the bound formats', the masked twin)
+/// run the same code.
+#[cfg(windows)]
+pub(crate) fn shaders_write(this: This) -> Option<bool> {
+    if this.is_null() {
+        return None;
+    }
+    let mut writes = false;
+    for shader in &pipeline(this).shaders {
+        writes |= shader.translation_made()?.writes;
+    }
+    Some(writes)
 }
 
 /// Diagnostics: whether nothing of the title's is drawn or dispatched

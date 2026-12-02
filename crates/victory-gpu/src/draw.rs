@@ -1730,6 +1730,12 @@ impl State {
         crate::pipeline::is_builder(pipeline) && !crate::pipeline::builder_allowed()
     }
 
+    /// Whether a draw with the pipeline set now can store to memory through
+    /// its shaders (`crate::quiet_waits`); `None` while that is not known.
+    pub(crate) fn draws_write(&self) -> Option<bool> {
+        crate::pipeline::shaders_write(self.pipeline as This)
+    }
+
     /// `OMSetSampleMaskX(mask)`: the mask the later draws are made under, as
     /// the pixels of each quad it keeps (`victory_shader::emit::quad_pixels`).
     pub(crate) fn set_sample_mask(&mut self, mask: u64) {

@@ -153,8 +153,16 @@ pub(crate) enum C {
     /// `crate::barrier_idle`).
     WaitsIdle,
     WaitsLeftOut,
+    /// The title's waits with nothing that writes recorded into their list
+    /// since the last wait it recorded, those of them owed instead of
+    /// recorded at their place, and the owed ones recorded later, before a
+    /// command that may write or at the list's end (`VICTORY_QUIET_WAITS`,
+    /// `crate::quiet_waits`).
+    WaitsQuiet,
+    WaitsOwed,
+    WaitsPaid,
 }
-const COUNTERS: usize = 82;
+const COUNTERS: usize = 84;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1657,13 +1665,18 @@ pub(crate) fn log(frames: f64) {
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
          such waits each); barrier experiment {}; {:.0} of the title's with nothing recorded since its \
-         last, {:.0} of them left out (VICTORY_BARRIER_IDLE)",
+         last, {:.0} of them left out (VICTORY_BARRIER_IDLE); {:.0} with nothing that writes since the \
+         last one recorded, {:.0} of them owed, {:.0} owed ones recorded before a write or at the end \
+         (VICTORY_QUIET_WAITS)",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         barrier_test(),
         c[C::WaitsIdle as usize],
-        c[C::WaitsLeftOut as usize]
+        c[C::WaitsLeftOut as usize],
+        c[C::WaitsQuiet as usize],
+        c[C::WaitsOwed as usize],
+        c[C::WaitsPaid as usize]
     );
     crate::barrier_census::line(frames);
     if c[C::CbvShared as usize] > 0.0 {
