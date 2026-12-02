@@ -212,6 +212,10 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // Native 1:1 mouse aiming and vehicle input (trustno1-coder/VIctory-NVIDIA):
+    // on with VICTORY_MNK=1, off with VICTORY_NATIVE_MOUSE=0.
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {

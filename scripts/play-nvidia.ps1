@@ -177,6 +177,11 @@ $settings = @{
     # seconds after the start, else the game's own Xbox ones. Handed over at the read; the game's files stay as they
     # are, and no frame does any more work. 'playstation' or 'xbox' fixes the choice.
     VICTORY_PROMPTS = 'auto'
+    # Mouse and keyboard, ported from trustno1-coder/VIctory-NVIDIA (victory-hle mousehook.rs, modules/mnk.rs): native
+    # 1:1 mouse aiming (VICTORY_NATIVE_MOUSE=0 turns it off) and the keys and mouse buttons from the repository's
+    # bindings.ini, whose [Driving] section switches them while you drive. -More @{VICTORY_MNK='0'} gives the plain
+    # stand-in pad back.
+    VICTORY_MNK = '1'; VICTORY_MNK_BINDINGS = (Join-Path $PSScriptRoot '..\bindings.ini')
 }
 # Ray tracing mostly off. The structure builder cannot run on NVIDIA (its 64-lane programs are refused; upstream
 # Marvisak/VIctory pull request 2311), so every ray misses, and the passes that turn misses into light made rooms go
