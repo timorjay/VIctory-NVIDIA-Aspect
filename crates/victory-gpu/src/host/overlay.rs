@@ -3,7 +3,7 @@
 //! columns, a dim label and its value:
 //!
 //! ```text
-//! VIctory   diagnostics build  0:07:03          (light blue)
+//! VINA      diagnostics build  0:07:03          (light blue)
 //! card      NVIDIA GeForce RTX 5070
 //! output    1920x1080  window 1920x1080
 //! render    1918x1079  (0.999)
@@ -11,20 +11,19 @@
 //! fps       19.4   1 % low 11.9                  (red below 30, else green)
 //! frame     51.5 ms   longest 89 ms
 //! draws     5111   pipelines due 0               (amber while some are due)
+//! dropped   0                                    (red while some are)
 //! CPU       game 69 % (11.0/16)  system 77 %
 //! submit    preparing 30.1 ms  card wait 4.4 ms
-//! busiest   victory-send                 98 %    (three lines)
 //! GPU load  game 87 %  all 90 %  (3d)
-//! VRAM      8.8 / 9.7 GB budget  card 10.6 / 11.9
-//! RAM       26.8 GB (private 27.6)  system 49.2 / 61.6
-//! dropped   0 draws a frame, no pipeline
-//! shared    0.3 GB of the PC's memory
+//! VRAM      5.2 / 11.5 GB                        (red over the budget)
+//! RAM       26.4 / 61.6 GB
 //! PIPES     12  AB F5:1 F6:0                     (with VICTORY_AB=keys,...)
 //! ```
 //!
 //! Lines that do not apply are left out (no render scale asked: the title's
 //! own; no upscaler asked for or implied: no line). The frame rate, a
-//! frame's time, draws, dropped draws, the pipelines being made and the
+//! frame's time, draws, dropped draws (draws and dispatches a frame dropped
+//! without a host pipeline), the pipelines being made and the
 //! submission times are the frame meter's of the last second (its line and
 //! the window's caption have the same); the 1 % low (the mean of the
 //! slowest 1 % of the last 10 s of frames, as a rate) and the longest frame
@@ -32,13 +31,13 @@
 //! is read by a thread of the overlay's own ("victory-overlay", at the
 //! lowest priority), once each time the meter has new numbers (once a
 //! second): the process's and the system's processor time
-//! (`GetProcessTimes`, `GetSystemTimes`), the three threads that used the
-//! most of it since the last look (`crate::threadmeter::look`, as cores'
-//! worth: 100 % is one core), the card's memory (`Host::video_memory`, as
-//! the memory line has it), the process's and the PC's memory, the
-//! window's size, and the card's 3D load and its memory in use by all
-//! processes from Windows' performance counters (`counters.rs`;
-//! `VICTORY_OVERLAY_COUNTERS=0` leaves them out). That thread also paints
+//! (`GetProcessTimes`, `GetSystemTimes`), the card's memory in use of the
+//! budget (`Host::video_memory`, as the memory line has it), the process's
+//! memory over the PC's (the private working set, the "Memory" column of
+//! Task Manager, where Windows gives it, else the working set; over the
+//! physical memory), the window's size, and the card's 3D load from
+//! Windows' performance counters (`counters.rs`;
+//! `VICTORY_OVERLAY_COUNTERS=0` leaves it out). That thread also paints
 //! the box; the presenting thread only takes the newest painted box when
 //! it can without waiting, and copies it into an upload buffer (some
 //! 57 KB once a second). So no
@@ -225,19 +224,14 @@ struct Sampled {
     /// the logical processors, and the share of the whole system's that
     /// was busy (0 to 1).
     cpu: Option<(f64, u32, f64)>,
-    /// The busiest threads since the last look, by name or start, and
-    /// their cores' worth.
-    busiest: Vec<(String, f64)>,
     /// The card's 3D engine busy, for this process and for all (0 to 1).
     gpu: Option<(f64, f64)>,
     /// The card's memory as `Host::video_memory` has it (budget and use of
     /// the card's, budget and use of the PC's shared with it).
     video: Option<[u64; 4]>,
-    /// The card's memory used by all processes, and its size.
-    card_memory: (Option<u64>, Option<u64>),
-    /// The process's working set and private bytes, the PC's memory in use
-    /// and its size.
-    ram: Option<[u64; 4]>,
+    /// The process's memory in use (its private working set, else its
+    /// working set) and the PC's physical memory.
+    ram: Option<[u64; 2]>,
 }
 
 /// The build, as the first line names it.
@@ -293,7 +287,7 @@ fn rows(n: &Numbers, output: (u32, u32), (low, longest): (f64, f64), s: &Sampled
     let mut rows = Vec::with_capacity(ROWS as usize);
     let up = s.up;
     rows.push(Row {
-        label: "VIctory".to_owned(),
+        label: "VINA".to_owned(),
         value: format!("{BUILD}  {}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60),
         label_ink: BLUE,
         value_ink: BLUE,
@@ -340,6 +334,8 @@ fn rows(n: &Numbers, output: (u32, u32), (low, longest): (f64, f64), s: &Sampled
         )
         .ink(if n.making > 0 { AMBER } else { WHITE }),
     );
+    let dropped = count(n.dropped);
+    rows.push(Row::new("dropped", dropped.clone()).ink(if dropped == "0" { WHITE } else { RED }));
     if let Some((cores, logical, system)) = s.cpu {
         rows.push(Row::new(
             "CPU",
@@ -359,16 +355,6 @@ fn rows(n: &Numbers, output: (u32, u32), (low, longest): (f64, f64), s: &Sampled
             tenths(n.submit[1])
         ),
     ));
-    // The name, then the share right-aligned: " 100 %" is six characters.
-    let room = COLUMNS as usize - LABEL - 6;
-    for (i, (name, cores)) in s.busiest.iter().take(3).enumerate() {
-        let name: String = name.chars().take(room).collect();
-        let share = percent(*cores);
-        rows.push(Row::new(
-            if i == 0 { "busiest" } else { "" },
-            format!("{name:<room$} {share:>3} %"),
-        ));
-    }
     if let Some((ours, all)) = s.gpu {
         rows.push(Row::new(
             "GPU load",
@@ -376,38 +362,13 @@ fn rows(n: &Numbers, output: (u32, u32), (low, longest): (f64, f64), s: &Sampled
         ));
     }
     match s.video {
-        Some([budget, used, _, _]) => {
-            let card = match s.card_memory {
-                (Some(all), Some(size)) => format!("  card {} / {}", gb(all), gb(size)),
-                (None, Some(size)) => format!("  card {}", gb(size)),
-                _ => String::new(),
-            };
-            rows.push(
-                Row::new("VRAM", format!("{} / {} GB budget{card}", gb(used), gb(budget)))
-                    .ink(if used > budget { RED } else { WHITE }),
-            );
-        }
+        Some([budget, used, _, _]) => rows.push(
+            Row::new("VRAM", format!("{} / {} GB", gb(used), gb(budget))).ink(if used > budget { RED } else { WHITE }),
+        ),
         None => rows.push(Row::new("VRAM", "-".to_owned())),
     }
-    if let Some([set, private, used, size]) = s.ram {
-        rows.push(Row::new(
-            "RAM",
-            format!(
-                "{} GB (private {})  system {} / {}",
-                gb(set),
-                gb(private),
-                gb(used),
-                gb(size)
-            ),
-        ));
-    }
-    // This tree's own lines, after the others.
-    rows.push(Row::new(
-        "dropped",
-        format!("{} draws a frame, no pipeline", count(n.dropped)),
-    ));
-    if let Some([_, _, _, shared]) = s.video {
-        rows.push(Row::new("shared", format!("{} GB of the PC's memory", gb(shared))));
+    if let Some([used, total]) = s.ram {
+        rows.push(Row::new("RAM", format!("{} / {} GB", gb(used), gb(total))));
     }
     if n.keyed.iter().any(Option::is_some) {
         let keys: String = n
@@ -874,15 +835,9 @@ mod tests {
             scale: Some(0.999),
             own_upscaler: true,
             cpu: Some((11.04, 16, 0.77)),
-            busiest: vec![
-                ("victory-send".to_owned(), 0.98),
-                ("game.exe+0x1234".to_owned(), 0.61),
-                ("a thread with a very long name that does not fit".to_owned(), 0.5),
-            ],
             gpu: Some((0.87, 0.9)),
             video: Some([11 * gb + gb / 2, 5 * gb + gb / 5, 16 * gb, gb / 3]),
-            card_memory: (Some(10 * gb + gb * 6 / 10), Some(12 * gb)),
-            ram: Some([26 * gb + gb * 8 / 10, 27 * gb + gb * 6 / 10, 49 * gb + gb / 5, 61 * gb + gb * 6 / 10]),
+            ram: Some([26 * gb + gb * 4 / 10, 61 * gb + gb * 6 / 10]),
         }
     }
 
@@ -952,7 +907,7 @@ mod tests {
         assert_eq!(
             shown,
             [
-                format!("VIctory   {BUILD}  0:07:03"),
+                format!("VINA      {BUILD}  0:07:03"),
                 "card      NVIDIA GeForce RTX 5070".to_owned(),
                 "output    1920x1080  window 1920x1080".to_owned(),
                 "render    1918x1079  (0.999)".to_owned(),
@@ -960,27 +915,28 @@ mod tests {
                 "fps       19.4   1 % low 11.9".to_owned(),
                 "frame     51.5 ms   longest 89 ms".to_owned(),
                 "draws     5111   pipelines due 0".to_owned(),
+                "dropped   0".to_owned(),
                 "CPU       game 69 % (11.0/16)  system 77 %".to_owned(),
                 "submit    preparing 30.1 ms  card wait 4.4 ms".to_owned(),
-                format!("busiest   {:<36}  98 %", "victory-send"),
-                format!("          {:<36}  61 %", "game.exe+0x1234"),
-                "          a thread with a very long name that   50 %".to_owned(),
                 "GPU load  game 87 %  all 90 %  (3d)".to_owned(),
-                "VRAM      5.2 / 11.5 GB budget  card 10.6 / 12.0".to_owned(),
-                "RAM       26.8 GB (private 27.6)  system 49.2 / 61.6".to_owned(),
-                "dropped   0 draws a frame, no pipeline".to_owned(),
-                "shared    0.3 GB of the PC's memory".to_owned(),
+                "VRAM      5.2 / 11.5 GB".to_owned(),
+                "RAM       26.4 / 61.6 GB".to_owned(),
             ]
         );
         let all = rows(&n, (1920, 1080), (11.9, 89.2), &sampled());
         assert_eq!((all[0].label_ink, all[0].value_ink), (BLUE, BLUE), "the first line is light blue");
         assert_eq!((all[1].label_ink, all[1].value_ink), (DIM, WHITE), "a dim label, a white value");
         assert_eq!(all[5].value_ink, RED, "below 30 fps");
-        let fast = rows(&Numbers { fps: 30.0, making: 3, ..n }, (1920, 1080), (25.0, 40.0), &sampled());
+        assert_eq!(all[8].value_ink, WHITE, "no draw dropped");
+        assert_eq!(all[12].value_ink, WHITE, "within the budget");
+        let fast = rows(&Numbers { fps: 30.0, making: 3, dropped: 2.4, ..n }, (1920, 1080), (25.0, 40.0), &sampled());
         assert_eq!(fast[5].value_ink, GREEN, "30 fps and more");
         assert_eq!(fast[7].value_ink, AMBER, "pipelines due");
-        // Without the sampled lines: no card, scale, upscaler, CPU, threads,
-        // GPU load, RAM; the card's memory unknown.
+        assert_eq!((fast[8].value.as_str(), fast[8].value_ink), ("2", RED), "draws dropped");
+        let over = Sampled { video: Some([5 << 30, 6 << 30, 0, 0]), ..sampled() };
+        assert_eq!(rows(&n, (1920, 1080), (0.0, 0.0), &over)[12].value_ink, RED, "over the budget");
+        // Without the sampled lines: no card, scale, upscaler, CPU, GPU
+        // load, RAM; the card's memory unknown.
         let bare: Vec<String> = rows(&n, (1920, 1080), (11.9, 89.2), &Sampled::default())
             .iter()
             .map(|row| cells(row).iter().map(|&(c, _)| c as char).collect::<String>().trim_end().to_owned())
@@ -988,15 +944,15 @@ mod tests {
         assert_eq!(
             bare,
             [
-                format!("VIctory   {BUILD}  0:00:00"),
+                format!("VINA      {BUILD}  0:00:00"),
                 "output    1920x1080".to_owned(),
                 "render    the title's own scale".to_owned(),
                 "fps       19.4   1 % low 11.9".to_owned(),
                 "frame     51.5 ms   longest 89 ms".to_owned(),
                 "draws     5111   pipelines due 0".to_owned(),
+                "dropped   0".to_owned(),
                 "submit    preparing 30.1 ms  card wait 4.4 ms".to_owned(),
                 "VRAM      -".to_owned(),
-                "dropped   0 draws a frame, no pipeline".to_owned(),
             ]
         );
         let keyed = Numbers { keyed: [Some(true), Some(false), None], making: 123, ..n };
