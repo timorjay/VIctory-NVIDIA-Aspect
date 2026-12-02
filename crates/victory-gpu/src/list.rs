@@ -148,6 +148,11 @@ struct List {
     /// before they record; true at the start.
     #[cfg(windows)]
     work: std::sync::atomic::AtomicBool,
+    /// Whether anything that may write was recorded into the host list
+    /// since its last wait for every earlier shader write, and whether one of
+    /// the title's is owed (`crate::quiet_waits`).
+    #[cfg(windows)]
+    quiet: crate::quiet_waits::Quiet,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -166,6 +171,39 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     may_record(this);
     with_state_quiet(this, f);
+}
+
+/// As [`with_state`], for the calls that record but write nothing a later
+/// command reads (`crate::quiet_waits`): the state setters that set it on the
+/// host list, the title's barriers, and the draws, which say themselves
+/// whether they write ([`quiet_draw`]).
+#[cfg(windows)]
+fn with_state_unwritten<F: FnOnce(&crate::host::HostList, &mut crate::draw::State)>(this: This, f: F) {
+    mark_work(this);
+    with_state_quiet(this, f);
+}
+
+/// A draw with the pipeline bound in `state` is about to be recorded into
+/// title list `this`'s host list `list`: it counts as writing if its
+/// shaders can store (`crate::quiet_waits::Quiet::draw`).
+#[cfg(windows)]
+fn quiet_draw(this: This, list: &crate::host::HostList, state: &crate::draw::State) {
+    // SAFETY: the title passes one of our lists (not null: it has a host
+    // list).
+    let quiet = unsafe { &(*this.cast::<List>()).quiet };
+    quiet.draw(list, || state.draws_write());
+}
+
+/// Whether one of the title's waits for every earlier shader write is
+/// recorded into list `this` at its place (`crate::quiet_waits`; else it is
+/// owed to the next command that may write).
+#[cfg(windows)]
+fn quiet_wait(this: This) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    // SAFETY: the title passes one of our lists.
+    unsafe { &(*this.cast::<List>()).quiet }.wait()
 }
 
 /// As [`with_state`], for the calls that set state the host list does not
@@ -220,9 +258,21 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 }
 
 /// Notes that the title list's host list may have commands from here on
-/// until the next of the title's barriers (`crate::barrier_idle`).
+/// until the next of the title's barriers (`crate::barrier_idle`), and that
+/// they may write (`crate::quiet_waits`: a wait owed is recorded first).
 #[cfg(windows)]
 fn may_record(this: This) {
+    mark_work(this);
+    if let Some(host) = host_list_quiet(this) {
+        // SAFETY: the title passes one of our lists.
+        unsafe { &(*this.cast::<List>()).quiet }.writes(host);
+    }
+}
+
+/// As [`may_record`], for a call that writes nothing a later command reads
+/// ([`with_state_unwritten`]).
+#[cfg(windows)]
+fn mark_work(this: This) {
     if this.is_null() {
         return;
     }
@@ -676,9 +726,12 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    // (A wait owed goes into the part it was asked in.)
+    list.quiet.ends(current);
     current.close();
     // (A new host list: its first barrier is recorded.)
     list.work.store(true, std::sync::atomic::Ordering::Relaxed);
+    list.quiet.fresh();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
@@ -973,6 +1026,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         wanted: 0,
         #[cfg(windows)]
         work: std::sync::atomic::AtomicBool::new(true),
+        #[cfg(windows)]
+        quiet: Default::default(),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -1079,6 +1134,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // (Nothing owed goes into the recording given up.)
+        list.quiet.fresh();
         // Its submission took its host list and left none
         // ([`host_at_reset`]): the one it records into from here.
         if list.host.is_none() && host_at_reset() && crate::host::host().is_some() {
@@ -1236,12 +1293,15 @@ const UAV_BARRIER: Barrier = Barrier {
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     let _whole = crate::slow_calls::whole(crate::slow_calls::Method::Barrier);
+    // (Its transitions write nothing: `crate::quiet_waits`.)
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    mark_work(this);
+    #[cfg(windows)]
+    if let Some(list) = host_list_quiet(this)
         && !barriers.is_null()
     {
         if count > 0 {
-            with_state(this, |_, state| state.synced());
+            with_state_unwritten(this, |_, state| state.synced());
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -1257,15 +1317,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             host_barriers(list, b, &mut host);
         }
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for every shader write before it (with
+        // nothing that writes since the last, owed to the next write:
+        // `crate::quiet_waits`).
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
                 crate::barrier_census::add(crate::barrier_census::C::TitleBuffers, 1);
+            }
+            if quiet_wait(this) {
+                host.push(UAV_BARRIER);
             }
         }
         if !host.is_empty() {
@@ -2094,6 +2158,12 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
+    // (Its draws are looked at anew: `crate::quiet_waits`.)
+    #[cfg(windows)]
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        unsafe { &(*this.cast::<List>()).quiet }.pipeline();
+    }
     #[cfg(windows)]
     with_state_quiet(this, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
@@ -2140,8 +2210,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
             }
             // (Nothing recorded since the last such wait: none needed,
-            // with `VICTORY_BARRIER_IDLE`.)
-            if barrier_wanted(this) {
+            // with `VICTORY_BARRIER_IDLE`; nothing that writes: owed to the
+            // next write, with `VICTORY_QUIET_WAITS`.)
+            if barrier_wanted(this) && quiet_wait(this) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 // SAFETY: an open list.
@@ -2250,7 +2321,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_state, with_state_quiet};
+    use super::{This, with_state_quiet, with_state_unwritten};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2265,7 +2336,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state_unwritten(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2274,22 +2345,22 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state_unwritten(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state_unwritten(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
+        with_state_unwritten(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state_unwritten(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state_unwritten(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state_quiet(this, |_, s| s.set_heaps(items(heaps, count)));
@@ -2376,7 +2447,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state_unwritten(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2386,7 +2457,8 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_unwritten(this, |list, s| {
+            super::quiet_draw(this, list, s);
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
@@ -2407,7 +2479,10 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_unwritten(this, |list, s| {
+            super::quiet_draw(this, list, s);
+            s.dispatch_mesh(list, x)
+        });
     }
     /// `DispatchMeshX(x, flags, records, payload)`: `x` groups; `flags` 1
     /// launches the amplification stage, which writes its records (for a
@@ -2429,7 +2504,10 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches that launch an amplification stage dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_unwritten(this, |list, s| {
+            super::quiet_draw(this, list, s);
+            s.dispatch_mesh(list, x)
+        });
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2440,7 +2518,8 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_unwritten(this, |list, s| {
+            super::quiet_draw(this, list, s);
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2529,7 +2608,14 @@ extern "system" fn execute_indirect(
                 dropped_early = early;
             }
             if !early {
-                may_record(this);
+                if kind == DISPATCH {
+                    may_record(this);
+                } else {
+                    // (A draw writes only if its shaders store:
+                    // `crate::quiet_waits`.)
+                    mark_work(this);
+                    quiet_draw(this, list, s);
+                }
             }
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
@@ -2811,6 +2897,11 @@ extern "system" fn barrier_groups(this: This, count: u32, given: *const u8) {
         if groups_recorded(list, count, given) {
             return;
         }
+        // (Nothing that writes since the last one recorded: owed to the
+        // next write, with `VICTORY_QUIET_WAITS`.)
+        if !quiet_wait(this) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         crate::barrier_census::add(crate::barrier_census::C::GroupsFull, 1);
         // SAFETY: the same layout; no resource named.
@@ -2958,9 +3049,12 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
+        // (A wait owed goes into the part it was asked in.)
+        list.quiet.ends(current);
         current.close();
         // (A new host list: its first barrier is recorded.)
         list.work.store(true, std::sync::atomic::Ordering::Relaxed);
+        list.quiet.fresh();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
