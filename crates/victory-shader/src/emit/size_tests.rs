@@ -275,6 +275,59 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
 }
 
+/// A word put together from bit fields and stored to all four channels (a packed texel, as
+/// the temporal resolves pack R9G9B9E5 into R32_UINT) reaches a uint texture bit for bit with
+/// `VICTORY_PACKED_WORD_STORE`, also when its bits read as a float NaN and under the NaN
+/// scrub's mode 3 (the launcher's), which makes such a word 0 through the float store. A store
+/// of a float an operation made, or of channels that are not one word, is as without it.
+/// Ported from Saul5662.
+#[test]
+fn a_packed_word_is_stored_bit_for_bit() {
+    use super::lower::TEST_NAN_SCRUB;
+    use super::lower::packed::TEST_PACKED_WORD_STORE;
+    // v3 made by `made`, copied to v4 and v5, and v6 by `last`; all four stored.
+    let program = |made: u32, last: u32| {
+        let words = [
+            0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+            0xFA00_0000,
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E0C_02FF, // v_mov_b32 v6, 0x7f800000
+            0x7F80_0000,
+            made,
+            0x7E08_0303, // v_mov_b32 v4, v3
+            0x7E0A_0303, // v_mov_b32 v5, v3
+            last,
+            0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+            0x0002_0300,
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0xBE85_0380, // s_mov_b32 s5, 0
+        ];
+        [TABLE, &words, STORE].concat()
+    };
+    let translate = |words: &[u32], on: bool| {
+        let was = (TEST_PACKED_WORD_STORE.replace(Some(on)), TEST_NAN_SCRUB.replace(Some(3)));
+        let shader = build(words, (8, 0));
+        TEST_PACKED_WORD_STORE.set(was.0);
+        TEST_NAN_SCRUB.set(was.1);
+        shader.expect("translates")
+    };
+    let (or, copy) = (0x3806_0C81, 0x7E0C_0303); // v_or_b32 v3, 1, v6; v_mov_b32 v6, v3
+    let packed = program(or, copy);
+    let (on, off) = (translate(&packed, true), translate(&packed, false));
+    assert_ne!(on.dxil, off.dxil, "the packed word is stored as an integer");
+    let texel = [[0.0; 4]; 1];
+    let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+    for (label, got) in run(&on, &views) {
+        assert_eq!(got[0], 0x7F80_0001, "{label}");
+    }
+    // A float an addition made (v_add_f32 v3, 1, v6), and a store whose fourth channel is
+    // another value (v_mov_b32 v6, v0): floats, scrubbed, as without the switch.
+    for words in [program(0x0606_0C81, copy), program(or, 0x7E0C_0300)] {
+        assert_eq!(translate(&words, true).dxil, translate(&words, false).dxil);
+    }
+}
+
 /// A load past the wave's cache (GLC) of a buffer other groups write: its
 /// view is globally coherent on the host, as is every access to it.
 #[test]
