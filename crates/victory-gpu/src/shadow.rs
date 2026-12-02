@@ -6594,7 +6594,14 @@ impl Shadow {
         let runs = if again_at.is_empty() && take_lean() {
             runs
         } else {
-            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+            let parts = crate::watch::parts_written(&again_at);
+            // (Of guarded memory: what of it lay on pages written, the line of
+            // `VICTORY_GUARD_PAGES`.)
+            #[cfg(feature = "diagnostics")]
+            if self.watched.load(Ordering::Relaxed) == GUARDED {
+                crate::watch::guard_pages_taken(&again_at, &parts, from, to);
+            }
+            by_parts(runs, &again_at, &parts)
         };
         let bytes = self.take_all(runs);
         if crate::watch::light() {
