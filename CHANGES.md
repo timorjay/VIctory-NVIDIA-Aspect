@@ -42,6 +42,18 @@ switches `WAVE_MEETINGS_LEAN`, `DISJOINT_BARRIERS`, `WATERFALL_SHAPE` (+0.15 to 
 `DYNAMIC_SLOTS` 393,216 (+0.5 n.s.) and 262,144 (-1 fps, slots short). The `watch` tests can fail one at a time in a
 full parallel run (before the night's ports too); they pass alone.
 
+Later the same morning:
+
+| Commit | Change | Default | Measured here | Source |
+|---|---|---|---|---|
+| `434d048c` | Launcher: 1 GB of the title's memory windows on the card (`VICTORY_CARD_WINDOWS_MB=1024`; a window goes there only while a fifth of the card's budget is free) | **on** | launches, 2 rounds: 27.3 -> 28.15 fps (+0.9), lowest 5 % 27.0-27.5, video memory +0.9 GB; 2 GB 27.85 (+1.8 GB) | this tree |
+| `4c15f5c4`, `5a959f8e` | `VICTORY_SMALL_FILL_ON_CARD`: small fills of upload memory done by the card's steps ahead of a copy at its place instead of waiting for flights; a random test of 60,000 submissions found a chain (a later copy reading the held copy's destination) and the rule now refuses it | off | the test spot's waits fall in warm-up only; for play | this tree |
+| `3e28c010`, `50d8529b` | A counter of copies at their place reading what an earlier one keeps off title memory, and `VICTORY_PLACED_READS_TITLE` (such a submission waits, as an exact one would) | off | the shape is not seen at the test spot | this tree |
+
+Also measured: `VICTORY_FORWARD_PLACED` alone in-run +0.13 +- 0.21 ms (its waits are in play, not at the test spot);
+`DYNAMIC_SLOTS=393216` over 3 more rounds 26.4 against 27.0 fps (off). The playtest's shader cache was prepared with
+the launcher's keyed settings.
+
 ## 2 Dec, night: part 8, the frame's chain found, twelve fronts, four ports, +1.9 fps (2026-12-02)
 
 Where the frame goes, measured with new diagnostics at the test spot (RTX 5070, Ryzen 7 7700, Windows 10 19044, 1080p):
