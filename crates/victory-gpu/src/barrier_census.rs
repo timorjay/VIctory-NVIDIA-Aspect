@@ -77,6 +77,16 @@ pub(crate) fn add(c: C, n: u64) {
     COUNTS[c as usize].add(n);
 }
 
+/// Whether the title's barrier groups and pipeline syncs are read and
+/// counted by shape (`VICTORY_BARRIER_CENSUS=1`; off by default;
+/// `crate::asked!`, so `VICTORY_AB` can flip it in a run). The shapes take a
+/// lock and a map for each of the ~4,400 barriers a frame, on the title's
+/// recording threads; the counts by kind and place above cost a striped add
+/// and stay on.
+pub(crate) fn on() -> bool {
+    crate::asked!("VICTORY_BARRIER_CENSUS")
+}
+
 /// A use of a title texture: `moved` if a transition was recorded.
 pub(crate) fn used(how: Use, moved: bool) {
     USED[how as usize][usize::from(!moved)].add(1);

@@ -2103,7 +2103,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                     );
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-                crate::barrier_census::sync(flags, control);
+                if crate::barrier_census::on() {
+                    crate::barrier_census::sync(flags, control);
+                }
                 // Timing only: `VICTORY_BARRIER_TEST=syncs` (bit 2).
                 if crate::copystat::barrier_test() & 4 != 0 {
                     return;
@@ -2800,7 +2802,14 @@ extern "system" fn barrier_groups(this: This, count: u32, given: *const u8) {
 fn groups_recorded(list: &crate::host::HostList, count: u32, given: *const u8) -> bool {
     use groups::Order;
     let (nothing, scoped) = (groups::nothing_before(), groups::scoped());
-    if !cfg!(feature = "diagnostics") && !nothing && scoped.is_none() {
+    // Diagnostics builds read the groups for the census by shape
+    // (`VICTORY_BARRIER_CENSUS`) and for `VICTORY_BARRIER_TEST=groups` only
+    // when asked: on the recording threads, every call.
+    #[cfg(feature = "diagnostics")]
+    let (census, test) = (crate::barrier_census::on(), crate::copystat::barrier_test() & 1 != 0);
+    #[cfg(not(feature = "diagnostics"))]
+    let (census, test) = (false, false);
+    if !census && !test && !nothing && scoped.is_none() {
         return false;
     }
     #[cfg(feature = "diagnostics")]
@@ -2810,13 +2819,17 @@ fn groups_recorded(list: &crate::host::HostList, count: u32, given: *const u8) -
     let folded = unsafe {
         groups::fold(count, given, |_kind, _scopes, _layouts| {
             #[cfg(feature = "diagnostics")]
-            seen.push((_kind, _scopes, _layouts));
+            if census {
+                seen.push((_kind, _scopes, _layouts));
+            }
         })
     };
     #[cfg(feature = "diagnostics")]
     {
-        crate::barrier_census::groups(&seen, folded.order(true));
-        if crate::copystat::barrier_test() & 1 != 0 {
+        if census {
+            crate::barrier_census::groups(&seen, folded.order(true));
+        }
+        if test {
             return true;
         }
     }
