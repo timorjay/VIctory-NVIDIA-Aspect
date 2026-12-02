@@ -165,7 +165,10 @@ pub(crate) fn log(frames: f64) {
     // (Its own line: copies back are recorded and written whether or not
     // anything else lands.)
     #[cfg(feature = "diagnostics")]
-    crate::texback::census_line(frames);
+    {
+        crate::texback::census_line(frames);
+        crate::texback::read_line(frames);
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;

@@ -30,6 +30,9 @@ use crate::object::This;
 mod census;
 #[cfg(feature = "diagnostics")]
 pub(crate) use census::line as census_line;
+mod read;
+#[cfg(feature = "diagnostics")]
+pub(crate) use read::line as read_line;
 
 /// While what it returns lives, a list's `textures` copies back are being
 /// recorded at its close (`HostList::textures_back`): timed for the census
@@ -111,6 +114,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
 
 pub(crate) fn released(owner: usize) {
     invalidate(|ticket| ticket.owner == owner);
+    read::released(owner);
 }
 
 pub(crate) fn replaced(at: usize) {
@@ -120,6 +124,7 @@ pub(crate) fn replaced(at: usize) {
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
+    read::remapped(at, len);
 }
 
 pub(crate) struct Target {
@@ -129,15 +134,25 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// `None` also for a texture no read of the title's was seen of lately
+    /// (`VICTORY_TEXTURE_BACK_READ`, [`read`]): no copy, no landing.
     pub(crate) fn new(resource: This) -> Option<Self> {
+        // (Known from an earlier dispatch: answered before its layout.)
+        let decided = read::decided(resource as usize);
+        if decided == Some(false) {
+            return None;
+        }
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-        let ticket = track(resource as usize, at, end);
         #[cfg(feature = "diagnostics")]
         census::first(resource, at, size, copy.flags());
+        if decided.is_none() && !read::keep(resource as usize, at, end) {
+            return None;
+        }
+        let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
     }
 
@@ -371,6 +386,9 @@ fn write(landing: &Landing) {
     let (at, end) = (landing.ticket.at, landing.ticket.end);
     let size = end - at;
     let mut tiled = vec![0u8; size];
+    // (Our own read and write are no reads of the title's: the guard off
+    // first, [`read`]; left off if this fails.)
+    read::before_write(at, end);
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
@@ -388,6 +406,7 @@ fn write(landing: &Landing) {
         }
     }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    read::after_write(at, end);
     spent(stat::TB_WORK, working);
     count(stat::TB_WRITTEN, 1);
     #[cfg(feature = "diagnostics")]
