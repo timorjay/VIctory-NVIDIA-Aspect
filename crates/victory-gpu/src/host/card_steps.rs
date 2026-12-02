@@ -636,14 +636,18 @@ fn plan_in(
     // memory before the flights landed (a hole found in the port of the
     // placed-constant snapshot). Refusing falls back to the wait, so this can
     // cost time but never the picture: on by default; `VICTORY_PLACED_WAITS=0`
-    // (or `VICTORY_AB`) lets the plan through, as before.
-    if placed_waits() && taken.iter().any(|t| *t) {
+    // (or `VICTORY_AB`) lets the plan through, as before. With
+    // `VICTORY_SMALL_FILL_ON_CARD` always, and a copy at its place that may
+    // be free at its step counts as reading its source on the CPU
+    // ([`small_fill::reads_title`]).
+    let small: &small_fill::Small = small;
+    if (placed_waits() || small.on()) && taken.iter().any(|t| *t) {
         for (p, d) in does.iter().enumerate() {
             let Does::Placed { dst, len, asked, readers, .. } = *d else {
                 continue;
             };
             let to = (dst, dst + len);
-            if asked || readers && does.iter().enumerate().any(|(i, r)| i != p && !taken[i] && reads_on_cpu(r, to)) {
+            if asked || readers && does.iter().enumerate().any(|(i, r)| i != p && !taken[i] && small_fill::reads_title(small, r, to)) {
                 return Err(PLACED_WAITS);
             }
         }
@@ -956,6 +960,16 @@ fn fill_to<R>(runs: &[&HostList], step: (usize, usize), f: impl FnOnce(&FillTo) 
     }
 }
 
+/// The destination's host copy (by address) of the copy at its place that is
+/// `step` (its list by address, its place in it).
+fn placed_shadow(runs: &[&HostList], step: (usize, usize)) -> Option<usize> {
+    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
+    match list.deferred().copies.get(step.1)? {
+        Step::Placed(p) => Some(Arc::as_ptr(&p.shadow) as usize),
+        _ => None,
+    }
+}
+
 /// A step done on the card.
 struct Op {
     from: (Arc<Shadow>, usize),
@@ -1160,6 +1174,8 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
+        // (No refresh of another host copy of what a copy let through writes.)
+        small_fill::apart(&small, &does, |p| placed_shadow(runs, steps[p]))?;
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
