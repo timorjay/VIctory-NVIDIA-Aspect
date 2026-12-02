@@ -544,6 +544,13 @@ Also in, off by default:
     times the room's mean; `VICTORY_AMBIENT_TYPICAL_BOUND=1`: the title's own
     light bounded by the estimate or its own typical light, whichever is more.
     For glossy surfaces blown out white indoors.
+  - `VICTORY_AMBIENT_INDOOR_BOUND=1` (2 Dec, off; `VICTORY_AB` can flip it):
+    the title's own diffuse light kept above the estimate only as far as its
+    typical light reaches the estimate, so in a dark room the few surfaces its
+    resolve leaves the sky's light on are held to the estimate instead of
+    `VICTORY_AMBIENT_MOST` times it (pale shelves and bins lit as under the
+    open sky, a pale wall at the picture's edge); out of doors as before.
+    With `VICTORY_AMBIENT_TYPICAL_BOUND` the larger of the two bounds.
   - `VICTORY_WATER_LOCAL_PLAIN=1`: the water's tiles with lamps take the plain
     light list, for a host where that program loops to its limit; it drops the
     lamps' glow in the water's volume.
