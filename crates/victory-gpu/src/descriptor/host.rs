@@ -8710,9 +8710,14 @@ fn texture_stamp(this: crate::object::This) -> Option<Stamp> {
 }
 
 /// The ids of the copies a buffer view `view` is found on and made on now
-/// (as [`make_twinned`] finds them).
+/// (as [`make_twinned`] finds them). With `VICTORY_CBV_IN_PLACE` a constant
+/// buffer view is a raw view of its bytes, made from two copies the same way
+/// ([`cbv::copies`]). No view kept with a stamp is one yet.
 fn buffer_copies(view: &View) -> Option<(u64, u64)> {
     const BUFFER: u32 = 1;
+    if let &View::Constant(address, size) = view {
+        return if cbv::on() { cbv::copies(address, size) } else { None };
+    }
     let (found, home) = match view {
         View::Shader(r, Some(desc)) => {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;

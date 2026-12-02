@@ -86,6 +86,13 @@ pub(crate) fn raw_desc((first, elements): (u64, u32)) -> D3D12_SHADER_RESOURCE_V
 /// where they do not begin on 16 bytes in it ([`view_home`], as a raw buffer
 /// view's). Ends where the copy's title memory does.
 fn home(address: u64, size: u32) -> Option<(Arc<Shadow>, u64)> {
+    found_home(address, size).map(|(_, home, bytes)| (home, bytes))
+}
+
+/// [`home`], after the id ([`Shadow::id`]) of the copy `crate::shadow::find`
+/// gave for the bytes: the two copies a view of them is made from, as a buffer
+/// view's are (`super::srv_copies`).
+fn found_home(address: u64, size: u32) -> Option<(u64, Arc<Shadow>, u64)> {
     let bytes = shown_bytes(size);
     if address == 0 || bytes == 0 {
         return None;
@@ -95,7 +102,17 @@ fn home(address: u64, size: u32) -> Option<(Arc<Shadow>, u64)> {
     if bytes == 0 {
         return None;
     }
-    Some((view_home(shadow, address, bytes, (0, true, 0)), bytes))
+    let found = shadow.id();
+    Some((found, view_home(shadow, address, bytes, (0, true, 0)), bytes))
+}
+
+/// The ids of the copies a view of the constant buffer view of `size` bytes
+/// at title `address` is made from now ([`make`] notes them as it makes one):
+/// what `super::buffer_copies` says of a buffer view, for the stamp of such a
+/// view kept ([`super::Stamp::Buffer`]).
+pub(super) fn copies(address: u64, size: u32) -> Option<(u64, u64)> {
+    let (found, home, _) = found_home(address, size)?;
+    Some((found, home.id()))
 }
 
 /// For a draw that reads the constant buffer view of `size` bytes at title
@@ -115,7 +132,9 @@ pub(crate) fn copy(address: u64, size: u32) -> Option<(Arc<Shadow>, u64, u64)> {
 /// `address`, with the switch on: the raw view of its bytes on their host copy
 /// at `at`, and at `twin` (a raw twin is the same view); the copy's buffer,
 /// which the slot holds. `None` (the slot is made a null raw view,
-/// `super::null_for`): no copy, nothing to show, or no raw view there.
+/// `super::null_for`): no copy, nothing to show, or no raw view there. The
+/// ids of the two copies are noted in `super::MADE_ON`, as a buffer view's
+/// make notes its own: the stamp of a view kept is read from there.
 pub(super) fn make(
     address: u64,
     size: u32,
@@ -123,7 +142,8 @@ pub(super) fn make(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
     let device = &host()?.device;
-    let (shadow, bytes) = home(address, size)?;
+    let (found, shadow, bytes) = found_home(address, size)?;
+    super::MADE_ON.set(Some((found, shadow.id())));
     let Some(window) = raw_window(shadow.offset(address), bytes, shadow.width()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
