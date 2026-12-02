@@ -26,6 +26,24 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
 
+#[cfg(feature = "diagnostics")]
+mod census;
+#[cfg(feature = "diagnostics")]
+pub(crate) use census::line as census_line;
+
+/// While what it returns lives, a list's `textures` copies back are being
+/// recorded at its close (`HostList::textures_back`): timed for the census
+/// in diagnostics builds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn recording(textures: usize) -> Option<census::Recording> {
+    census::Recording::start(textures)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn recording(_textures: usize) -> Option<()> {
+    None
+}
+
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
@@ -118,6 +136,8 @@ impl Target {
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
+        #[cfg(feature = "diagnostics")]
+        census::first(resource, at, size, copy.flags());
         Some(Self { copy, layout, ticket })
     }
 
@@ -248,6 +268,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    #[cfg(feature = "diagnostics")]
+    census::count(target.ticket.at, census::Step::Recorded);
     Some(Back { buffer, size, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
@@ -285,6 +307,8 @@ struct Landing {
 /// (on [`writer`]'s thread when [`asynchronous`]).
 pub(crate) fn land(back: &Back) {
     if !back.ticket.valid.load(Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
+        census::count(back.ticket.at, census::Step::Stale);
         stale();
         return;
     }
@@ -306,6 +330,8 @@ pub(crate) fn land(back: &Back) {
         back.buffer.Unmap(0, None);
         data
     };
+    #[cfg(feature = "diagnostics")]
+    census::count(back.ticket.at, census::Step::Landed);
     let landing = Landing {
         footprints: back.footprints.clone(),
         rows: back.rows.clone(),
@@ -337,6 +363,8 @@ fn write(landing: &Landing) {
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     let working = spent(stat::TB_WAIT, asked);
     if !landing.ticket.valid.load(Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
+        census::count(landing.ticket.at, census::Step::Stale);
         stale();
         return;
     }
@@ -362,6 +390,8 @@ fn write(landing: &Landing) {
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     spent(stat::TB_WORK, working);
     count(stat::TB_WRITTEN, 1);
+    #[cfg(feature = "diagnostics")]
+    census::count(at, census::Step::Written);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
