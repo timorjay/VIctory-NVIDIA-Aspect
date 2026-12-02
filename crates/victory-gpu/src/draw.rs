@@ -32,6 +32,8 @@ mod stage_time;
 // What the pass over textures picked by index did with each slot, for the
 // frame line.
 mod heap_outcomes;
+// `VICTORY_HEAP_RECHECK_JOURNAL`: its looks again by the write journal.
+mod recheck_journal;
 // `VICTORY_SAMPLE_MASK_RESET`: a pipeline set ends the sample mask; and the
 // order the title sets the two in, for the frame line.
 mod mask_reset;
@@ -564,6 +566,7 @@ pub(crate) fn bind_line(frames: f64) {
     crate::indirect::lean::line(frames);
     stage_time::line(frames);
     heap_outcomes::line(frames);
+    recheck_journal::line(frames);
     mask_reset::line(frames);
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
     let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
@@ -3264,7 +3267,23 @@ impl State {
             if let Some((at, len, print, looks, uploaded, mapped)) = checked {
                 // Of one uploaded partly mapped: its mapping as it was too.
                 let same_mapping = mapped == 0 || crate::texture::mapped_bytes(at as *const u8, len as usize) == mapped;
-                if same_mapping && heap_outcomes::fingerprint(at, len) == print {
+                // (`VICTORY_HEAP_RECHECK_JOURNAL`: the write journal first,
+                // for one uploaded whole; the fingerprint where it found a
+                // write or was not asked, [`recheck_journal`].)
+                let same = same_mapping && {
+                    let look = if mapped == 0 { recheck_journal::look(at, len, print) } else { recheck_journal::Look::NotAsked };
+                    match look {
+                        recheck_journal::Look::Unchanged => true,
+                        look => {
+                            let same = heap_outcomes::fingerprint(at, len) == print;
+                            if same {
+                                look.confirmed(at, len, print);
+                            }
+                            same
+                        }
+                    }
+                };
+                if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     slots.ended(Outcome::Unchanged);
                     // A slot found changed lately is looked at every frame
@@ -3474,6 +3493,12 @@ impl State {
                 match span.filter(|_| heap_recheck()) {
                     Some((at, len)) => {
                         let print = heap_outcomes::fingerprint(at, len);
+                        // (And its mark in the write journal, with
+                        // `VICTORY_HEAP_RECHECK_JOURNAL`; not for one
+                        // uploaded partly mapped, which it is not asked of.)
+                        if mapped == 0 {
+                            recheck_journal::noted(at, len, print);
+                        }
                         Told::Recheck(frame + again_in, (at, len, print, 0, frame, mapped))
                     }
                     None => Told::Done(again),

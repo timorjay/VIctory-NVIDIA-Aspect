@@ -3859,6 +3859,13 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// Whether every block of `[start, end)` is view memory read-only by our
+/// hand ([`guarded`]: any of them): asking [`writes`] with `guarded` then
+/// guards nothing that was not.
+pub(crate) fn guarded_all(start: usize, end: usize) -> bool {
+    PROTECTED.all(start / BLOCK, end.div_ceil(BLOCK))
+}
+
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
 fn published(start: usize, end: usize) -> bool {
