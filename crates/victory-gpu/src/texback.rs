@@ -26,6 +26,27 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
 
+#[cfg(feature = "diagnostics")]
+mod census;
+#[cfg(feature = "diagnostics")]
+pub(crate) use census::line as census_line;
+mod read;
+#[cfg(feature = "diagnostics")]
+pub(crate) use read::line as read_line;
+
+/// While what it returns lives, a list's `textures` copies back are being
+/// recorded at its close (`HostList::textures_back`): timed for the census
+/// in diagnostics builds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn recording(textures: usize) -> Option<census::Recording> {
+    census::Recording::start(textures)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn recording(_textures: usize) -> Option<()> {
+    None
+}
+
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
@@ -93,6 +114,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
 
 pub(crate) fn released(owner: usize) {
     invalidate(|ticket| ticket.owner == owner);
+    read::released(owner);
 }
 
 pub(crate) fn replaced(at: usize) {
@@ -102,6 +124,7 @@ pub(crate) fn replaced(at: usize) {
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
+    read::remapped(at, len);
 }
 
 pub(crate) struct Target {
@@ -111,12 +134,24 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// `None` also for a texture no read of the title's was seen of lately
+    /// (`VICTORY_TEXTURE_BACK_READ`, [`read`]): no copy, no landing.
     pub(crate) fn new(resource: This) -> Option<Self> {
+        // (Known from an earlier dispatch: answered before its layout.)
+        let decided = read::decided(resource as usize);
+        if decided == Some(false) {
+            return None;
+        }
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        #[cfg(feature = "diagnostics")]
+        census::first(resource, at, size, copy.flags());
+        if decided.is_none() && !read::keep(resource as usize, at, end) {
+            return None;
+        }
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
     }
@@ -248,6 +283,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    #[cfg(feature = "diagnostics")]
+    census::count(target.ticket.at, census::Step::Recorded);
     Some(Back { buffer, size, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
@@ -285,6 +322,8 @@ struct Landing {
 /// (on [`writer`]'s thread when [`asynchronous`]).
 pub(crate) fn land(back: &Back) {
     if !back.ticket.valid.load(Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
+        census::count(back.ticket.at, census::Step::Stale);
         stale();
         return;
     }
@@ -306,6 +345,8 @@ pub(crate) fn land(back: &Back) {
         back.buffer.Unmap(0, None);
         data
     };
+    #[cfg(feature = "diagnostics")]
+    census::count(back.ticket.at, census::Step::Landed);
     let landing = Landing {
         footprints: back.footprints.clone(),
         rows: back.rows.clone(),
@@ -337,12 +378,17 @@ fn write(landing: &Landing) {
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     let working = spent(stat::TB_WAIT, asked);
     if !landing.ticket.valid.load(Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
+        census::count(landing.ticket.at, census::Step::Stale);
         stale();
         return;
     }
     let (at, end) = (landing.ticket.at, landing.ticket.end);
     let size = end - at;
     let mut tiled = vec![0u8; size];
+    // (Our own read and write are no reads of the title's: the guard off
+    // first, [`read`]; left off if this fails.)
+    read::before_write(at, end);
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
@@ -360,8 +406,11 @@ fn write(landing: &Landing) {
         }
     }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    read::after_write(at, end);
     spent(stat::TB_WORK, working);
     count(stat::TB_WRITTEN, 1);
+    #[cfg(feature = "diagnostics")]
+    census::count(at, census::Step::Written);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");

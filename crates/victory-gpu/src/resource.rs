@@ -4439,6 +4439,30 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
+/// Texture `this`'s description as the title gave it, for `crate::texback`'s
+/// census: size, format, levels, the layout word and the swizzle mode it
+/// comes to, and the flags word (the console's compression bits included).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn texture_census(this: This) -> Option<String> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    let swizzle = texture_layout(d).and_then(|t| t.planes.first().map(|p| p.layout.desc.swizzle.0));
+    Some(format!(
+        "{}x{}x{} format {} levels {} samples {} layout {:#x} (swizzle mode {}) flags {:#x}",
+        d.width,
+        d.height,
+        d.depth_or_array_size,
+        d.format,
+        d.mip_levels,
+        d.sample_count,
+        d.layout,
+        swizzle.map_or_else(|| "?".to_owned(), |s| s.to_string()),
+        d.flags,
+    ))
+}
+
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
 /// a buffer or a texture with planes.
