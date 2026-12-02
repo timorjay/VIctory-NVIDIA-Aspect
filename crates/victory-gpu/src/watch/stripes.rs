@@ -394,7 +394,8 @@ pub(super) fn publish(pages: &[usize]) {
 
 /// [`super::guard_blocks`] of blocks `[first, last)`, a view, a stripe at a
 /// time: each word of the range looked at and guarded with its stripe held.
-pub(super) fn guard_blocks(first: usize, last: usize) -> Vec<usize> {
+/// With each block told, its parts told (`super::pages`).
+pub(super) fn guard_blocks(first: usize, last: usize) -> Vec<(usize, u16)> {
     let words = first / 64..last.div_ceil(64);
     // Whether all is clean, and the holes to ask Windows about.
     let mut clean = true;
@@ -405,7 +406,9 @@ pub(super) fn guard_blocks(first: usize, last: usize) -> Vec<usize> {
         clean &= g.clean.word(word) & within == within;
         unsure.extend(BitsOf(g.absent.word(word) & !g.held.word(word) & within).map(|bit| word * 64 + bit));
     }
-    if clean && !BESIDE.any(first, last) && !unsettled(first, last) {
+    // (Pages opened by faults, `pages::PARTLY`, are told and guarded again
+    // below.)
+    if clean && !BESIDE.any(first, last) && !unsettled(first, last) && !pages::PARTLY.any(first, last) {
         // Nothing written, mapped or new since the range was last taken.
         #[cfg(feature = "diagnostics")]
         tally(3, 1);
@@ -433,6 +436,9 @@ pub(super) fn guard_blocks(first: usize, last: usize) -> Vec<usize> {
     tally(4, 1);
     let mut came = came.into_iter().peekable();
     let mut written = Vec::new();
+    // The parts of each told: all of it, but for blocks a fault opened by the
+    // page.
+    let mut parts = Vec::new();
     // Blocks whose page has other views in other stripes ([`cover_across`]).
     let mut across = Vec::new();
     for word in words {
@@ -447,10 +453,13 @@ pub(super) fn guard_blocks(first: usize, last: usize) -> Vec<usize> {
             }
         }
         // The word's blocks that are neither clean nor known to be holes.
-        let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
+        let known = (g.clean.word(word) & !BESIDE.word(word) & !pages::PARTLY.word(word) | g.absent.word(word))
+            & !OPENING.word(word)
+            & !TOLD.word(word);
         let mut run: Option<(usize, usize)> = None;
         for block in BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit) {
             written.push(block);
+            parts.push(WHOLE);
             if let Some((from, to)) = run
                 && to != block
             {
@@ -469,6 +478,26 @@ pub(super) fn guard_blocks(first: usize, last: usize) -> Vec<usize> {
                     protect(&g, s, from, to, &mut across);
                 }
                 continue;
+            }
+            // Pages of it opened by write faults (`VICTORY_GUARD_PAGES`,
+            // [`pages::asked`]): told by those pages alone, or whole and left
+            // as it is while they are open, or as any other.
+            if pages::PARTLY.any(block, block + 1) {
+                if g.protected.contains(block)
+                    && let Some((from, to)) = run.take()
+                {
+                    protect(&g, s, from, to, &mut across);
+                }
+                match pages::asked(&g, block, rest) {
+                    pages::Asked::Parts(mask) => {
+                        if let Some(told) = parts.last_mut() {
+                            *told = mask;
+                        }
+                        continue;
+                    }
+                    pages::Asked::Whole => continue,
+                    pages::Asked::AsAny => {}
+                }
             }
             // Told as written by this, and read by the caller after.
             if BESIDE.take(block) {
@@ -502,7 +531,7 @@ pub(super) fn guard_blocks(first: usize, last: usize) -> Vec<usize> {
     }
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    written
+    written.into_iter().zip(parts).collect()
 }
 
 /// [`super::protect`] of blocks `[from, to)` of stripe `s`, `g` holding it.
@@ -545,20 +574,26 @@ fn cover_across(mut blocks: Vec<usize>) {
     let mut mask = blocks.iter().fold(0, |mask, &block| mask | bit(block));
     loop {
         let g = take_timed(mask);
-        let pages: Vec<(usize, Vec<usize>)> = blocks
+        // (Not one with pages opened by faults since, `pages::PARTLY`: told
+        // whole again at the next asking, which covers it then.)
+        let views: Vec<(usize, Vec<usize>)> = blocks
             .iter()
-            .filter(|&&block| g.protected.contains(block) && !unsettled(block, block + 1))
+            .filter(|&&block| g.protected.contains(block) && !unsettled(block, block + 1) && !pages::PARTLY.any(block, block + 1))
             .flat_map(|&block| elsewhere(block * BLOCK, BLOCK))
             .collect();
-        let need = pages.iter().flat_map(|(_, others)| others).fold(mask, |mask, &other| mask | bit(other / BLOCK));
+        let need = views.iter().flat_map(|(_, others)| others).fold(mask, |mask, &other| mask | bit(other / BLOCK));
         if need != mask {
             drop(g);
             mask = need;
             continue;
         }
-        for (page, others) in pages {
+        for (page, others) in views {
             let block = page / BLOCK;
-            if cover_pages(&g, vec![(page, others)]) && g.protected.contains(block) && !unsettled(block, block + 1) {
+            if cover_pages(&g, vec![(page, others)])
+                && g.protected.contains(block)
+                && !unsettled(block, block + 1)
+                && !pages::PARTLY.any(block, block + 1)
+            {
                 g.clean.insert(block);
             }
         }

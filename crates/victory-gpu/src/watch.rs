@@ -2357,7 +2357,9 @@ fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec<(usize, u6
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            // (Each block whole, but for the pages write faults opened alone,
+            // `VICTORY_GUARD_PAGES`.)
+            let written = guard_parts(first * PAGE, last * PAGE);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -2947,6 +2949,20 @@ static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 // share (ported from Androtim).
 mod stripes;
 
+// Guards by the 4 KiB page: a write fault opens the page it wrote, and the
+// asking tells and guards again those pages alone (`VICTORY_GUARD_PAGES`,
+// ported from SandBar-developer).
+mod pages;
+
+/// Diagnostics for [`pages`]' line: of the pages a refresh of `[from, to)` of
+/// a copy of guarded memory takes again (`again`: page number and the asking
+/// it took it at), with the parts of each the journal has as written since
+/// (`parts`), the bytes, and of those the bytes on those parts.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guard_pages_taken(again: &[(usize, u64)], parts: &[u16], from: usize, to: usize) {
+    pages::taken(again, parts, from, to);
+}
+
 /// The blocks whose protection we made read-only and nothing has made
 /// writable since: set after the change succeeded ([`protect_here`],
 /// [`protect_alias`]), cleared when a protection of theirs is about to
@@ -3204,6 +3220,8 @@ pub(crate) fn fault_line(frames: f64) {
         per(p[12]),
         per(p[15]),
     );
+    // (`VICTORY_GUARD_PAGES`: a line of its own, while it is on or named.)
+    pages::line(frames);
 }
 
 /// Whether a write fault opens a guarded block without the guards' lock
@@ -3343,6 +3361,13 @@ fn open_unlocked(block: usize) -> bool {
     if OPENING.swap_on(block) {
         return false;
     }
+    // Pages of it opened by faults (`VICTORY_GUARD_PAGES`; looked at after
+    // the bit above is set, see `pages`): the locked way, which lets them go
+    // with the rest. (Nothing done yet: as if the bit had never been set.)
+    if pages::PARTLY.any(block, block + 1) {
+        OPENING.clear(block);
+        return false;
+    }
     // (Looked at after the bit above is set: see `ALIASED`.)
     let aliased = ALIASED.any(block, block + 1);
     let others: Vec<usize> = if aliased {
@@ -3369,8 +3394,9 @@ fn open_unlocked(block: usize) -> bool {
             if !PROTECTED.any(other, other + 1) || OPENING.swap_on(other) {
                 return false;
             }
-            // (After its `OPENING` bit, as for the block: see `ALIASED`.)
-            if !ALIASED.any(other, other + 1) && SHUT.take(other) {
+            // (After its `OPENING` bit, as for the block: see `ALIASED`, and
+            // `pages` for pages of it opened by faults.)
+            if !ALIASED.any(other, other + 1) && !pages::PARTLY.any(other, other + 1) && SHUT.take(other) {
                 return true;
             }
             OPENING.clear(other);
@@ -3563,6 +3589,8 @@ fn settle_one(g: &Guards, Opened { block, at, mut others, hot, took }: Opened) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
+        // (Opened whole: what faults noted of its pages goes, `pages`.)
+        pages::forget(block);
     }
     // (Set by a guard whose change came just before the fault's, after
     // it: the block is writable. Before `OPENING`'s, see `SHUT`.)
@@ -3675,13 +3703,18 @@ fn publish(pages: &[usize]) {
 
 /// [`publish`] of one block, `g` held for it.
 fn publish_one(g: &Guards, page: usize) {
-    if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
+    // (Pages of it opened by faults, `pages::PARTLY`: as for `BESIDE`.)
+    if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) && !pages::PARTLY.any(page, page + 1) {
         PUBLISHED.set(page);
         // (Put there since, or opened by a fault since: whoever did
         // clears the bit after this is set, or its own bit is found
         // here. So for a kernel write that took no lock and cleared the
         // bit before this set it: its slot, `KERNEL_NOW`.)
-        if BESIDE.any(page, page + 1) || unsettled(page, page + 1) || KERNEL_NOW.any(page, page + 1) {
+        if BESIDE.any(page, page + 1)
+            || unsettled(page, page + 1)
+            || KERNEL_NOW.any(page, page + 1)
+            || pages::PARTLY.any(page, page + 1)
+        {
             PUBLISHED.clear(page);
         }
     }
@@ -3865,8 +3898,9 @@ fn published(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // (In this order: who puts something in beside a guard sets the one bit,
     // then clears the other, which an asking that is publishing the block may
-    // just be setting.)
-    light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last)
+    // just be setting.) (`pages::PARTLY` too: a fault clears `PUBLISHED`
+    // before it opens a page, but the bit says so at no cost.)
+    light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last) && !pages::PARTLY.any(first, last)
 }
 
 /// Since the last frame line: what asking about title memory was. Kernel
@@ -4617,13 +4651,21 @@ thread_local! {
     static GUARD_RETAKES_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// [`guard_parts`], the blocks alone.
+#[cfg(test)]
+fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard_parts(start, end).map(|written| written.into_iter().map(|(block, _)| block).collect())
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
-/// they were last guarded (all of a block's pages), guarding them again
-/// before the caller copies them. `None` if the memory is not a view.
+/// they were last guarded, guarding them again before the caller copies
+/// them; with each block the parts of it written, a bit each 4 KiB ([`WHOLE`]
+/// but for blocks write faults opened by the page, `VICTORY_GUARD_PAGES`,
+/// [`pages`]). `None` if the memory is not a view.
 ///
 /// Diagnostics: with `VICTORY_FLUSH_VERIFY` what it found is compared with
 /// the title's write-backs since (`crate::flushes`, plan item M2).
-fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // (What it makes read-only is counted by the class the range begins in,
     // `crate::classes::shut_by`.)
     #[cfg(feature = "diagnostics")]
@@ -4631,13 +4673,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let written = guard_blocks(start, end);
     #[cfg(feature = "diagnostics")]
     if let Some(written) = &written {
-        crate::flushes::asked(start / BLOCK, end.div_ceil(BLOCK), written);
+        let blocks: Vec<usize> = written.iter().map(|&(block, _)| block).collect();
+        crate::flushes::asked(start / BLOCK, end.div_ceil(BLOCK), &blocks);
     }
     written
 }
 
-/// [`guard`].
-fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
+/// [`guard_parts`].
+fn guard_blocks(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -4670,7 +4713,13 @@ fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let mut g = guards_timed();
-    if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+    // (Pages opened by faults, `pages::PARTLY`, are told and guarded again
+    // below.)
+    if g.clean.range(first..last).count() == last - first
+        && !BESIDE.any(first, last)
+        && !unsettled(first, last)
+        && !pages::PARTLY.any(first, last)
+    {
         // Nothing written, mapped or new since the range was last taken.
         #[cfg(feature = "diagnostics")]
         tally(3, 1);
@@ -4713,11 +4762,16 @@ fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
     // clean.
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
+        let known = (g.clean.word(word) & !BESIDE.word(word) & !pages::PARTLY.word(word) | g.absent.word(word))
+            & !OPENING.word(word)
+            & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    // The parts of each told: all of it, but for blocks a fault opened by
+    // the page.
+    let mut parts = vec![WHOLE; written.len()];
     let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
+    for (k, &block) in written.iter().enumerate() {
         if let Some((from, to)) = run
             && to != block
         {
@@ -4736,6 +4790,24 @@ fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
                 protect(&g, from, to);
             }
             continue;
+        }
+        // Pages of it opened by write faults (`VICTORY_GUARD_PAGES`,
+        // [`pages::asked`]): told by those pages alone, or whole and left as
+        // it is while they are open, or as any other.
+        if pages::PARTLY.any(block, block + 1) {
+            if g.protected.contains(block)
+                && let Some((from, to)) = run.take()
+            {
+                protect(&g, from, to);
+            }
+            match pages::asked(&g, block, rest) {
+                pages::Asked::Parts(mask) => {
+                    parts[k] = mask;
+                    continue;
+                }
+                pages::Asked::Whole => continue,
+                pages::Asked::AsAny => {}
+            }
         }
         // Told as written by this, and read by the caller after.
         if BESIDE.take(block) {
@@ -4766,7 +4838,7 @@ fn guard_blocks(start: usize, end: usize) -> Option<Vec<usize>> {
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    Some(written)
+    Some(written.into_iter().zip(parts).collect())
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -4956,6 +5028,15 @@ fn alias_ahead(g: &Guards, block: usize) -> Option<bool> {
     // here.) Being opened: writable, whatever the notes say.
     if OPENING.any(block, block + 1) {
         return Some(false);
+    }
+    // Pages of it opened by write faults (`VICTORY_GUARD_PAGES`; after its
+    // `ALIASED` bit too, see `pages`): writable, whatever the notes say. Of a
+    // block guarded no more, what they noted is no longer so.
+    if pages::PARTLY.any(block, block + 1) {
+        if g.protected.contains(block) {
+            return Some(false);
+        }
+        pages::forget(block);
     }
     if g.protected.contains(block) {
         return Some(true);
@@ -5267,6 +5348,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+        // Opened whole: what faults noted of its pages goes (`pages`).
+        pages::forget(block);
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -6195,6 +6278,8 @@ fn unmapping(at: usize, len: usize, kept: bool) -> usize {
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
         SHUT.clear(block);
+        // (What faults noted of its pages, `pages`.)
+        pages::forget(block);
     }
     blocks.len()
 }
@@ -6512,6 +6597,18 @@ pub(crate) fn install() {
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // The 4 KiB page written alone (`VICTORY_GUARD_PAGES`, ported from
+        // SandBar-developer), with no lock of the guards': the rest of the
+        // block stays guarded. Else, or if it cannot be, the block the whole
+        // way, as before.
+        if pages::on() && PROTECTED.any(block, block + 1) && pages::open(at) {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+            }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Without the guards' lock (`VICTORY_FAULT_UNLOCKED`, upstream
@@ -9248,9 +9345,32 @@ mod many_askers_tests {
         assert!(!super::unlocked_switch());
     }
 
-    /// `unlocked`: a bit for each writing thread whose faults take no lock;
-    /// the one that maps a view and writes it has the top bit.
+    /// The same with write faults that open the page written alone
+    /// (`VICTORY_GUARD_PAGES`, ported from SandBar-developer), each write to a
+    /// 4 KiB part of its block chosen at random, and that part told too: of
+    /// one view and of three (whose pages go the whole way), resting and not,
+    /// the faults taking the guards' lock or not.
+    #[test]
+    fn no_write_is_lost_when_faults_open_one_page() {
+        const ALL: u32 = u32::MAX;
+        const HALF: u32 = 0x5555_5555;
+        writes_to_views_are_not_lost_in::<1>(0, 0, true);
+        writes_to_views_are_not_lost_in::<1>(0, ALL, true);
+        writes_to_views_are_not_lost_in::<1>(50, HALF, true);
+        writes_to_views_are_not_lost_in::<3>(0, HALF, true);
+        writes_to_views_are_not_lost_in::<3>(50, ALL, true);
+    }
+
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, unlocked: u32) {
+        writes_to_views_are_not_lost_in::<VIEWS>(rest, unlocked, false);
+    }
+
+    /// `unlocked`: a bit for each writing thread whose faults take no lock;
+    /// the one that maps a view and writes it has the top bit. `by_page`: the
+    /// faults open the page written alone (`VICTORY_GUARD_PAGES`), and the
+    /// threads write any 4 KiB part of a block (not only its first), and
+    /// check that the part is told.
+    fn writes_to_views_are_not_lost_in<const VIEWS: usize>(rest: u64, unlocked: u32, by_page: bool) {
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -9277,11 +9397,13 @@ mod many_askers_tests {
         let by_bits = std::sync::atomic::AtomicUsize::new(0);
         let past = std::sync::atomic::AtomicUsize::new(0);
         let title_beside = std::sync::atomic::AtomicUsize::new(0);
+        let opened_by_page = super::pages::OPENED_IN_TEST.load(std::sync::atomic::Ordering::Relaxed);
         std::thread::scope(|s| {
             if VIEWS > 1 {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::UNLOCKED_IN_TEST.set(Some(unlocked >> 31 != 0));
+                    super::pages::ON_IN_TEST.set(Some(by_page));
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
@@ -9313,6 +9435,7 @@ mod many_askers_tests {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
                     super::UNLOCKED_IN_TEST.set(Some(unlocked >> t & 1 != 0));
+                    super::pages::ON_IN_TEST.set(Some(by_page));
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
@@ -9328,10 +9451,19 @@ mod many_askers_tests {
                         #[allow(unused_assignments)]
                         let mut how = 0;
                         let (at, last) = (all[asked], &mut last[asked]);
+                        // Of a page taken before, the part written is told
+                        // too (taken for the first time, it is taken whole).
+                        let told = |part: usize, taken: u64| {
+                            taken == 0 || super::parts_written(&[(at / PAGE + page, taken)])[0] >> part & 1 != 0
+                        };
+                        #[allow(unused_assignments)]
+                        let mut part = 0;
                         if next(4) != 0 {
                             // As in the test above, or after a word of ours,
-                            // or past the guard.
-                            let word = through + page * PAGE + t * 8;
+                            // or past the guard. (By the page: in any part of
+                            // the block.)
+                            part = if by_page { next(super::PARTS) } else { 0 };
+                            let word = through + page * PAGE + part * super::KERNEL_PAGE + t * 8;
                             // SAFETY (both): as above.
                             // (Waited for: other tests hold changes of mapping.)
                             // (Some as a copy of the title's, or a store of it, does.)
@@ -9344,6 +9476,7 @@ mod many_askers_tests {
                                 let (now, written) = writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
                                 let number = written.iter().find(|w| w.0 == at / PAGE + page).map_or(0, |w| w.1);
                                 assert!(number > last[page], "page {page}, beside: {number} is not after {}", last[page]);
+                                assert!(told(part, last[page]), "page {page}, beside: part {part} not told");
                                 for l in &mut last[from..to] {
                                     *l = now;
                                 }
@@ -9386,6 +9519,7 @@ mod many_askers_tests {
                             at / PAGE + page,
                             last[page]
                         );
+                        assert!(told(part, last[page]), "{VIEWS} views, page {page} ({how}): part {part} not told");
                         for l in &mut last[from..to] {
                             *l = now;
                         }
@@ -9396,6 +9530,10 @@ mod many_askers_tests {
         assert!(by_bits.into_inner() > 0, "the bits answered none");
         assert!(past.into_inner() > 0, "nothing was put past the guards");
         assert!(title_beside.into_inner() > 0, "nothing of the title's was put in beside the guards");
+        if by_page && VIEWS == 1 {
+            let opened = super::pages::OPENED_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) - opened_by_page;
+            assert!(opened > 0, "no fault opened a page alone");
+        }
         // (The view stays: at its address other tests' memory would be told
         // of these writes.)
     }

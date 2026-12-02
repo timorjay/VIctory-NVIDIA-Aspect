@@ -29,6 +29,9 @@ use crate::watch::PAGE;
 pub(crate) mod bus;
 pub(crate) mod checks;
 mod memo;
+// The ranges a copy took whole, with a memo of more than two
+// (`VICTORY_RANGE_MEMO`, after Stas Darevskiy).
+mod ranges;
 pub(crate) mod rebar;
 
 /// A title buffer's host copy.
@@ -58,10 +61,11 @@ pub(crate) struct Shadow {
     /// under the write lock too, as when it was a mutex.
     copied: RwLock<Vec<u64>>,
     /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// and the asking after which each was ([`Shadow::copy_stale`]); with
+    /// `VICTORY_RANGE_MEMO` more, in a memo ([`ranges`]). A page a range
+    /// holds in part cannot say so in `copied`. Locked inside `copied`'s
+    /// lock.
+    ranged: Mutex<ranges::Ranged>,
     /// Counted up (from 1) before a range of `ranged` is dropped with no
     /// range kept holding it as late ([`checks::ranged_dropped`]), under
     /// `copied`'s exclusive lock, with `VICTORY_REFRESH_STAMPS`: a stamp that
@@ -6332,8 +6336,16 @@ impl Shadow {
         // (Before the journal is read: what is counted later is not in it.)
         let notes = checks::stamps_armed().then(checks::notes);
         let copied = self.copied_look();
-        let ranged = self.ranged(from, to);
+        let (kept, memo) = self.ranged_parts(from, to);
+        let ranged = kept.max(memo);
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
+        // What the memo of ranges taken whole saved (`VICTORY_RANGE_MEMO`):
+        // the look again with the two kept alone, in diagnostics builds only
+        // (it reads the journal a second time).
+        #[cfg(feature = "diagnostics")]
+        if same && memo > kept && !crate::watch::nothing_new(from, to, start / PAGE, &copied, kept) {
+            ranges::look_saved(to - from);
+        }
         if same && let Some(notes) = notes {
             // (What it leaned on, read with `copied` held: `ranged` changes
             // only under its exclusive lock.)
@@ -6458,8 +6470,14 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        let (kept, memo) = self.ranged_parts(from, to);
+        kept.max(memo)
+    }
+
+    /// [`Shadow::ranged`] as the two kept ranges say it, and as the memo says
+    /// it ([`ranges`]; 0 with `VICTORY_RANGE_MEMO` off).
+    fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
+        self.ranged.lock().unwrap_or_else(|e| e.into_inner()).holding(from, to)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -6572,7 +6590,18 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        // (`VICTORY_RANGE_MEMO`: with the memo's; `_kept`, the two kept
+        // alone, for what the memo saved.)
+        let (ranged, _kept) = if crate::watch::light() {
+            let (kept, memo) = self.ranged_parts(from, to);
+            (kept.max(memo), kept)
+        } else {
+            (0, 0)
+        };
+        // Bytes the memo kept from being copied in this refresh: of pages the
+        // two kept alone would have had copied.
+        #[cfg(feature = "diagnostics")]
+        let mut memo_kept = 0usize;
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -6587,6 +6616,13 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
+            #[cfg(feature = "diagnostics")]
+            if ranged > _kept && taken != 0 && write <= taken {
+                let without = (*at).max(_kept);
+                if without == 0 || write > without {
+                    memo_kept += ((page + 1) * PAGE).min(to) - (page * PAGE).max(from);
+                }
+            }
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
@@ -6619,23 +6655,26 @@ impl Shadow {
         let runs = if again_at.is_empty() && take_lean() {
             runs
         } else {
-            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+            let parts = crate::watch::parts_written(&again_at);
+            // (Of guarded memory: what of it lay on pages written, the line of
+            // `VICTORY_GUARD_PAGES`.)
+            #[cfg(feature = "diagnostics")]
+            if self.watched.load(Ordering::Relaxed) == GUARDED {
+                crate::watch::guard_pages_taken(&again_at, &parts, from, to);
+            }
+            by_parts(runs, &again_at, &parts)
         };
         let bytes = self.take_all(runs);
         if crate::watch::light() {
-            // All of the range is in the copy as of this asking.
+            // All of the range is in the copy as of this asking: the last
+            // range kept, the longest if it is, and in the memo
+            // (`VICTORY_RANGE_MEMO`). (A range dropped is counted first: a
+            // stamp asked from now on finds it moved.)
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            let mut next = *ranged;
-            next[0] = (from, to, now);
-            if to - from >= next[1].1 - next[1].0 {
-                next[1] = (from, to, now);
-            }
-            // (Counted first: a stamp asked from now on finds it moved.)
-            if checks::stamps_armed() && checks::ranged_dropped(&ranged, &next) {
-                self.ranged_moved.fetch_add(1, Ordering::SeqCst);
-            }
-            *ranged = next;
+            ranged.took(from, to, now, self.len, checks::stamps_armed(), &self.ranged_moved);
         }
+        #[cfg(feature = "diagnostics")]
+        ranges::kept_saved(memo_kept);
         bytes
     }
 
@@ -8211,6 +8250,9 @@ pub(crate) fn lookup_line(frames: f64) {
         if memo_on() { "on" } else { "off" },
         if ring_on() { "on" } else { "off" },
     );
+    // (The memo of ranges taken whole, `VICTORY_RANGE_MEMO`: a line of its
+    // own.)
+    ranges::line(frames);
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
