@@ -14,7 +14,8 @@
 //! CPU       game 69 % (11.0/16)  system 77 %
 //! submit    preparing 30.1 ms  card wait 4.4 ms
 //! busiest   victory-send                 98 %    (three lines)
-//! VRAM      8.8 / 9.7 GB budget  card 11.9
+//! GPU load  game 87 %  all 90 %  (3d)
+//! VRAM      8.8 / 9.7 GB budget  card 10.6 / 11.9
 //! RAM       26.8 GB (private 27.6)  system 49.2 / 61.6
 //! dropped   0 draws a frame, no pipeline
 //! shared    0.3 GB of the PC's memory
@@ -34,10 +35,13 @@
 //! (`GetProcessTimes`, `GetSystemTimes`), the three threads that used the
 //! most of it since the last look (`crate::threadmeter::look`, as cores'
 //! worth: 100 % is one core), the card's memory (`Host::video_memory`, as
-//! the memory line has it), the process's and the PC's memory, and the
-//! window's size. That thread also paints the box; the presenting thread
-//! only takes the newest painted box when it can without waiting, and
-//! copies it into an upload buffer (some 57 KB once a second). So no
+//! the memory line has it), the process's and the PC's memory, the
+//! window's size, and the card's 3D load and its memory in use by all
+//! processes from Windows' performance counters (`counters.rs`;
+//! `VICTORY_OVERLAY_COUNTERS=0` leaves them out). That thread also paints
+//! the box; the presenting thread only takes the newest painted box when
+//! it can without waiting, and copies it into an upload buffer (some
+//! 57 KB once a second). So no
 //! system call is made on the presenting thread for the overlay but the
 //! time of each present (`Instant::now`, which the frame meter takes too).
 //!
@@ -92,6 +96,7 @@
 //! title's picture before the box is laid on, so they never show it, and
 //! A/B frame comparisons stay fair.
 
+mod counters;
 mod sample;
 
 use std::sync::{Arc, Mutex, OnceLock};

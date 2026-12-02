@@ -7,7 +7,9 @@
 //! processor times and memory, the card's memory as `Host::video_memory`
 //! asks it, the window's size) and one look at the process's threads
 //! (`crate::threadmeter::look`: a snapshot of the system's threads, and a
-//! handle with three queries for each of ours), then the painting of some
+//! handle with three queries for each of ours), unless
+//! `VICTORY_OVERLAY_COUNTERS=0` one collection of Windows' counters of the
+//! card's engines and memory (`counters.rs`), then the painting of some
 //! 57,000 dots.
 
 use std::collections::{HashMap, VecDeque};
@@ -19,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::FILETIME;
 
+use super::counters::{self, Counters};
 use super::{Hand, Painted, Sampled, dots, rows};
 
 /// Frames' times kept for the 1 % low, in ms: the last 10 s.
@@ -67,8 +70,11 @@ fn run(from: &Receiver<Hand>, painted: &Mutex<Option<Painted>>) {
 
 /// What the thread keeps between looks.
 struct Reader {
-    /// The card's name and its own memory's size, read once.
-    card: Option<(String, u64)>,
+    /// The card's name, its own memory's size and its luid, read once.
+    card: Option<(String, u64, (i32, u32))>,
+    /// Windows' counters of the card's load and memory (`None`: off, or
+    /// not to be had).
+    counters: Option<Counters>,
     /// The logical processors of all groups.
     logical: u32,
     /// `VICTORY_RENDER_SCALE` (0.2 to 1, as the loader takes it) and
@@ -89,8 +95,14 @@ impl Reader {
         use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
         // SAFETY: a plain query.
         let logical = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+        let card = card();
+        let counters = card
+            .as_ref()
+            .filter(|_| counters::on())
+            .and_then(|&(_, _, luid)| Counters::new(luid));
         Reader {
-            card: card(),
+            card,
+            counters,
             logical,
             scale: std::env::var("VICTORY_RENDER_SCALE")
                 .ok()
@@ -116,6 +128,7 @@ impl Reader {
     fn read(&mut self, window: isize) -> Sampled {
         let host = crate::host::host();
         let process = process_times();
+        let (gpu, card_used) = self.counters.as_mut().map_or((None, None), Counters::read);
         Sampled {
             up: process.map_or(0, |(created, _)| now().saturating_sub(created) / 10_000_000),
             card: self.card.as_ref().map(|c| c.0.clone()).unwrap_or_default(),
@@ -124,9 +137,9 @@ impl Reader {
             own_upscaler: self.own_upscaler,
             cpu: self.cpu(process.map(|p| p.1)),
             busiest: self.busiest(),
-            gpu: None,
+            gpu,
             video: host.and_then(|h| h.video_memory()),
-            card_memory: (None, self.card.as_ref().map(|c| c.1)),
+            card_memory: (card_used, self.card.as_ref().map(|c| c.1)),
             ram: ram(),
         }
     }
@@ -279,14 +292,16 @@ fn client(window: isize) -> Option<(u32, u32)> {
     ok.then_some(((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32))
 }
 
-/// The host device's card: its name and the size of its own memory.
-fn card() -> Option<(String, u64)> {
+/// The host device's card: its name, the size of its own memory and its
+/// luid (high and low parts).
+fn card() -> Option<(String, u64, (i32, u32))> {
     let adapter = crate::host::host()?.adapter.as_ref()?;
     // SAFETY: a plain query.
     let desc = unsafe { adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1() }.ok()?;
     let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
     let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
-    Some((name, desc.DedicatedVideoMemory as u64))
+    let luid = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+    Some((name, desc.DedicatedVideoMemory as u64, luid))
 }
 
 #[cfg(test)]
