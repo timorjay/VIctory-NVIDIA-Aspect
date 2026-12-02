@@ -50,9 +50,11 @@
 //! There is no box and no outline: only the letters are laid over the
 //! scene, each pixel its ink ([`LOOKS`]: light grey values, lighter grey
 //! labels, a light blue first line, red, green and amber values to look at)
-//! by how much of it the letter covers, so the scene shows everywhere else.
-//! The letters are bold, and their inks light and saturated, to stand on a
-//! dark or busy scene; on a bright one (sky, snow) they are harder to read.
+//! by how much of it the letter covers, over a soft dark shadow a pixel
+//! down and right (at 1080p), so the scene shows everywhere else. The
+//! letters are bold, and their inks light and saturated, to stand on a dark
+//! or busy scene; the shadow keeps them readable on a bright one (sky,
+//! snow) and hardly shows on a dark one (`VICTORY_OVERLAY_SHADOW=0`: none).
 //!
 //! Ported from another fork (GPL-3.0, as this): its frame-rate line
 //! at the top of the picture (`gpu/src/host/menu.rs` `fps_line`,
@@ -414,7 +416,7 @@ const UPLOAD_BYTES: usize = TEXT_BYTES + ATLAS_BYTES;
 
 // The shader reads whole words, and the atlas starts on one; the root
 // constants and the view fit the root signature's 64 words.
-const _: () = assert!(TEXT_BYTES.is_multiple_of(4) && 8 + 4 * INKS + 2 <= 64);
+const _: () = assert!(TEXT_BYTES.is_multiple_of(4) && CONSTANTS + 2 <= 64);
 
 /// The text of `rows` as the shader reads it ([`TEXT_BYTES`]; cells past a
 /// line's end are spaces, lines past [`ROWS`] left out), and the widest
@@ -476,9 +478,14 @@ fn margin(height: u32) -> u32 {
 /// of the text (whose corner is `origin` of the picture) is in the cell of
 /// a character and its ink; the shader gives the ink's colour ([`LOOKS`])
 /// at the opacity of that pixel of the character's picture in the atlas.
-/// The root constants are [`constants`]'.
+/// Under the letters, `shadow` pixels down and right, lies their soft
+/// shadow: the letters' cover over the 3 x 3 pixels around there, averaged,
+/// doubled less a fifth and at most whole, black at [`SHADOW_ALPHA`]. It is
+/// what keeps the light letters readable over a bright sky or snow without
+/// a box or an outline; over a dark picture it hardly shows. `shadow` 0: no
+/// shadow. The root constants are [`constants`]'.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants = 32, b0, visibility = SHADER_VISIBILITY_PIXEL), SRV(t0, visibility = SHADER_VISIBILITY_PIXEL)"
+#define RS "RootConstants(num32BitConstants = 36, b0, visibility = SHADER_VISIBILITY_PIXEL), SRV(t0, visibility = SHADER_VISIBILITY_PIXEL)"
 cbuffer Text : register(b0) {
     uint2 origin;
     uint2 cell;
@@ -487,31 +494,71 @@ cbuffer Text : register(b0) {
     uint atlas;
     uint inks;
     float4 looks[6];
+    uint shadow;
+    float shadow_alpha;
+    uint2 unused;
 };
 ByteAddressBuffer text : register(t0);
 uint byte_at(uint i) {
     return (text.Load(i & ~3u) >> ((i & 3u) * 8u)) & 0xFFu;
 }
+// The cover of the text's pixel `at` and its cell's ink (none outside the text).
+float cover_at(int2 at, out uint ink) {
+    ink = 0u;
+    float cover = 0.0;
+    if (all(at >= 0) && at.x < int(columns * cell.x) && at.y < int(rows * cell.y)) {
+        uint2 c = uint2(at) / cell;
+        uint2 d = uint2(at) - c * cell;
+        uint i = (c.y * columns + c.x) * 2u;
+        uint picture = clamp(byte_at(i), 32u, 126u) - 32u;
+        ink = min(byte_at(i + 1u), inks - 1u);
+        cover = byte_at(atlas + (picture * cell.y + d.y) * cell.x + d.x) / 255.0;
+    }
+    return cover;
+}
 [RootSignature(RS)]
 float4 paint(float4 p : SV_Position) : SV_Target {
-    uint2 at = uint2(p.xy) - origin;
-    uint2 c = min(at / cell, uint2(columns - 1u, rows - 1u));
-    uint2 d = min(at - c * cell, cell - 1u);
-    uint i = (c.y * columns + c.x) * 2u;
-    uint picture = clamp(byte_at(i), 32u, 126u) - 32u;
-    uint ink = min(byte_at(i + 1u), inks - 1u);
-    float cover = byte_at(atlas + (picture * cell.y + d.y) * cell.x + d.x) / 255.0;
+    int2 at = int2(p.xy) - int2(origin);
+    uint ink;
+    float cover = cover_at(at, ink);
     float4 look = looks[ink];
-    return float4(look.rgb, look.a * cover);
+    float a = look.a * cover;
+    float under = 0.0;
+    if (shadow != 0u) {
+        uint other;
+        int2 s = at - int(shadow);
+        [unroll] for (int y = -1; y <= 1; y++) {
+            [unroll] for (int x = -1; x <= 1; x++) {
+                under += cover_at(s + int2(x, y), other);
+            }
+        }
+        under = min(under / 9.0 * 1.6, 1.0) * shadow_alpha;
+    }
+    // The letter over its shadow, the two over the picture by the blending.
+    float alpha = a + under * (1.0 - a);
+    float3 rgb = alpha > 0.0 ? look.rgb * (a / alpha) : float3(0.0, 0.0, 0.0);
+    return float4(rgb, alpha);
 }
 "#;
 
+/// The shadow's opacity where it is whole.
+const SHADOW_ALPHA: f32 = 0.8;
+
+/// Pixels the shadow lies down and right of the letters for letters `cell`
+/// high: one at 1080p (a 22nd of the cell, at least one), none with
+/// `VICTORY_OVERLAY_SHADOW=0`.
+fn shadow(cell: (u32, u32)) -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_OVERLAY_SHADOW").is_none_or(|v| v != "0"));
+    if on { ((cell.1 + 11) / 22).max(1) } else { 0 }
+}
+
 /// The root constants of the text at `origin` of the picture in cells of
 /// `cell` pixels: as `SOURCE`'s `Text` lays them out (the corner, the cell,
-/// the text's columns and lines, where the atlas starts, the inks, then
-/// each ink's look).
-fn constants(origin: (u32, u32), cell: (u32, u32)) -> [u32; 8 + 4 * INKS] {
-    let mut c = [0; 8 + 4 * INKS];
+/// the text's columns and lines, where the atlas starts, the inks, each
+/// ink's look, then the shadow's offset and opacity and two unused words).
+fn constants(origin: (u32, u32), cell: (u32, u32), shadow: u32) -> [u32; CONSTANTS] {
+    let mut c = [0; CONSTANTS];
     c[..8].copy_from_slice(&[
         origin.0,
         origin.1,
@@ -525,8 +572,13 @@ fn constants(origin: (u32, u32), cell: (u32, u32)) -> [u32; 8 + 4 * INKS] {
     for (to, v) in c[8..].iter_mut().zip(LOOKS.iter().flatten()) {
         *to = v.to_bits();
     }
+    c[8 + 4 * INKS] = shadow;
+    c[8 + 4 * INKS + 1] = SHADOW_ALPHA.to_bits();
     c
 }
+
+/// Words of the root constants: [`constants`]'.
+const CONSTANTS: usize = 8 + 4 * INKS + 4;
 
 /// The blending of the draw: the ink's colour by its opacity (how much of
 /// the pixel the letter covers) over the picture by what is left; only
@@ -808,14 +860,20 @@ impl Overlay {
             return false;
         };
         let margin = margin(height);
-        let (w, h) = (layout.columns * layout.cell.0, layout.rows.max(1) * layout.cell.1);
+        // The text, and its shadow's reach down and right of it.
+        let shadow = shadow(layout.cell);
+        let reach = if shadow == 0 { 0 } else { shadow + 1 };
+        let (w, h) = (
+            layout.columns * layout.cell.0 + reach,
+            layout.rows.max(1) * layout.cell.1 + reach,
+        );
         if w == 0 || margin >= width || margin >= height {
             return false;
         }
         let Some(pipeline) = pass.pipeline(host, format) else {
             return false;
         };
-        let constants = constants((margin, margin), layout.cell);
+        let constants = constants((margin, margin), layout.cell, shadow);
         let target = host.rtv(Some(back), None);
         let l = &list.list;
         // SAFETY: an open list (the present's, which records nothing after
@@ -1080,7 +1138,7 @@ mod tests {
 
     /// Only the letters are drawn: an ink is opaque where a letter covers a
     /// pixel whole, partly so at its anti-aliased edge, and leaves the scene
-    /// as it is where no letter is. No box, no outline.
+    /// as it is where no letter or shadow is. No box, no outline.
     #[test]
     fn the_letters_alone_are_laid_over_the_scene() {
         for look in LOOKS {
@@ -1131,10 +1189,14 @@ mod tests {
     /// inks, then each ink's colour and alpha.
     #[test]
     fn the_constants_are_laid_out_as_the_shader_reads_them() {
-        let c = constants((9, 9), (10, 22));
+        let c = constants((9, 9), (10, 22), 1);
         assert_eq!(&c[..8], &[9, 9, 10, 22, COLUMNS, ROWS, TEXT_BYTES as u32, INKS as u32]);
-        let looks: Vec<f32> = c[8..].iter().map(|v| f32::from_bits(*v)).collect();
+        let looks: Vec<f32> = c[8..8 + 4 * INKS].iter().map(|v| f32::from_bits(*v)).collect();
         assert_eq!(looks, LOOKS.concat());
+        assert_eq!(c[8 + 4 * INKS], 1);
+        assert_eq!(f32::from_bits(c[8 + 4 * INKS + 1]), SHADOW_ALPHA);
+        // A cbuffer's float4 array and what follows it: the shadow's words come right after the looks.
+        assert!(SOURCE.contains("float4 looks[6];\n    uint shadow;\n    float shadow_alpha;\n    uint2 unused;"));
         assert!(SOURCE.contains(&format!("num32BitConstants = {}", c.len())));
         assert!(SOURCE.contains(&format!("float4 looks[{INKS}]")));
         // The printable characters, as the atlas has them.

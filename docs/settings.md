@@ -531,12 +531,13 @@ Also in, off by default:
   column, where Windows gives it, else its working set), then the A/B keys.
   Anti-aliased letters of Consolas in bold, drawn by Windows (GDI) once at a size
   that follows the picture's height (19 pixels at 1080p), laid over the scene
-  without a box or outline: light inks, so they read on dark and busy scenes and
-  less well on a bright sky. Read and laid out again once a second on a thread of
-  its own (lowest priority). Captures never show it. `scripts\autotest.ps1` and
-  `ab.ps1` turn it on in every run since 2026-11-30 (`-NoOverlay`: off).
-  `VICTORY_OVERLAY_COUNTERS=0` leaves out its reading of Windows' GPU counters
-  (the 3D load).
+  without a box or outline, in light inks over a soft dark shadow a pixel down and
+  right of them (at 1080p), which keeps them readable over a bright sky or snow and
+  hardly shows over a dark scene (`VICTORY_OVERLAY_SHADOW=0`: no shadow). Read and
+  laid out again once a second on a thread of its own (lowest priority). Captures
+  never show it. `scripts\autotest.ps1` and `ab.ps1` turn it on in every run since
+  2026-11-30 (`-NoOverlay`: off). `VICTORY_OVERLAY_COUNTERS=0` leaves out its
+  reading of Windows' GPU counters (the 3D load).
 - Picture switches to judge by eye (2026-11-30; [CHANGES.md](../CHANGES.md)):
   - `VICTORY_WAITING_AGAIN=1`: a texture whose view is written again, in a
     later frame, into a slot that waits for it gets its host copy then (the
