@@ -67,6 +67,12 @@ mod left;
 
 /// The console's write-combined protection bit.
 pub(crate) const WRITE_COMBINE: u32 = 0x400;
+/// The protection bit of title memory the GPU does not cache: the title's
+/// sync memory (a 64 KiB page it waits on memory values in, 0x42404), which
+/// its CPU reads. Never a write-combined region: joined to the one beside it,
+/// a declared range over both could be left on the card
+/// ([`title_memory_protected`]).
+const GPU_UNCACHED: u32 = 0x4_0000;
 
 /// Title memory asked for write-combined, as start -> end; no two touch
 /// the same byte.
@@ -145,7 +151,7 @@ pub fn title_memory_protected(at: usize, len: usize, protect: u32, reserved: boo
     if ANY_GPU_READ_ONLY.load(Ordering::Relaxed) {
         gpu_read_only_cut(from, to);
     }
-    let wc = protect & WRITE_COMBINE != 0;
+    let wc = protect & WRITE_COMBINE != 0 && protect & GPU_UNCACHED == 0;
     // Most of the title's calls touch no region and ask for none, or commit
     // write-combined memory inside a region that is.
     let was = cover(&REGIONS.read().unwrap_or_else(|e| e.into_inner()), from, to);
@@ -717,6 +723,23 @@ mod tests {
         title_memory_protected(base, 0x1000, 0x2404, false);
         assert_eq!(gpu_read_only_parts(at(0), at(0x8000)), [], "asked for again");
         title_memory_unprotected(base, 0x1000);
+    }
+
+    /// The title's sync page (write-combined, not cached by the GPU) right
+    /// after a write-combined region is not joined to it: a range reaching
+    /// into it is not one region's.
+    #[test]
+    fn memory_the_gpu_does_not_cache_is_no_write_combined_region() {
+        let base = 0x7d00_0000_0000usize;
+        title_memory_protected(base, 0x20_0000, 0x2404, true);
+        title_memory_protected(base + 0x20_0000, 0x1_0000, 0x4_2404, true);
+        let map = REGIONS.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let (from, to) = (base as u64, (base + 0x20_0000) as u64);
+        assert_eq!(cover(&map, from, to), 2, "the write-combined region itself");
+        assert_eq!(cover(&map, to, to + 0x1_0000), 1, "the sync page: no region");
+        assert_eq!(cover(&map, to - 0x1000, to + 0x1000), 3, "a range over both: not left on the card");
+        title_memory_unprotected(base, 0);
+        title_memory_unprotected(base + 0x20_0000, 0);
     }
 
     #[test]
