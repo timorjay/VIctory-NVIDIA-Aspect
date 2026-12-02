@@ -20,6 +20,8 @@
 pub(crate) mod ahead;
 pub(crate) mod card;
 mod behind;
+// The title's textures in use by where their memory starts (VICTORY_STREAM_BOUND).
+pub(crate) mod live;
 mod quick;
 mod residency;
 
@@ -1549,6 +1551,7 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
+    live::remove(resource);
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
@@ -3636,6 +3639,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         return Some(other.clone());
     }
     map.insert(resource as usize, s.clone());
+    // (Under the table's lock, as `forget` takes it out: a release meanwhile
+    // leaves none behind.)
+    live::add(resource as usize, memory as u64);
     Some(s)
 }
 

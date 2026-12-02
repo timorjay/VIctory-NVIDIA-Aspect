@@ -28,11 +28,17 @@ use crate::watch::PAGE;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod bus;
 pub(crate) mod checks;
+// New windows made outside the windows' table's writer's lock
+// (VICTORY_WINDOWS_OUTSIDE_LOCK, after SandBar-developer), and the waits there.
+mod making;
 mod memo;
 // The ranges a copy took whole, with a memo of more than two
 // (`VICTORY_RANGE_MEMO`, after Stas Darevskiy).
 mod ranges;
 pub(crate) mod rebar;
+// Root views' vertex streams bounded at the next texture in use
+// (VICTORY_STREAM_BOUND, after SandBar-developer).
+pub(crate) mod streams;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -8363,7 +8369,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         let mut map = loose_write();
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            // (A window reaches back at most its cell, and with a reach
+            // ([`reach`]) a cell more.)
+            .range((at.saturating_sub(WINDOW + reach().next_multiple_of(WINDOW)), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
@@ -8520,7 +8528,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     // (The window it would be outside buffers, where it names it alone.)
     let named = end
         .filter(|_| memo && named_alone(unsized_ask, any))
-        .map(|end| window_of(address, end, if unsized_ask { WINDOW } else { window() }));
+        .map(|end| if unsized_ask { unsized_window(address, reach()) } else { window_of(address, end, window()) });
     if memo
         && let Some(end) = end
         && let Some(shadow) = remembered(address, end, unsized_ask, named)
@@ -8719,7 +8727,8 @@ const WINDOW: u64 = 4 << 20;
 /// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
-/// window's end, and mesh streams bound that way reach megabytes.
+/// window's end ([`reach`] past the cell), and mesh streams bound that way
+/// reach megabytes.
 /// shortcut: the default stays 4 MiB until a run with the memory line's
 /// window counts has shown what the finer grids give; the same memory
 /// asked for with different ranges then lies in more than one window.
@@ -8779,9 +8788,59 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
     (start, end.next_multiple_of(grid) - start)
 }
 
+/// What an ask without a length can read past the end of its 4 MiB cell, in
+/// bytes: `VICTORY_WINDOW_REACH_KB` (a multiple of 64, 4096 at the most; read
+/// once; unset or 0: nothing, as before). After CristianCiubancan (2 MiB
+/// there by default; off here until measured).
+///
+/// A root view has no length: the console reads from its address as far as
+/// the program goes. The title binds each mesh's vertex block that way, and
+/// the block's streams lie megabytes apart (positions, then normals, texture
+/// coordinates, part numbers). A window that ends with the cell cuts off
+/// every block that begins near the cell's end, and what lies past it reads
+/// zeros: vehicle bodies with panels missing or drawn as slabs across the
+/// body, matte paint, decals missing from part of the body. (Upstream, one
+/// captured frame: 3,613 such views, 4 with a stream that began past its
+/// window; a van's block of 1.1 MB began 128 KiB below the line.)
+/// shortcut: a block longer than the reach that begins nearer than its
+/// length to the line is still cut off (the longest stream offset seen
+/// upstream is 2.4 MB). Every window of such asks is the reach longer: more
+/// of the PC's memory.
+fn reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WINDOW_REACH_KB").ok();
+        let reach = reach_of(asked.as_deref().and_then(|v| v.trim().parse::<u64>().ok()));
+        if reach > 0 {
+            tracing::info!(
+                kib = reach >> 10,
+                "an ask without a length reads past its 4 MiB cell (VICTORY_WINDOW_REACH_KB)"
+            );
+        } else if asked.as_deref().is_some_and(|v| v.trim() != "0") {
+            tracing::warn!(asked = ?asked, "VICTORY_WINDOW_REACH_KB takes a multiple of 64 up to 4096: no reach");
+        }
+        reach
+    })
+}
+
+/// The reach in bytes for a setting in KiB: a multiple of 64 KiB up to
+/// 4 MiB, nothing for anything else.
+fn reach_of(kb: Option<u64>) -> u64 {
+    match kb {
+        Some(kb) if kb.is_multiple_of(64) && kb <= 4096 => kb << 10,
+        _ => 0,
+    }
+}
+
+/// The window (start, bytes) of an ask without a length at `address`: its
+/// 4 MiB cell and `reach` bytes of the next ([`reach`]).
+fn unsized_window(address: u64, reach: u64) -> (u64, u64) {
+    (address & !(WINDOW - 1), WINDOW + reach)
+}
+
 /// Whether the window of an ask without a length begins at the ask instead
 /// of at the 4 MiB line below it. Such an ask (a root view) reads from its
-/// address to the end of its 4 MiB cell; what lies below the lowest
+/// address to the end of its 4 MiB cell (and [`reach`] on); what lies below the lowest
 /// address ever asked for in the cell is memory the host zeroed and nothing
 /// reads (513 of run 65's 782 windows were asked for that way, 2,052 MB;
 /// of all windows' 3,236 MB, 1,988 MB were ever copied). With this on, the
@@ -8815,11 +8874,12 @@ fn tails() -> bool {
 const TAIL_STEP: u64 = 256 << 10;
 
 /// The window (start, bytes) a tail ask at `address` makes: from the ask's
-/// step ([`TAIL_STEP`]) to the end of its 4 MiB cell.
-fn tail_of(address: u64, end: u64) -> (u64, u64) {
+/// step ([`TAIL_STEP`]) to the end of its 4 MiB cell and `reach` bytes on
+/// ([`reach`]).
+fn tail_of(address: u64, end: u64, reach: u64) -> (u64, u64) {
     let (cell, len) = window_of(address, end, WINDOW);
     let start = address & !(TAIL_STEP - 1);
-    (start, cell + len - start)
+    (start, cell + len + reach - start)
 }
 
 /// Of `windows` (start, bytes), the one an ask of `[address, end)` that
@@ -8864,12 +8924,12 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 /// Of `windows` (start, bytes; in order), the longest tail a tail ask at
 /// `address` can take: the first that begins in the ask's cell at or below
-/// the ask's page and ends where the cell ends.
-fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> Option<(u64, u64)> {
+/// the ask's page and ends where the cell ends (and `reach` bytes on).
+fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64, reach: u64) -> Option<(u64, u64)> {
     let (cell, len) = window_of(address, end, WINDOW);
     let step = address & !(TAIL_STEP - 1);
     windows
-        .filter(|&(start, bytes)| start >= cell && start <= step && start + bytes == cell + len)
+        .filter(|&(start, bytes)| start >= cell && start <= step && start + bytes == cell + len + reach)
         .min()
 }
 
@@ -9008,7 +9068,7 @@ pub(crate) fn views_moved() -> u64 {
 /// found at and its key.
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, (u64, u64))) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = if unsized_ask { unsized_window(address, reach()) } else { window_of(address, end, window()) };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| note_window(shadow, address, end, unsized_ask);
     // The window that serves the ask, by what `map` holds: the same choice
@@ -9016,7 +9076,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
     let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
         if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
         } else if any && fine() && !unsized_ask {
             // The windows that begin in the ask's cell at or below the ask
             // (one that begins in a cell below and reaches this far is
@@ -9032,7 +9092,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
     // and the recording threads took turns at it (zys, ZigZagBoi1:
     // 107 ms of waits a recording there; ported by hand).
     {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let map = making::read(&LOOSE);
         let key = pick(&map);
         if let Some(shadow) = map.get(&key) {
             note(shadow);
@@ -9040,7 +9100,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
             return Some(shadow.clone());
         }
     }
-    let mut map = loose_write();
+    if making::outside() {
+        return loose_outside(&pick, &note, seen);
+    }
+    let mut map = loose_write_waited();
     let (start, len) = pick(&map);
     // (What this answers, with what it may insert: no other change comes
     // while the lock is held.)
@@ -9049,6 +9112,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
         note(shadow);
         return Some(shadow.clone());
     }
+    // (Counted for a root view's stream that asked for it: `streams::line`.)
+    #[cfg(feature = "diagnostics")]
+    streams::made(len);
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::inplace::place_for(start, len, true) {
@@ -9058,6 +9124,96 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
         LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
+    let shadow = making::made(true, || made_window(start, len))?;
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+    Some(shadow)
+}
+
+/// [`LOOSE`] taken to be changed by an ask ([`loose`]), its wait counted
+/// ([`making::write`]).
+fn loose_write_waited() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    let map = making::write(&LOOSE);
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// [`loose`] for a window that is not there, with
+/// `VICTORY_WINDOWS_OUTSIDE_LOCK` ([`making::outside`]): made one at a time
+/// ([`making::making`]) but outside [`LOOSE`]'s writer's lock, which is taken
+/// only to put it in, so that asks for windows that are there go on
+/// meanwhile. `pick` and `note` are [`loose`]'s.
+///
+/// The same window as under the writer's lock: only [`loose`] puts windows
+/// in, and with the switch it does so holding [`making::making`] from the
+/// look to the putting in, so the window `pick` chose is still the one to
+/// make (windows let go meanwhile were not the one chosen, which was not
+/// there). A window in place is made under the writer's lock as before:
+/// `in_place_let_go` takes such windows out under it when their memory is
+/// given up. One made meanwhile by an ask that took the writer's lock (the
+/// switch flipped by `VICTORY_AB`) is taken, and the one made here let go.
+#[allow(clippy::type_complexity)]
+fn loose_outside(
+    pick: &dyn Fn(&BTreeMap<(u64, u64), Arc<Shadow>>) -> (u64, u64),
+    note: &dyn Fn(&Shadow),
+    seen: &mut (u64, (u64, u64)),
+) -> Option<Arc<Shadow>> {
+    let _making = making::making();
+    // Made by another ask while this one waited for its turn?
+    let key = {
+        let map = making::read(&LOOSE);
+        let key = pick(&map);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            *seen = (LOOSE_CHANGED.load(Ordering::SeqCst), key);
+            return Some(shadow.clone());
+        }
+        key
+    };
+    let (start, len) = key;
+    // (Counted for a root view's stream that asked for it: `streams::line`.)
+    #[cfg(feature = "diagnostics")]
+    streams::made(len);
+    if crate::inplace::level() >= 1 {
+        let mut map = loose_write_waited();
+        *seen = (LOOSE_CHANGED.load(Ordering::SeqCst), key);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        if let Some(placed) = crate::inplace::place_for(start, len, true) {
+            let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+            note(&shadow);
+            map.insert(key, shadow.clone());
+            LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+            return Some(shadow);
+        }
+    }
+    let shadow = making::made(false, || made_window(start, len))?;
+    let mut map = loose_write_waited();
+    // (What this answers, with what it inserts: no other change comes while
+    // the lock is held.)
+    *seen = (LOOSE_CHANGED.load(Ordering::SeqCst), key);
+    if let Some(there) = map.get(&key) {
+        let there = there.clone();
+        note(&there);
+        drop(map);
+        crate::host::retire(shadow);
+        return Some(there);
+    }
+    note(&shadow);
+    map.insert(key, shadow.clone());
+    LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+    Some(shadow)
+}
+
+/// A new window of title memory `[start, start + len)` outside buffers, not
+/// in place ([`loose`] tries that first): one buffer in the card's memory
+/// filled through the bus, two sides with the card's in card memory the CPU
+/// maps, the card's side alone, or a buffer in the PC's memory with or
+/// without a side on the card. Not yet in [`LOOSE`].
+fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -9066,11 +9222,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     // Two sides, the card's in card memory the CPU maps, if asked for
     // (`VICTORY_REBAR_WINDOWS`, [`rebar`]).
@@ -9080,9 +9232,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
     {
         let shadow = Arc::new(shadow);
         card_joins(&shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // Thin ([`card_thin_windows`]): the card's side alone, and title memory
@@ -9127,9 +9276,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
     if shadow.card.is_some() {
         card_joins(&shadow);
     }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
     Some(shadow)
 }
 
@@ -9204,8 +9350,15 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// With the frame line: the buffer views that got a copy of their own
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
-/// Nothing while there are none.
+/// Nothing while there are none. (Diagnostics builds: first the lines of
+/// root views' streams, [`streams::line`], and of the waits at the windows'
+/// table, [`making::line`].)
 pub(crate) fn exact_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        streams::line(frames);
+        making::line(frames);
+    }
     let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
@@ -9222,8 +9375,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, reach_of,
+        resolve_card_limits, tail_of, unsized_window, window_of,
     };
 
     #[test]
@@ -9320,14 +9473,14 @@ mod window_tests {
     fn tails_run_to_the_cells_end_and_the_longest_is_taken() {
         let cell = 0xd_1200_0000u64;
         let ask = cell + 0x12_3456;
-        assert_eq!(tail_of(ask, ask + 1), (cell + 0x10_0000, WINDOW - 0x10_0000));
+        assert_eq!(tail_of(ask, ask + 1, 0), (cell + 0x10_0000, WINDOW - 0x10_0000));
         // The cell's first page: the whole cell, the window there always was.
-        assert_eq!(tail_of(cell + 0xffff, cell + 0x1_0000), (cell, WINDOW));
+        assert_eq!(tail_of(cell + 0xffff, cell + 0x1_0000, 0), (cell, WINDOW));
         let end = cell + WINDOW;
         let tail = |from: u64| (cell + from, WINDOW - from);
         // Nothing there, or only tails that begin above the ask.
-        assert_eq!(longest_tail([].into_iter(), ask, ask + 1), None);
-        assert_eq!(longest_tail([tail(0x20_0000)].into_iter(), ask, ask + 1), None);
+        assert_eq!(longest_tail([].into_iter(), ask, ask + 1, 0), None);
+        assert_eq!(longest_tail([tail(0x20_0000)].into_iter(), ask, ask + 1, 0), None);
         // The longest of those that hold the ask; windows that do not reach
         // the cell's end (cut on a finer grid for asks with a length) and
         // windows of other cells are not tails.
@@ -9339,12 +9492,53 @@ mod window_tests {
             (cell + 0x10_0000, 0x4_0000),
             tail(0x20_0000),
         ];
-        assert_eq!(longest_tail(there.into_iter(), ask, ask + 1), Some(tail(0x8_0000)));
+        assert_eq!(longest_tail(there.into_iter(), ask, ask + 1, 0), Some(tail(0x8_0000)));
         let (start, bytes) = tail(0x8_0000);
         assert!(start <= ask && start + bytes == end);
         // The whole cell's window is the longest tail of all.
         let with_whole = [(cell, WINDOW), tail(0x8_0000)];
-        assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1), Some((cell, WINDOW)));
+        assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1, 0), Some((cell, WINDOW)));
+    }
+
+    /// With a reach, an ask without a length reads past the end of its
+    /// 4 MiB cell: a mesh's vertex block that begins 128 KiB below the line
+    /// and is 1.1 MB long (a van's, in a frame captured upstream) lies whole
+    /// in its window.
+    #[test]
+    fn an_unsized_ask_reads_past_its_cells_end() {
+        let cell = 0xc_9a80_0000u64;
+        let (ask, block) = (cell + 0x3e_0040, 1_155_028u64);
+        // Without one (the default): the window ends with the cell, 131,008
+        // bytes on.
+        assert_eq!(reach_of(None), 0);
+        let (start, bytes) = unsized_window(ask, 0);
+        assert_eq!((start, bytes), (cell, WINDOW));
+        assert_eq!(start + bytes - ask, 131_008);
+        assert!(start + bytes < ask + block);
+        // With 2 MiB the block is whole, and so is one of the reach's length
+        // that begins on the cell's last byte.
+        let reach = reach_of(Some(2048));
+        assert_eq!(reach, 2 << 20);
+        let (start, bytes) = unsized_window(ask, reach);
+        assert_eq!((start, bytes), (cell, WINDOW + reach));
+        assert!(start + bytes >= ask + block);
+        let last = cell + WINDOW - 1;
+        let (start, bytes) = unsized_window(last, reach);
+        assert!(start == cell && start + bytes >= last + reach);
+        // Every ask of a cell names the same window.
+        assert_eq!(unsized_window(cell, reach), unsized_window(last, reach));
+        // A tail reaches as far, and is the longest tail there.
+        let tail = tail_of(ask, ask + 1, reach);
+        assert_eq!(tail, (cell + 0x3c_0000, 0x4_0000 + reach));
+        assert_eq!(longest_tail([(cell, WINDOW), tail].into_iter(), ask, ask + 1, reach), Some(tail));
+        // The setting: multiples of 64 KiB up to 4 MiB; 0 or anything else,
+        // none.
+        assert_eq!(reach_of(Some(0)), 0);
+        assert_eq!(reach_of(Some(1024)), 1 << 20);
+        assert_eq!(reach_of(Some(4096)), 4 << 20);
+        for bad in [1, 100, 8192] {
+            assert_eq!(reach_of(Some(bad)), 0, "{bad}");
+        }
     }
 
     /// The setting takes powers of two from 64 KiB to 4 MiB; anything else
