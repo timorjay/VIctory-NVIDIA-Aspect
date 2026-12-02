@@ -538,13 +538,19 @@ fn reads_on_cpu(d: &Does, range: (usize, usize)) -> bool {
 /// Steps of a level are done together, every read before every write; a
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
+///
+/// (The tests' form of [`plan_in`], with its switches off.)
+#[cfg(test)]
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
     plan_in(does, stage, by_order, &mut small_fill::Small::default(), behind)
 }
 
-/// [`plan`], where without `by_order` a copy at its place in the way of
-/// what is taken may let small fills ahead of it through ([`small_fill`]:
-/// `small` says how many bytes, and notes what it let through).
+/// [`plan`], with the switches `small` carries ([`small_fill::Small::asked`]):
+/// without `by_order` a copy at its place in the way of what is taken may let
+/// small fills ahead of it through (`VICTORY_SMALL_FILL_ON_CARD`: `small`
+/// says how many bytes, and notes what it let through), and copies at their
+/// place may count as reading their source on the CPU
+/// (`VICTORY_PLACED_READS_TITLE`, [`small_fill::reads_title`]).
 fn plan_in(
     does: &[Does],
     stage: u32,
@@ -637,8 +643,9 @@ fn plan_in(
     // placed-constant snapshot). Refusing falls back to the wait, so this can
     // cost time but never the picture: on by default; `VICTORY_PLACED_WAITS=0`
     // (or `VICTORY_AB`) lets the plan through, as before. With
-    // `VICTORY_SMALL_FILL_ON_CARD` always, and a copy at its place that may
-    // be free at its step counts as reading its source on the CPU
+    // `VICTORY_SMALL_FILL_ON_CARD` always. With it or
+    // `VICTORY_PLACED_READS_TITLE` a copy at its place that may be free at
+    // its step counts as reading its source on the CPU
     // ([`small_fill::reads_title`]).
     let small: &small_fill::Small = small;
     if (placed_waits() || small.on()) && taken.iter().any(|t| *t) {
@@ -821,7 +828,8 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, false, &none)?;
     let (does, steps) = does_of(&written, runs, &none);
     let mut behind = None;
-    let chosen = plan(&does, stage(), true, &mut behind);
+    // (As the switches say: the plan may be kept for the steps, `plan_of`.)
+    let chosen = plan_in(&does, stage(), true, &mut small_fill::Small::asked(), &mut behind);
     if chosen != Err(BEHIND_PLACED) {
         // Not cut: kept for the same submission's steps ([`plan_once`]).
         if plan_once() {

@@ -591,20 +591,74 @@ pub(super) enum Waits {
 /// `forwards` read a copy's bytes instead).
 pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>, forwards: &Forwards) -> bool {
     join_ranges(&mut ranges, []);
+    let title = reads_title();
     runs.iter().enumerate().any(|(n, list)| {
         let deferred = list.deferred();
-        deferred.copies.iter().enumerate().any(|(i, step)| match step {
-            &Step::Copy(_, src, len) => touches(&ranges, src, src + len),
+        let steps = deferred.copies.iter().enumerate().map(|(i, step)| match step {
+            &Step::Copy(_, src, len) => CpuRead::Range(src, src + len),
             // (Not a fill whose slot shows the host copy: `super::direct`.)
-            &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len) && !deferred.direct.kept(i) && !forwards.has(n, i),
+            &Step::Fill(_, src, len, _) if !deferred.direct.kept(i) && !forwards.has(n, i) => CpuRead::Range(src, src + len),
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
-                touches(&ranges, at, at + len)
+                CpuRead::Range(at, at + len)
             }
-            Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
-            _ => false,
-        })
+            Step::Host(_, (from, to)) => CpuRead::Range(*from, *to),
+            Step::Placed(p) => CpuRead::Placed {
+                src: p.src,
+                len: p.len,
+                cpu: p.from.is_some(),
+            },
+            _ => CpuRead::Nothing,
+        });
+        reads(&ranges, steps, title)
+    })
+}
+
+/// Whether every copy at its place counts as reading its source on the CPU
+/// at submission, not only one whose source is taken for its list's upload
+/// memory (`VICTORY_PLACED_READS_TITLE=1`; off by default; with `VICTORY_AB`
+/// naming it, on and off while the title runs): in [`read_by`], and in the
+/// plan of steps on the card's `PLACED_WAITS` (`card_steps::small_fill`,
+/// which `VICTORY_SMALL_FILL_ON_CARD` turns on too).
+///
+/// The hole ([`chains`], counted on the frame line "copies at their place
+/// reading what an earlier copy at its place kept off title memory
+/// writes"): a copy at its place that flights in the air may write is kept
+/// off title memory at submission, and the submission waits only if a step
+/// reads its destination on the CPU. A later copy at its place whose source
+/// is that destination reads it on the card at its place, but if it is free
+/// at its step (no flight writes its own source or destination, or those
+/// that did have landed since the look) `Placed::prepare` also copies it
+/// out of title memory into title memory, without the first copy's bytes,
+/// for the CPU's steps and refreshes behind it. After a wait both copies
+/// would be free and the second would copy the first's bytes. Now such a
+/// copy is a read of the destination on the CPU, wherever it stands and
+/// whatever its kind, so the submission waits for the flights as an exact
+/// one does. What it costs: a wait where the second copy is ahead of the
+/// first, or is not free and nothing reads its destination on the CPU.
+pub(super) fn reads_title() -> bool {
+    crate::asked!("VICTORY_PLACED_READS_TITLE")
+}
+
+/// What a step reads of title memory on the CPU at submission, as
+/// [`read_by`] sees it.
+#[derive(Clone, Copy, Debug)]
+enum CpuRead {
+    /// `[from, to)`.
+    Range(usize, usize),
+    /// A copy at its place's source; `cpu`: taken for its list's upload
+    /// memory.
+    Placed { src: usize, len: usize, cpu: bool },
+    Nothing,
+}
+
+/// Whether one of `steps` reads one of `ranges` (in order, joined) on the
+/// CPU; `title`: [`reads_title`].
+fn reads(ranges: &[(usize, usize)], steps: impl IntoIterator<Item = CpuRead>, title: bool) -> bool {
+    steps.into_iter().any(|step| match step {
+        CpuRead::Range(from, to) => touches(ranges, from, to),
+        CpuRead::Placed { src, len, cpu } => (cpu || title) && touches(ranges, src, src + len),
+        CpuRead::Nothing => false,
     })
 }
 
@@ -830,7 +884,7 @@ static CHAINS: [crate::striped::Striped; 6] = [const { crate::striped::Striped::
 /// step on the CPU or a refresh behind it reads that. The wait for flights
 /// asks only about copies whose source is taken on the CPU for the list
 /// ([`read_by`], and the plan of steps on the card's `PLACED_WAITS`), so
-/// nothing waits for it.
+/// nothing waits for it, unless [`reads_title`].
 #[cfg(any(test, feature = "diagnostics"))]
 fn chains(copies: impl IntoIterator<Item = (usize, usize, usize, bool)>) -> (u64, u64, u64) {
     let mut kept: Vec<(usize, usize)> = Vec::new();
@@ -904,9 +958,10 @@ fn chain_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "copies at their place reading what an earlier copy at its place kept off title memory writes, per frame: with \
-         steps on the card {:.2}, {:.2} of them free (copied out of title memory without the earlier copy's bytes), {:.2} KB; \
-         without {:.2}, {:.2} free, {:.2} KB",
+        "copies at their place reading what an earlier copy at its place kept off title memory writes, per frame \
+         (VICTORY_PLACED_READS_TITLE={}: waited for): with steps on the card {:.2}, {:.2} of them free (copied out of title \
+         memory without the earlier copy's bytes), {:.2} KB; without {:.2}, {:.2} free, {:.2} KB",
+        u8::from(reads_title()),
         c[0],
         c[1],
         c[2] / 1024.0,
@@ -1350,6 +1405,34 @@ mod tests {
         assert_eq!(chains([(38, 0, 4, false), (0, 26, 6, false)]), (0, 0, 0));
         assert_eq!(chains([(100, 0, 8, true), (100, 4, 8, true), (2, 50, 20, true)]), (1, 0, 10));
         assert_eq!(chains([(38, 0, 4, true), (4, 26, 6, false)]), (0, 0, 0));
+    }
+
+    /// [`super::reads_title`] in [`super::read_by`]'s look: the shape the
+    /// random walk of the steps on the card found, without them. A copy at
+    /// its place kept off title memory (38..42 -> 0..4: its destination is
+    /// what the look is asked about), a free copy behind it out of 0..6 into
+    /// 26..32, a fill on the CPU of 26..33. Off, as before: nothing reads
+    /// 0..4 on the CPU, no wait (and the fill reads the second copy made
+    /// without the first's bytes). On: the second copy reads it, the
+    /// submission waits.
+    #[test]
+    fn a_copy_at_its_place_reading_a_kept_one_waits_with_the_switch() {
+        use super::{CpuRead, reads};
+        let kept = [(0, 4)];
+        let steps = [
+            CpuRead::Placed { src: 38, len: 4, cpu: false },
+            CpuRead::Placed { src: 0, len: 6, cpu: false },
+            CpuRead::Range(26, 33),
+            CpuRead::Nothing,
+        ];
+        assert!(!reads(&kept, steps, false));
+        assert!(reads(&kept, steps, true));
+        // Its source taken on the CPU for its list: a read either way.
+        let taken = [CpuRead::Placed { src: 0, len: 6, cpu: true }];
+        assert!(reads(&kept, taken, false) && reads(&kept, taken, true));
+        // A copy out of elsewhere, and a step on the CPU that reads it.
+        assert!(!reads(&kept, [CpuRead::Placed { src: 4, len: 6, cpu: false }], true));
+        assert!(reads(&kept, [CpuRead::Range(3, 9)], false));
     }
 
     /// [`super::pooled`]: parked things come out once nothing holds them, the

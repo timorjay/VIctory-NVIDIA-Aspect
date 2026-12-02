@@ -40,8 +40,9 @@
 //! to read. `VICTORY_PLACED_WAITS` refused only where its source is taken
 //! on the CPU for the list (`cpu`). With this switch on, any copy at its
 //! place counts as reading its source on the CPU, and that check runs
-//! whatever `VICTORY_PLACED_WAITS` says. (With the switch off, and without
-//! steps on the card, as before: `place::read_by` has the same narrowing.)
+//! whatever `VICTORY_PLACED_WAITS` says. Without it,
+//! `VICTORY_PLACED_READS_TITLE` does the same in that check and in
+//! `place::read_by`, the look without steps on the card (`place::reads_title`).
 //!
 //! Why the bytes the card reads are the ones the CPU would have read after
 //! the wait. After the wait the CPU does the steps in order: the fill, ahead
@@ -102,11 +103,15 @@ const CPU_READ: &str = "a step left on the CPU, or another copy at its place, re
 const ELSEWHERE: &str = "a refresh of another host copy reads what a copy at its place writes, a small fill done on the card ahead of it";
 
 /// For one plan ([`super::plan_in`]): the most bytes of a fill let through
-/// (`None`: the switch is off), and what was let through, by place among
-/// the plan's steps.
+/// (`None`: the switch is off), whether copies at their place read title
+/// memory ([`reads_title`]), and what was let through, by place among the
+/// plan's steps.
 #[derive(Default)]
 pub(super) struct Small {
     most: Option<usize>,
+    /// With this switch or `VICTORY_PLACED_READS_TITLE`
+    /// (`place::reads_title`).
+    title: bool,
     /// The fills in the way of a copy let through (a fill may be named for
     /// two copies).
     fills: Vec<usize>,
@@ -115,10 +120,12 @@ pub(super) struct Small {
 }
 
 impl Small {
-    /// As the switch says now.
+    /// As the switches say now.
     pub(super) fn asked() -> Small {
+        let on = on();
         Small {
-            most: on().then(most),
+            most: on.then(most),
+            title: on || super::super::place::reads_title(),
             ..Small::default()
         }
     }
@@ -136,15 +143,15 @@ impl Small {
 }
 
 /// Whether `d`, left on the CPU, may read title memory in `range` at
-/// submission: as [`reads_on_cpu`] says, and with the switch on also a copy
-/// at its place whatever it says of its source. Such a copy that is free at
-/// its step (no flight in the air writes its source or destination then,
-/// which a landing after the plan can make so) copies its source out of
-/// title memory into title memory (`Placed::prepare`), and what it puts
-/// there is read on the CPU by the steps behind it: a chain through it is a
-/// read of `range` on the CPU.
+/// submission: as [`reads_on_cpu`] says, and with this switch or
+/// `VICTORY_PLACED_READS_TITLE` on also a copy at its place whatever it says
+/// of its source. Such a copy that is free at its step (no flight in the air
+/// writes its source or destination then, which a landing after the plan
+/// can make so) copies its source out of title memory into title memory
+/// (`Placed::prepare`), and what it puts there is read on the CPU by the
+/// steps behind it: a chain through it is a read of `range` on the CPU.
 pub(super) fn reads_title(small: &Small, d: &Does, range: (usize, usize)) -> bool {
-    reads_on_cpu(d, range) || small.on() && matches!(*d, Does::Placed { src, len, .. } if src < range.1 && range.0 < src + len)
+    reads_on_cpu(d, range) || small.title && matches!(*d, Does::Placed { src, len, .. } if src < range.1 && range.0 < src + len)
 }
 
 /// After the plan, for the copies let through: whether a refresh in the
@@ -282,9 +289,20 @@ mod tests {
         Does::Placed { dst, src, len, cpu: false, asked: false, readers }
     }
 
+    /// This switch on at `most` bytes (copies at their place read title
+    /// memory with it, as [`Small::asked`] has it).
     fn with(most: usize) -> Small {
         Small {
             most: Some(most),
+            title: true,
+            ..Small::default()
+        }
+    }
+
+    /// `VICTORY_PLACED_READS_TITLE` alone.
+    fn titled() -> Small {
+        Small {
+            title: true,
             ..Small::default()
         }
     }
@@ -343,6 +361,29 @@ mod tests {
         // Reading elsewhere, nothing in the way.
         does[1] = placed(26, 4, 6, false);
         assert_eq!(planned(&does, 6), (Ok(vec![(3, 0)]), vec![]));
+    }
+
+    /// The same shape with `VICTORY_PLACED_READS_TITLE` alone: the plan
+    /// refuses (the submission waits), with copies at their place in the
+    /// lists' order or not; off, planned as before.
+    #[test]
+    fn a_free_copy_reading_a_kept_one_waits_with_placed_reads_title() {
+        let does = [
+            placed(0, 38, 4, true),
+            placed(26, 0, 6, false),
+            fill(26, 7, false),
+            fill(12, 6, true),
+        ];
+        for by_order in [false, true] {
+            assert_eq!(plan_in(&does, 2, by_order, &mut titled(), &mut None), Err(super::super::PLACED_WAITS));
+            assert_eq!(plan_in(&does, 2, by_order, &mut Small::default(), &mut None), Ok(vec![(3, 0)]));
+        }
+        // Nothing let through, and nothing to let through: it is not this
+        // file's switch.
+        let mut small = titled();
+        let copy = placed(2000, 3000, 64, true);
+        assert_eq!(plan_in(&[fill(2032, 64, true), copy], 2, false, &mut small, &mut None), Err(BEHIND_PLACED));
+        assert!(small.placed.is_empty());
     }
 
     /// A copy let through: another copy at its place that reads what it
