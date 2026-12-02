@@ -1668,11 +1668,12 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        let same = self.pipeline == pipeline as usize;
         self.pipeline = pipeline as usize;
         // A mask in force: ended here with `VICTORY_SAMPLE_MASK_RESET`, else
         // carried over to this pipeline's draws as before ([`mask_reset`]).
         if self.pixel_mask.is_some() {
-            mask_reset::pipeline_over_mask(self.mask_drawn.get());
+            mask_reset::pipeline_over_mask(self.mask_drawn.get(), same);
             if mask_reset::on() {
                 self.pixel_mask = None;
             } else {
@@ -1732,7 +1733,13 @@ impl State {
                 }
                 Some((masked, true))
             }
-            None => Some((p, false)),
+            None => {
+                // (Drawn whole although under a mask: no pixel shader to
+                // discard with, or its masked twin not made yet.)
+                #[cfg(feature = "diagnostics")]
+                mask_reset::unmasked(crate::pipeline::has_pixel_shader(self.pipeline as This));
+                Some((p, false))
+            }
         }
     }
 

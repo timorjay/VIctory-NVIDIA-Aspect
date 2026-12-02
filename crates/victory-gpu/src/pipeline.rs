@@ -778,6 +778,14 @@ pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) 
     make::masked_for(masked, bound)
 }
 
+/// Whether the title's pipeline `this` has a pixel shader (diagnostics: a draw
+/// under a sample mask without one draws, and writes depth, for every pixel;
+/// `crate::draw` `mask_reset`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn has_pixel_shader(this: This) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| s.stage == "pixel")
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
