@@ -120,7 +120,7 @@ pub(super) fn drawable(c: u8) -> bool {
 
 /// The bytes of a black and a white pixel of a swap chain's format (the
 /// formats `super::swap_format` gives), which the numbers panel copies its
-/// box in (the overlay draws its box blended, and has no use for them).
+/// box in (the overlay draws its letters blended, and has no use for them).
 #[cfg(any(test, feature = "diagnostics"))]
 pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
     Some(match format {

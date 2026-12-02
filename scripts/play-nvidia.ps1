@@ -10,9 +10,9 @@
 #                  (VICTORY_RT_NATIVE=1), its ray-tracing passes kept (as -RayTracing) and rays walking the structures
 #                  (VICTORY_BVH_MISS=0). -More overrides any of them. Opt-in, not measured on this PC yet.
 # -Overlay         the run's numbers at the top left of the picture (VICTORY_OVERLAY=1; victory-gpu host/overlay.rs):
-#                  card and sizes, fps and 1 % low, ms a frame, draws and host pipelines still being made, CPU,
-#                  busiest threads, GPU load, video memory and RAM, in two columns on a translucent box. Saved
-#                  frames (-Captures) never show it.
+#                  card and sizes, fps and 1 % low, ms a frame, draws and those dropped, host pipelines still being
+#                  made, CPU, GPU load, video memory and RAM, in two columns of anti-aliased letters (Consolas,
+#                  drawn by Windows) laid over the scene without a box. Saved frames (-Captures) never show it.
 # -Resolution      the height the game renders at before the title's own upscaler: 2160, 1440, 1080, 720, 540 or 480.
 #                  Series S outputs 1080p (so up to 1080 there), Series X 2160p. Default: 1080 on both (on Series S
 #                  the full output, drawn 1079 lines high: see below; on Series X half the output). The play-S-*.ps1
