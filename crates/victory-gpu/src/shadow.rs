@@ -28,6 +28,9 @@ use crate::watch::PAGE;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod bus;
 pub(crate) mod checks;
+// New windows made outside the windows' table's writer's lock
+// (VICTORY_WINDOWS_OUTSIDE_LOCK, after SandBar-developer), and the waits there.
+mod making;
 mod memo;
 // The ranges a copy took whole, with a memo of more than two
 // (`VICTORY_RANGE_MEMO`, after Stas Darevskiy).
@@ -9089,7 +9092,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
     // and the recording threads took turns at it (zys, ZigZagBoi1:
     // 107 ms of waits a recording there; ported by hand).
     {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let map = making::read(&LOOSE);
         let key = pick(&map);
         if let Some(shadow) = map.get(&key) {
             note(shadow);
@@ -9097,7 +9100,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
             return Some(shadow.clone());
         }
     }
-    let mut map = loose_write();
+    if making::outside() {
+        return loose_outside(&pick, &note, seen);
+    }
+    let mut map = loose_write_waited();
     let (start, len) = pick(&map);
     // (What this answers, with what it may insert: no other change comes
     // while the lock is held.)
@@ -9118,6 +9124,96 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
         LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
+    let shadow = making::made(true, || made_window(start, len))?;
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+    Some(shadow)
+}
+
+/// [`LOOSE`] taken to be changed by an ask ([`loose`]), its wait counted
+/// ([`making::write`]).
+fn loose_write_waited() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    let map = making::write(&LOOSE);
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// [`loose`] for a window that is not there, with
+/// `VICTORY_WINDOWS_OUTSIDE_LOCK` ([`making::outside`]): made one at a time
+/// ([`making::making`]) but outside [`LOOSE`]'s writer's lock, which is taken
+/// only to put it in, so that asks for windows that are there go on
+/// meanwhile. `pick` and `note` are [`loose`]'s.
+///
+/// The same window as under the writer's lock: only [`loose`] puts windows
+/// in, and with the switch it does so holding [`making::making`] from the
+/// look to the putting in, so the window `pick` chose is still the one to
+/// make (windows let go meanwhile were not the one chosen, which was not
+/// there). A window in place is made under the writer's lock as before:
+/// `in_place_let_go` takes such windows out under it when their memory is
+/// given up. One made meanwhile by an ask that took the writer's lock (the
+/// switch flipped by `VICTORY_AB`) is taken, and the one made here let go.
+#[allow(clippy::type_complexity)]
+fn loose_outside(
+    pick: &dyn Fn(&BTreeMap<(u64, u64), Arc<Shadow>>) -> (u64, u64),
+    note: &dyn Fn(&Shadow),
+    seen: &mut (u64, (u64, u64)),
+) -> Option<Arc<Shadow>> {
+    let _making = making::making();
+    // Made by another ask while this one waited for its turn?
+    let key = {
+        let map = making::read(&LOOSE);
+        let key = pick(&map);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            *seen = (LOOSE_CHANGED.load(Ordering::SeqCst), key);
+            return Some(shadow.clone());
+        }
+        key
+    };
+    let (start, len) = key;
+    // (Counted for a root view's stream that asked for it: `streams::line`.)
+    #[cfg(feature = "diagnostics")]
+    streams::made(len);
+    if crate::inplace::level() >= 1 {
+        let mut map = loose_write_waited();
+        *seen = (LOOSE_CHANGED.load(Ordering::SeqCst), key);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        if let Some(placed) = crate::inplace::place_for(start, len, true) {
+            let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+            note(&shadow);
+            map.insert(key, shadow.clone());
+            LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+            return Some(shadow);
+        }
+    }
+    let shadow = making::made(false, || made_window(start, len))?;
+    let mut map = loose_write_waited();
+    // (What this answers, with what it inserts: no other change comes while
+    // the lock is held.)
+    *seen = (LOOSE_CHANGED.load(Ordering::SeqCst), key);
+    if let Some(there) = map.get(&key) {
+        let there = there.clone();
+        note(&there);
+        drop(map);
+        crate::host::retire(shadow);
+        return Some(there);
+    }
+    note(&shadow);
+    map.insert(key, shadow.clone());
+    LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
+    Some(shadow)
+}
+
+/// A new window of title memory `[start, start + len)` outside buffers, not
+/// in place ([`loose`] tries that first): one buffer in the card's memory
+/// filled through the bus, two sides with the card's in card memory the CPU
+/// maps, the card's side alone, or a buffer in the PC's memory with or
+/// without a side on the card. Not yet in [`LOOSE`].
+fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -9126,11 +9222,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     // Two sides, the card's in card memory the CPU maps, if asked for
     // (`VICTORY_REBAR_WINDOWS`, [`rebar`]).
@@ -9140,9 +9232,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
     {
         let shadow = Arc::new(shadow);
         card_joins(&shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // Thin ([`card_thin_windows`]): the card's side alone, and title memory
@@ -9187,9 +9276,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
     if shadow.card.is_some() {
         card_joins(&shadow);
     }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    LOOSE_MOVED.fetch_add(1, Ordering::SeqCst);
     Some(shadow)
 }
 
@@ -9264,11 +9350,15 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// With the frame line: the buffer views that got a copy of their own
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
-/// Nothing while there are none. (Diagnostics builds: first the line of
-/// root views' streams, [`streams::line`].)
+/// Nothing while there are none. (Diagnostics builds: first the lines of
+/// root views' streams, [`streams::line`], and of the waits at the windows'
+/// table, [`making::line`].)
 pub(crate) fn exact_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
-    streams::line(frames);
+    {
+        streams::line(frames);
+        making::line(frames);
+    }
     let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
