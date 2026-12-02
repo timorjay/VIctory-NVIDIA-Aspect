@@ -1,21 +1,19 @@
-//! The card's 3D engine load and its memory in use by all processes, as
-//! Windows' performance counters have them (the "GPU Engine" and "GPU
-//! Adapter Memory" sets, which Task Manager shows), for the overlay's
-//! "GPU load" line and the card's use on its "VRAM" line.
+//! The card's 3D engine load, as Windows' performance counters have it (the
+//! "GPU Engine" set, which Task Manager shows), for the overlay's "GPU
+//! load" line.
 //!
 //! Read on the overlay's thread only (`sample.rs`), once each time a
 //! present hands it new numbers: at most once a second, never on the
 //! presenting thread. A collection walks every process's engines on the
 //! PC, which can take some milliseconds of that low-priority thread;
-//! `VICTORY_OVERLAY_COUNTERS=0` (read once) leaves both out. Without the
+//! `VICTORY_OVERLAY_COUNTERS=0` (read once) leaves it out. Without the
 //! counters (an older Windows, a driver without them, a query refused) the
-//! lines are left out, or the card's size shown alone.
+//! line is left out.
 //!
-//! Instances are named `pid_<process>_luid_0x<high>_0x<low>_phys_<n>_eng_<n>_engtype_<type>`
-//! (engines) and `luid_0x<high>_0x<low>_phys_<n>` (memory). This process's
-//! load is the sum over its 3D engines of the card (at most 100 %); all
-//! processes' is the busiest 3D engine of the card, summed over the
-//! processes on it, as Task Manager shows an engine.
+//! Instances are named `pid_<process>_luid_0x<high>_0x<low>_phys_<n>_eng_<n>_engtype_<type>`.
+//! This process's load is the sum over its 3D engines of the card (at most
+//! 100 %); all processes' is the busiest 3D engine of the card, summed over
+//! the processes on it, as Task Manager shows an engine.
 
 use windows_sys::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER,
@@ -29,12 +27,11 @@ pub(super) fn on() -> bool {
     std::env::var_os("VICTORY_OVERLAY_COUNTERS").is_none_or(|v| v != "0")
 }
 
-/// A query of the two counter sets, made on the overlay's thread and used
+/// A query of the engines' counters, made on the overlay's thread and used
 /// there only.
 pub(super) struct Counters {
     query: PDH_HQUERY,
     engines: PDH_HCOUNTER,
-    memory: PDH_HCOUNTER,
     /// `pid_<this process>_`.
     pid: String,
     /// `luid_0x<high>_0x<low>` of the host device's card, small letters.
@@ -59,9 +56,7 @@ impl Counters {
             let status = unsafe { PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut counter) };
             (status == 0).then_some(counter)
         };
-        let engines = add("\\GPU Engine(*)\\Utilization Percentage");
-        let memory = add("\\GPU Adapter Memory(*)\\Dedicated Usage");
-        let (Some(engines), Some(memory)) = (engines, memory) else {
+        let Some(engines) = add("\\GPU Engine(*)\\Utilization Percentage") else {
             // SAFETY: our open query, closed once.
             unsafe { PdhCloseQuery(query) };
             return None;
@@ -71,23 +66,19 @@ impl Counters {
         Some(Counters {
             query,
             engines,
-            memory,
             pid: format!("pid_{}_", std::process::id()),
             luid: format!("luid_0x{:08x}_0x{low:08x}", high as u32),
         })
     }
 
     /// Collects the counters: this process's and all processes' 3D load of
-    /// the card (0 to 1), and the card's own memory in use by all
-    /// processes, in bytes.
-    pub(super) fn read(&mut self) -> (Option<(f64, f64)>, Option<u64>) {
+    /// the card (0 to 1).
+    pub(super) fn read(&mut self) -> Option<(f64, f64)> {
         // SAFETY: our open query.
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
-            return (None, None);
+            return None;
         }
-        let engines = items(self.engines);
-        let memory = items(self.memory);
-        (loads(&engines, &self.pid, &self.luid), used(&memory, &self.luid))
+        loads(&items(self.engines), &self.pid, &self.luid)
     }
 }
 
@@ -169,17 +160,6 @@ fn loads(engines: &[(String, f64)], pid: &str, luid: &str) -> Option<(f64, f64)>
     Some(((ours / 100.0).clamp(0.0, 1.0), (busiest / 100.0).clamp(0.0, 1.0)))
 }
 
-/// The card of `luid`'s own memory in use by all processes, in bytes, from
-/// the adapters' memory instances.
-fn used(memory: &[(String, f64)], luid: &str) -> Option<u64> {
-    let mine: Vec<f64> = memory
-        .iter()
-        .filter(|(name, value)| name.starts_with(luid) && value.is_finite())
-        .map(|&(_, value)| value.max(0.0))
-        .collect();
-    (!mine.is_empty()).then_some(mine.iter().sum::<f64>() as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,16 +191,6 @@ mod tests {
             ("pid_7_luid_0x00000000_0x0000D1F2_phys_0_eng_0_engtype_3D", 40.0),
         ]);
         assert_eq!(loads(&busy, "pid_42_", LUID), Some((0.8, 1.0)));
-    }
-
-    #[test]
-    fn the_card_memory_is_its_own_instances() {
-        let memory = named(&[
-            ("luid_0x00000000_0x0000D1F2_phys_0", 10.5 * f64::from(1u32 << 30)),
-            ("luid_0x00000000_0x0000AAAA_phys_0", 1e9),
-        ]);
-        assert_eq!(used(&memory, LUID), Some(10 * (1 << 30) + (1 << 29)));
-        assert_eq!(used(&memory, "luid_0x00000000_0x00000001"), None);
     }
 
     /// The luid as the instances spell it, from the adapter's parts.

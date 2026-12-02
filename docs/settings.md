@@ -513,25 +513,31 @@ Also in, off by default:
 - `VICTORY_AB=keys,<switch>[,<switch>[,<switch>]]` (diagnostics builds): for
   picture checks in a played session, F5, F6 and F7 flip the first, second and
   third switch (any `VICTORY_AB` can switch), with the title's window in front.
-  All start off. With `VICTORY_OVERLAY=1` the box's last line says which are
+  All start off. With `VICTORY_OVERLAY=1` the overlay's last line says which are
   on (`PIPES 0  AB F5:1 F6:0`); the log names each flip (`A/B key F5: ... on`)
   and gives each state's frame times as an A/B phase.
 - `VICTORY_CAPTURE_TRIGGER=<file>` (diagnostics builds): the next frame is
   captured when that file appears, as with F9; `VICTORY_CAPTURE_POWERS_UNTIL=<n>`
   leaves out the powers of two above frame n. `scripts\autotest.ps1` uses both.
-- `VICTORY_OVERLAY=1` (`play-nvidia.ps1 -Overlay`): a box at the top left of the
-  picture, dark at 60 % opacity, a line each with a dim label and its value:
+- `VICTORY_OVERLAY=1` (`play-nvidia.ps1 -Overlay`): the run's numbers at the top
+  left of the picture, a line each with a dim label and its value: VINA with the
   build and time since the start, card, output and window sizes, render scale and
   upscaler asked for, fps (red below 30) and 1 % low, ms a frame and the longest,
-  draws and host pipelines being made, CPU use (the process's and the system's),
-  the submitting thread's preparing and waiting times, the three busiest threads,
-  the card's 3D load, video memory in use of the budget and the card's own use,
-  the process's and the PC's memory, then dropped draws, shared memory and the
-  A/B keys. Read and painted again once a second on a thread of its own (lowest
-  priority). Captures never show it. `scripts\autotest.ps1` and `ab.ps1` turn it
-  on in every run since 2026-11-30 (`-NoOverlay`: off).
-  `VICTORY_OVERLAY_COUNTERS=0` leaves out its reading of Windows' GPU counters
-  (the 3D load and the card's own memory use).
+  draws and host pipelines being made, draws dropped without a host pipeline (red
+  while any are), CPU use (the process's and the system's), the submitting
+  thread's preparing and waiting times, the card's 3D load, video memory in use of
+  the budget (`VRAM 5.2 / 11.5 GB`), the process's memory of the PC's
+  (`RAM 26.4 / 61.6 GB`: its private working set, as Task Manager's "Memory"
+  column, where Windows gives it, else its working set), then the A/B keys.
+  Anti-aliased letters of Consolas in bold, drawn by Windows (GDI) once at a size
+  that follows the picture's height (19 pixels at 1080p), laid over the scene
+  without a box or outline, in light inks over a soft dark shadow a pixel down and
+  right of them (at 1080p), which keeps them readable over a bright sky or snow and
+  hardly shows over a dark scene (`VICTORY_OVERLAY_SHADOW=0`: no shadow). Read and
+  laid out again once a second on a thread of its own (lowest priority). Captures
+  never show it. `scripts\autotest.ps1` and `ab.ps1` turn it on in every run since
+  2026-11-30 (`-NoOverlay`: off). `VICTORY_OVERLAY_COUNTERS=0` leaves out its
+  reading of Windows' GPU counters (the 3D load).
 - Picture switches to judge by eye (2026-11-30; [CHANGES.md](../CHANGES.md)):
   - `VICTORY_WAITING_AGAIN=1`: a texture whose view is written again, in a
     later frame, into a slot that waits for it gets its host copy then (the

@@ -11,9 +11,8 @@
 //! the title's image with masks such as 0xff or 0x1f00.
 //! `VICTORY_THREAD_METER=0` leaves it out.
 //!
-//! The look itself ([`look`]) is in every build: the overlay
-//! (`VICTORY_OVERLAY`, `host/overlay.rs`) shows the three busiest threads
-//! from looks of its own, once a second on a thread of its own.
+//! The look itself ([`look`]) is a function of its own, apart from the
+//! line, for other callers to take looks at their own rate.
 
 use std::collections::HashMap;
 #[cfg(feature = "diagnostics")]

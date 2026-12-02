@@ -1,18 +1,19 @@
 //! The overlay's own thread ("victory-overlay", at the lowest priority):
-//! what the box shows beside the frame meter's numbers, read each time a
-//! present hands it new numbers (once a second), and the box painted from
-//! them (see `overlay.rs`). Nothing here runs on the presenting thread.
+//! what the text shows beside the frame meter's numbers, read each time a
+//! present hands it new numbers (once a second), and the text laid out
+//! from them (see `overlay.rs`), with the atlas of its letters
+//! (`glyphs.rs`), made at the first hand and again only when the letters'
+//! size changes with the picture's height. Nothing here runs on the
+//! presenting thread.
 //!
 //! Each hand costs a few cheap system calls (the process's and the system's
 //! processor times and memory, the card's memory as `Host::video_memory`
-//! asks it, the window's size) and one look at the process's threads
-//! (`crate::threadmeter::look`: a snapshot of the system's threads, and a
-//! handle with three queries for each of ours), unless
-//! `VICTORY_OVERLAY_COUNTERS=0` one collection of Windows' counters of the
-//! card's engines and memory (`counters.rs`), then the painting of some
-//! 57,000 dots.
+//! asks it, the window's size), unless `VICTORY_OVERLAY_COUNTERS=0` one
+//! collection of Windows' counters of the card's engines (`counters.rs`),
+//! then the laying out of some 800 cells; a new atlas costs GDI drawing 95
+//! characters once.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -22,13 +23,15 @@ use windows::core::Interface;
 use windows_sys::Win32::Foundation::FILETIME;
 
 use super::counters::{self, Counters};
-use super::{Hand, Painted, Sampled, dots, rows};
+use super::glyphs::{self, Atlas};
+use super::{Hand, Painted, Sampled, rows};
 
 /// Frames' times kept for the 1 % low, in ms: the last 10 s.
 const RECENT_MS: f64 = 10_000.0;
 
-/// Starts the overlay's thread, which paints a box into `painted` for each
-/// hand it is sent; `None` if it could not be made (then there is no box).
+/// Starts the overlay's thread, which lays out a text into `painted` for
+/// each hand it is sent; `None` if it could not be made (then there is no
+/// text).
 pub(super) fn start(painted: Arc<Mutex<Option<Painted>>>) -> Option<Sender<Hand>> {
     let (to, from) = std::sync::mpsc::channel();
     match std::thread::Builder::new()
@@ -37,18 +40,19 @@ pub(super) fn start(painted: Arc<Mutex<Option<Painted>>>) -> Option<Sender<Hand>
     {
         Ok(_) => Some(to),
         Err(e) => {
-            tracing::warn!(error = %e, "the overlay (VICTORY_OVERLAY) has no thread of its own: no box");
+            tracing::warn!(error = %e, "the overlay (VICTORY_OVERLAY) has no thread of its own: no text");
             None
         }
     }
 }
 
-/// The thread: a box for each hand, until the presenter goes.
+/// The thread: a text for each hand, until the presenter goes.
 fn run(from: &Receiver<Hand>, painted: &Mutex<Option<Painted>>) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
     // SAFETY: our own thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
     let mut reader = Reader::new();
+    let mut atlas: Option<Arc<Atlas>> = None;
     while let Ok(mut hand) = from.recv() {
         // Behind (the thread did not run for a while): the newest numbers,
         // with every present's time.
@@ -60,20 +64,25 @@ fn run(from: &Receiver<Hand>, painted: &Mutex<Option<Painted>>) {
         let frames = reader.frames(&hand.times);
         let sampled = reader.read(hand.window);
         let rows = rows(&hand.numbers, hand.output, frames, &sampled);
-        let fresh = Painted {
-            dots: dots(&rows),
-            rows: rows.len() as u32,
+        // The letters at the size of the picture's height, made anew only
+        // when that size changes.
+        let em = glyphs::em(hand.output.1);
+        let letters = match atlas.take() {
+            Some(made) if made.em == em => made,
+            _ => Arc::new(Atlas::new(em)),
         };
+        let fresh = Painted::new(&rows, &letters);
+        atlas = Some(letters);
         *painted.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
     }
 }
 
 /// What the thread keeps between looks.
 struct Reader {
-    /// The card's name, its own memory's size and its luid, read once.
-    card: Option<(String, u64, (i32, u32))>,
-    /// Windows' counters of the card's load and memory (`None`: off, or
-    /// not to be had).
+    /// The card's name and its luid, read once.
+    card: Option<(String, (i32, u32))>,
+    /// Windows' counters of the card's load (`None`: off, or not to be
+    /// had).
     counters: Option<Counters>,
     /// The logical processors of all groups.
     logical: u32,
@@ -84,8 +93,6 @@ struct Reader {
     /// At the last look: the process's processor time, the system's idle
     /// time and its idle and busy time (100 ns units), and when.
     cpu: Option<([u64; 3], Instant)>,
-    /// At the last look: each thread's cycles, and the time stamp counter.
-    threads: Option<(HashMap<u32, u64>, u64)>,
     /// The frames' times of the last [`RECENT_MS`], ms.
     recent: VecDeque<f32>,
 }
@@ -99,7 +106,7 @@ impl Reader {
         let counters = card
             .as_ref()
             .filter(|_| counters::on())
-            .and_then(|&(_, _, luid)| Counters::new(luid));
+            .and_then(|&(_, luid)| Counters::new(luid));
         Reader {
             card,
             counters,
@@ -110,7 +117,6 @@ impl Reader {
                 .filter(|v| (0.2..=1.0).contains(v)),
             own_upscaler: std::env::var_os("VICTORY_OWN_UPSCALER").is_some_and(|v| v != "0"),
             cpu: None,
-            threads: None,
             recent: VecDeque::new(),
         }
     }
@@ -128,7 +134,7 @@ impl Reader {
     fn read(&mut self, window: isize) -> Sampled {
         let host = crate::host::host();
         let process = process_times();
-        let (gpu, card_used) = self.counters.as_mut().map_or((None, None), Counters::read);
+        let gpu = self.counters.as_mut().and_then(Counters::read);
         Sampled {
             up: process.map_or(0, |(created, _)| now().saturating_sub(created) / 10_000_000),
             card: self.card.as_ref().map(|c| c.0.clone()).unwrap_or_default(),
@@ -136,10 +142,8 @@ impl Reader {
             scale: self.scale,
             own_upscaler: self.own_upscaler,
             cpu: self.cpu(process.map(|p| p.1)),
-            busiest: self.busiest(),
             gpu,
             video: host.and_then(|h| h.video_memory()),
-            card_memory: (card_used, self.card.as_ref().map(|c| c.1)),
             ram: ram(),
         }
     }
@@ -160,35 +164,6 @@ impl Reader {
         let ours = now[0].saturating_sub(then[0]) as f64 / wall;
         let busy = 1.0 - now[1].saturating_sub(then[1]) as f64 / all as f64;
         Some((ours, self.logical, busy))
-    }
-
-    /// The three threads that used the most processor time since the last
-    /// look, by name or start, with their cores' worth (as the thread
-    /// meter's line counts it: cycles over the time stamp counter's ticks).
-    fn busiest(&mut self) -> Vec<(String, f64)> {
-        let Some((now, about)) = crate::threadmeter::look() else {
-            return Vec::new();
-        };
-        // SAFETY: reads the time stamp counter.
-        let tsc = unsafe { std::arch::x86_64::_rdtsc() };
-        let mut busy: Vec<(f64, u32)> = match &self.threads {
-            Some((before, then)) => {
-                let span = tsc.saturating_sub(*then).max(1) as f64;
-                now.iter()
-                    .map(|(id, &cycles)| (cycles.saturating_sub(before.get(id).copied().unwrap_or(0)) as f64 / span, *id))
-                    .collect()
-            }
-            None => Vec::new(),
-        };
-        self.threads = Some((now, tsc));
-        busy.sort_by(|a, b| b.0.total_cmp(&a.0));
-        busy.into_iter()
-            .take(3)
-            .map(|(cores, id)| {
-                let name = about.get(&id).map_or_else(|| format!("thread {id}"), |a| a.0.clone());
-                (name, cores)
-            })
-            .collect()
     }
 }
 
@@ -254,31 +229,41 @@ fn system_times() -> Option<(u64, u64)> {
     ok.then_some((ticks(idle), ticks(kernel) + ticks(user)))
 }
 
-/// The process's working set and private bytes, the PC's memory in use and
-/// its size.
-fn ram() -> Option<[u64; 4]> {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+/// The process's memory in use and the PC's physical memory. In use is the
+/// private working set, what Task Manager's "Memory" column shows (its
+/// pages in the PC's memory that no other process shares), where Windows
+/// gives it (`PROCESS_MEMORY_COUNTERS_EX2`: Windows 10 22H2 and 11 22H2
+/// with their September 2023 updates, and later); else the working set
+/// (those pages and the shared ones in use: a little more).
+fn ram() -> Option<[u64; 2]> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
+    };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut process = PROCESS_MEMORY_COUNTERS_EX {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-        ..Default::default()
-    };
+    let mut process = PROCESS_MEMORY_COUNTERS_EX2::default();
     let mut system = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
-    // SAFETY: our own process, into structures of the sizes given.
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut process).cast(), process.cb) != 0
-            && GlobalMemoryStatusEx(&mut system) != 0
+    // The longer structure first; a Windows without it refuses that size
+    // (or fills only the shorter one's part, leaving the private working
+    // set 0), then the shorter one, whose fields come first in both.
+    let ask = |process: &mut PROCESS_MEMORY_COUNTERS_EX2, size: usize| {
+        process.cb = size as u32;
+        // SAFETY: our own process, into a structure of at least the size
+        // given.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut *process).cast(), size as u32) != 0 }
     };
-    ok.then_some([
-        process.WorkingSetSize as u64,
-        process.PrivateUsage as u64,
-        system.ullTotalPhys.saturating_sub(system.ullAvailPhys),
-        system.ullTotalPhys,
-    ])
+    let ok = ask(&mut process, size_of::<PROCESS_MEMORY_COUNTERS_EX2>())
+        || ask(&mut process, size_of::<PROCESS_MEMORY_COUNTERS_EX>());
+    // SAFETY: into a structure of the size given.
+    let ok = ok && unsafe { GlobalMemoryStatusEx(&mut system) } != 0;
+    let used = match process.PrivateWorkingSetSize {
+        0 => process.WorkingSetSize,
+        private => private,
+    };
+    ok.then_some([used as u64, system.ullTotalPhys])
 }
 
 /// The inside of `window` in pixels (`None`: no such window).
@@ -292,16 +277,15 @@ fn client(window: isize) -> Option<(u32, u32)> {
     ok.then_some(((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32))
 }
 
-/// The host device's card: its name, the size of its own memory and its
-/// luid (high and low parts).
-fn card() -> Option<(String, u64, (i32, u32))> {
+/// The host device's card: its name and its luid (high and low parts).
+fn card() -> Option<(String, (i32, u32))> {
     let adapter = crate::host::host()?.adapter.as_ref()?;
     // SAFETY: a plain query.
     let desc = unsafe { adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1() }.ok()?;
     let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
     let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
     let luid = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
-    Some((name, desc.DedicatedVideoMemory as u64, luid))
+    Some((name, luid))
 }
 
 #[cfg(test)]
@@ -343,5 +327,12 @@ mod tests {
         let (created, busy) = process_times().unwrap();
         assert!(created <= now());
         assert!(busy > 0 || created > 0);
+    }
+
+    /// The process's memory in use is some, and less than the PC's.
+    #[test]
+    fn the_memory_in_use_is_within_the_pc() {
+        let [used, total] = ram().unwrap();
+        assert!(used > 0 && used < total, "{used} of {total}");
     }
 }

@@ -75,24 +75,28 @@ The parts can be used on their own in a diagnostics build:
 - `VICTORY_CAPTURE` saves the frames as shown.
 
 `-Overlay` (on `play-nvidia.ps1`, `autotest.ps1` and `ab.ps1`; `VICTORY_OVERLAY=1`
-in any build) draws a box at the top left of the picture with the run's numbers,
-made again once a second, a line each with a dim label and its value: the build
-and time since the start (light blue), the card, the output and window sizes, the
+in any build) writes the run's numbers at the top left of the picture, made again
+once a second, a line each with a dim label and its value: VINA with the build and
+time since the start (light blue), the card, the output and window sizes, the
 render scale and upscaler asked for, fps (red below 30) with the 1 % low, ms a
 frame with the longest frame, draws a frame with the host pipelines still being
-made (the "being made" count of the frame line, which autotest waits on), the
-process's and the system's CPU use, the submitting thread's preparing and waiting
-times, the three busiest threads, the card's 3D load (this process and all), the
-card's memory in use of the system's budget and the card's own use and size, the
-process's and the PC's memory, then draws dropped without a host pipeline, the PC's
-memory shared with the card and the A/B keys. Outlined letters on a dark box at
-60 % opacity, so the scene shows through it. It is off by default and then makes
-and records nothing; on, a thread of its own (lowest priority) reads and paints the
-numbers once a second, and each present draws one blended box of about 630 x 330
-pixels (1080p) over the swap chain's buffer. `VICTORY_OVERLAY_COUNTERS=0` leaves out
-Windows' GPU counters (the 3D load and the card's own use), whose collection walks
-every process's engines. The saved frames are read before the box is laid on, so
-captures and the A/B frame comparison never show it. While the numbers panel
-(`VICTORY_PANEL`, F3) is shown, the overlay leaves it the corner.
+made (the "being made" count of the frame line, which autotest waits on), under
+them the draws dropped without a host pipeline (red while any are), the process's
+and the system's CPU use, the submitting thread's preparing and waiting times, the
+card's 3D load (this process and all), the card's memory in use of the system's
+budget (`VRAM used / budget GB`), the process's memory of the PC's (`RAM used /
+total GB`: the private working set, as Task Manager's "Memory" column, where
+Windows gives it, else the working set) and the A/B keys. The letters are Consolas
+in bold, anti-aliased, drawn once by Windows (GDI) at a size that follows the
+picture's height (19 pixels at 1080p) and laid over the scene without a box or
+outline; light inks read on dark and busy scenes, less well on a bright sky. It is
+off by default and then makes and records nothing; on, a thread of its own (lowest
+priority) reads and lays out the numbers once a second, and each present draws one
+blended rectangle of about 470 x 330 pixels (1080p) over the swap chain's buffer,
+in which only the letters' pixels change. `VICTORY_OVERLAY_COUNTERS=0` leaves out
+Windows' GPU counters (the 3D load), whose collection walks every process's
+engines. The saved frames are read before the text is laid on, so captures and the
+A/B frame comparison never show it. While the numbers panel (`VICTORY_PANEL`, F3)
+is shown, the overlay leaves it the corner.
 
 For what to record in a report, see the [NVIDIA testing guide](../NVIDIA-TESTING.md).

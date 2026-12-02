@@ -30,7 +30,7 @@
 #                rest of diagnostics); it writes no captures, CPU or memory lines, so those parts of the summary are empty.
 # -Quality, -SeriesX, -Resolution, -Adapter, -More: as play-nvidia.ps1. Smooth Motion is always off here.
 # -RayTracing     keep the title's ray-tracing passes, as play-nvidia.ps1 -RayTracing (the rest as -More)
-# -NoOverlay      no box of the run's numbers at the top left of the picture. Tests show it by default (VICTORY_OVERLAY=1,
+# -NoOverlay      no overlay of the run's numbers at the top left of the picture. Tests show it by default (VICTORY_OVERLAY=1,
 #                 set here so that an older build's launcher takes it too; a build without it ignores it); play does
 #                 not unless asked (play-nvidia.ps1 -Overlay). The captured PNGs never show it. (-Overlay: kept, the same.)
 # Writes summary.txt (for people), summary.json (for scripts\ab.ps1) and warnings.txt (each kind of warning and error

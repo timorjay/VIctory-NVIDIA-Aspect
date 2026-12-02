@@ -1,6 +1,7 @@
-//! The dot letters the on-picture text is written with (the overlay,
-//! `overlay.rs`, every build; the numbers panel, `panel.rs`, diagnostics
-//! builds), and the pixels the panel paints them in.
+//! The dot letters the numbers panel (`panel.rs`, diagnostics builds)
+//! writes with, and the pixels it paints them in. The overlay
+//! (`overlay.rs`, every build) draws a font Windows has, and these letters
+//! only where GDI cannot draw that (`overlay/glyphs.rs`).
 //!
 //! Ported from another fork (GPL-3.0, as this): the table and the
 //! colours were taken out of the panel into `gpu/src/host/font.rs`
@@ -21,7 +22,7 @@ pub(super) const GLYPH: (u32, u32) = (5, 7);
 pub(super) const CELL: (u32, u32) = (6, 9);
 
 /// Seven rows of five dots, the leftmost the highest bit. Small letters
-/// have pictures of their own (the overlay's two columns use them; the
+/// have pictures of their own (the overlay's stand-in letters use them; the
 /// numbers panel makes its letters capitals); a character without a picture
 /// is a box.
 #[rustfmt::skip]
@@ -119,7 +120,7 @@ pub(super) fn drawable(c: u8) -> bool {
 
 /// The bytes of a black and a white pixel of a swap chain's format (the
 /// formats `super::swap_format` gives), which the numbers panel copies its
-/// box in (the overlay draws its box blended, and has no use for them).
+/// box in (the overlay draws its letters blended, and has no use for them).
 #[cfg(any(test, feature = "diagnostics"))]
 pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
     Some(match format {
