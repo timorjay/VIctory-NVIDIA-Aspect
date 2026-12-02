@@ -73,8 +73,8 @@ mod copystat;
 mod barrier_census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
-// The busiest threads every sixth memory line (list item P1).
-#[cfg(all(windows, feature = "diagnostics"))]
+// The busiest threads every sixth memory line (list item P1), and on the overlay.
+#[cfg(windows)]
 mod threadmeter;
 #[cfg(windows)]
 mod cores;
