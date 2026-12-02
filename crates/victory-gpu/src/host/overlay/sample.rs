@@ -1,13 +1,17 @@
 //! The overlay's own thread ("victory-overlay", at the lowest priority):
-//! what the box shows beside the frame meter's numbers, read each time a
-//! present hands it new numbers (once a second), and the box painted from
-//! them (see `overlay.rs`). Nothing here runs on the presenting thread.
+//! what the text shows beside the frame meter's numbers, read each time a
+//! present hands it new numbers (once a second), and the text laid out
+//! from them (see `overlay.rs`), with the atlas of its letters
+//! (`glyphs.rs`), made at the first hand and again only when the letters'
+//! size changes with the picture's height. Nothing here runs on the
+//! presenting thread.
 //!
 //! Each hand costs a few cheap system calls (the process's and the system's
 //! processor times and memory, the card's memory as `Host::video_memory`
 //! asks it, the window's size), unless `VICTORY_OVERLAY_COUNTERS=0` one
 //! collection of Windows' counters of the card's engines (`counters.rs`),
-//! then the painting of some 57,000 dots.
+//! then the laying out of some 800 cells; a new atlas costs GDI drawing 95
+//! characters once.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
@@ -19,13 +23,15 @@ use windows::core::Interface;
 use windows_sys::Win32::Foundation::FILETIME;
 
 use super::counters::{self, Counters};
-use super::{Hand, Painted, Sampled, dots, rows};
+use super::glyphs::{self, Atlas};
+use super::{Hand, Painted, Sampled, rows};
 
 /// Frames' times kept for the 1 % low, in ms: the last 10 s.
 const RECENT_MS: f64 = 10_000.0;
 
-/// Starts the overlay's thread, which paints a box into `painted` for each
-/// hand it is sent; `None` if it could not be made (then there is no box).
+/// Starts the overlay's thread, which lays out a text into `painted` for
+/// each hand it is sent; `None` if it could not be made (then there is no
+/// text).
 pub(super) fn start(painted: Arc<Mutex<Option<Painted>>>) -> Option<Sender<Hand>> {
     let (to, from) = std::sync::mpsc::channel();
     match std::thread::Builder::new()
@@ -34,18 +40,19 @@ pub(super) fn start(painted: Arc<Mutex<Option<Painted>>>) -> Option<Sender<Hand>
     {
         Ok(_) => Some(to),
         Err(e) => {
-            tracing::warn!(error = %e, "the overlay (VICTORY_OVERLAY) has no thread of its own: no box");
+            tracing::warn!(error = %e, "the overlay (VICTORY_OVERLAY) has no thread of its own: no text");
             None
         }
     }
 }
 
-/// The thread: a box for each hand, until the presenter goes.
+/// The thread: a text for each hand, until the presenter goes.
 fn run(from: &Receiver<Hand>, painted: &Mutex<Option<Painted>>) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
     // SAFETY: our own thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
     let mut reader = Reader::new();
+    let mut atlas: Option<Arc<Atlas>> = None;
     while let Ok(mut hand) = from.recv() {
         // Behind (the thread did not run for a while): the newest numbers,
         // with every present's time.
@@ -57,10 +64,15 @@ fn run(from: &Receiver<Hand>, painted: &Mutex<Option<Painted>>) {
         let frames = reader.frames(&hand.times);
         let sampled = reader.read(hand.window);
         let rows = rows(&hand.numbers, hand.output, frames, &sampled);
-        let fresh = Painted {
-            dots: dots(&rows),
-            rows: rows.len() as u32,
+        // The letters at the size of the picture's height, made anew only
+        // when that size changes.
+        let em = glyphs::em(hand.output.1);
+        let letters = match atlas.take() {
+            Some(made) if made.em == em => made,
+            _ => Arc::new(Atlas::new(em)),
         };
+        let fresh = Painted::new(&rows, &letters);
+        atlas = Some(letters);
         *painted.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
     }
 }

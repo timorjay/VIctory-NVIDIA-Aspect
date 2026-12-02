@@ -5137,7 +5137,7 @@ mod copy_scoped;
 mod fronts;
 mod direct;
 mod fetch_runs;
-// The dot letters of the overlay and the numbers panel.
+// The dot letters of the numbers panel (and the overlay without its font).
 mod font;
 // Landed lists waiting out the bury lag, and the dynamic slots lists sent ahead hold.
 mod held;
@@ -12571,7 +12571,7 @@ impl Host {
             let watched = crate::popwatch::take(&self.device, list, texture);
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
-            // The overlay's box blended over the picture (`VICTORY_OVERLAY`),
+            // The overlay's text blended over the picture (`VICTORY_OVERLAY`),
             // after the saved frame's copy: saved frames are the title's
             // alone. Drawn, it leaves the buffer a render target.
             let drawn = p

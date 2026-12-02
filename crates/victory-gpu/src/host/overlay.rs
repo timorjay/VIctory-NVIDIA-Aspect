@@ -1,6 +1,6 @@
-//! The run's numbers in a box at the top left of the picture
-//! (`VICTORY_OVERLAY=1`; off by default; every build), a line each in two
-//! columns, a dim label and its value:
+//! The run's numbers at the top left of the picture (`VICTORY_OVERLAY=1`;
+//! off by default; every build), a line each in two columns, a dim label
+//! and its value:
 //!
 //! ```text
 //! VINA      diagnostics build  0:07:03          (light blue)
@@ -37,18 +37,22 @@
 //! Task Manager, where Windows gives it, else the working set; over the
 //! physical memory), the window's size, and the card's 3D load from
 //! Windows' performance counters (`counters.rs`;
-//! `VICTORY_OVERLAY_COUNTERS=0` leaves it out). That thread also paints
-//! the box; the presenting thread only takes the newest painted box when
-//! it can without waiting, and copies it into an upload buffer (some
-//! 57 KB once a second). So no
-//! system call is made on the presenting thread for the overlay but the
-//! time of each present (`Instant::now`, which the frame meter takes too).
+//! `VICTORY_OVERLAY_COUNTERS=0` leaves it out). That thread also lays out
+//! the text and makes the letters (`glyphs.rs`: Consolas in bold, drawn by
+//! GDI with grey anti-aliasing into an atlas, 19 pixels at 1080p, again only
+//! when the picture's height changes); the presenting thread only takes the
+//! newest text when it can without waiting, and copies it into an upload
+//! buffer (1.6 KB once a second, and the atlas, some 21 KB at 1080p, into
+//! each of the [`UPLOADS`] buffers once after it was made). So no system
+//! call is made on the presenting thread for the overlay but the time of
+//! each present (`Instant::now`, which the frame meter takes too).
 //!
-//! Each dot of the box is one of a few kinds (the background, a letter's
-//! outline, a letter of an ink: [`BACK`], [`EDGE`], [`WHITE`] and on) with
-//! a colour and an opacity each ([`LOOKS`]): the background is a dark grey
-//! at 60 %, so the scene shows through it; a letter is opaque, ringed by
-//! opaque black, so it reads on a white scene as on a black one.
+//! There is no box and no outline: only the letters are laid over the
+//! scene, each pixel its ink ([`LOOKS`]: light grey values, lighter grey
+//! labels, a light blue first line, red, green and amber values to look at)
+//! by how much of it the letter covers, so the scene shows everywhere else.
+//! The letters are bold, and their inks light and saturated, to stand on a
+//! dark or busy scene; on a bright one (sky, snow) they are harder to read.
 //!
 //! Ported from another fork (GPL-3.0, as this): its frame-rate line
 //! at the top of the picture (`gpu/src/host/menu.rs` `fps_line`,
@@ -56,46 +60,51 @@
 //! trustno1-coder/VIctory-NVIDIA 22c6be2; "SHADERS COMPILING: n LEFT"), drawn as its stats panel is
 //! (`host/panel.rs`, which this tree has too: `super::panel`), and that
 //! panel's pipeline count (TheGeogeo,
-//! `host/frametime.rs`). The text is painted on the CPU into a buffer the
+//! `host/frametime.rs`). The text is made on the CPU into a buffer the
 //! card can read, once a second when the frame meter has new numbers, as
 //! theirs is. What differs from another fork:
 //! - Its own switch, off by default (another fork's line is on unless
 //!   `FPS_LINE=0`), and the numbers of our frame line and more (another
 //!   fork's shows the rate and the pipelines only).
-//! - The box is blended over the picture, not copied onto it: another fork copies
-//!   opaque pixels (`CopyTextureRegion`), and a copy cannot blend. What is
-//!   painted is the box's dots, a byte each saying what the dot is, into
-//!   one of [`UPLOADS`] upload buffers in turn, and every present draws
-//!   one triangle over the box's corner of the swap chain's buffer, right
-//!   after the title's picture was copied there, in the present's own list.
-//!   Its pixel shader reads the dot under each pixel straight out of that
-//!   buffer (a root shader-resource view: no descriptor heap, no texture,
-//!   no copy) and gives the dot's colour and opacity ([`LOOKS`]), which the
-//!   pipeline blends over the picture (source alpha, one minus source
-//!   alpha; the buffer's alpha left as it is). The pipeline is made per
-//!   format of the swap chain, when first needed. The colours are in the
-//!   swap chain's own values, as the box's greys were.
-//! - A dot is `height / 540` pixels rounded (another fork: rounded down), so the
-//!   baseline's 1,079-line picture gets two, as a 1,080-line one does.
+//! - The letters are blended over the picture, not copied onto it: another
+//!   fork copies opaque pixels (`CopyTextureRegion`), and a copy cannot
+//!   blend. What is written is the text, a character and its ink for each
+//!   cell of [`ROWS`] lines of [`COLUMNS`], and the atlas of the letters'
+//!   pictures after it, into one of [`UPLOADS`] upload buffers in turn, and
+//!   every present draws one triangle over the text's corner of the swap
+//!   chain's buffer, right after the title's picture was copied there, in
+//!   the present's own list. Its pixel shader reads the cell under each
+//!   pixel, then that pixel of its character's picture, straight out of
+//!   that buffer (a root shader-resource view: no descriptor heap, no
+//!   texture, no copy, no filtering: a pixel of the atlas is a pixel of the
+//!   picture) and gives the ink's colour at the letter's cover as its
+//!   opacity, which the pipeline blends over the picture (source alpha, one
+//!   minus source alpha; the buffer's alpha left as it is). The pipeline is
+//!   made per format of the swap chain, when first needed. The colours are
+//!   in the swap chain's own values.
+//! - The letters follow the picture's height (`glyphs::em`; another fork:
+//!   dots of `height / 540` pixels rounded down), so the baseline's
+//!   1,079-line picture gets the size a 1,080-line one does.
 //! - It is left out while the numbers panel (`VICTORY_PANEL`, F3) is shown:
 //!   that has the corner, as another fork's line leaves it to the panel.
 //!
 //! Off, no resource and no thread is made and nothing is recorded: the
 //! frame meter looks at a switch read once, once a second, and a present
 //! finds the presenter's overlay empty, twice. On, the overlay's thread is
-//! made with the presenter; the first present with a painted box compiles
-//! two small shaders and makes a root signature, four upload buffers of
-//! some 57 KB (each takes the smallest committed size, 64 KB) and the
-//! pipeline of the swap chain's format; then each present records two
+//! made with the presenter; the first present with a text compiles two
+//! small shaders and makes a root signature, four upload buffers of some
+//! 194 KB (the text and the largest atlas; each takes 256 KB committed) and
+//! the pipeline of the swap chain's format; then each present records two
 //! state changes of the swap chain's buffer (copy destination to render
 //! target, then render target to present in place of the copy
-//! destination's) and one draw of a box of about 630 x 330 pixels at
-//! 1080p, which reads its dots over the bus. Saved frames
+//! destination's) and one draw over the text, about 470 x 330 pixels at
+//! 1080p, which reads its cells and letters over the bus. Saved frames
 //! (`VICTORY_CAPTURE`, `scripts\autotest.ps1 -Captures`) are read from the
-//! title's picture before the box is laid on, so they never show it, and
+//! title's picture before the text is laid on, so they never show it, and
 //! A/B frame comparisons stay fair.
 
 mod counters;
+mod glyphs;
 mod sample;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -108,7 +117,7 @@ use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::font::{CELL, GLYPH, glyph};
+use self::glyphs::{ATLAS_BYTES, Atlas};
 use super::{Host, HostList, transition};
 
 /// Whether the overlay is shown (`VICTORY_OVERLAY`: on when set and not `0`).
@@ -118,13 +127,12 @@ pub(super) fn on() -> bool {
 }
 
 /// Characters in a line, those of its label column (the label and the
-/// space after it), lines of the box at most, and its rim in dots.
+/// space after it), and lines at most.
 const COLUMNS: u32 = 52;
 const LABEL: usize = 10;
-const ROWS: u32 = 20;
-const RIM: u32 = 2;
+const ROWS: u32 = 16;
 
-/// The texts are painted into one of these in turn, while the card may
+/// The texts are written into one of these in turn, while the card may
 /// still read the others (a new text comes at most once a second, at a
 /// present, and the swap chain lets at most three presents wait).
 const UPLOADS: usize = 4;
@@ -150,36 +158,31 @@ pub(super) struct Numbers {
     pub(super) submit: [f64; 2],
 }
 
-/// What a dot of the box is: the background, the outline of a letter (a
-/// dot not of a letter next to one, the diagonals too), or a letter of an
-/// ink: white (values), dim (labels), light blue (the first line), red,
-/// green and amber (a value to look at).
-const BACK: u8 = 0;
-const EDGE: u8 = 1;
-const WHITE: u8 = 2;
-const DIM: u8 = 3;
-const BLUE: u8 = 4;
-const RED: u8 = 5;
-const GREEN: u8 = 6;
-const AMBER: u8 = 7;
-const KINDS: usize = 8;
+/// The ink of a character: white (values), dim (labels), light blue (the
+/// first line), red, green and amber (a value to look at).
+const WHITE: u8 = 0;
+const DIM: u8 = 1;
+const BLUE: u8 = 2;
+const RED: u8 = 3;
+const GREEN: u8 = 4;
+const AMBER: u8 = 5;
+const INKS: usize = 6;
 
-/// How each kind of dot is laid over the picture: its red, green, blue (in
-/// the swap chain's own values) and opacity. The background is a dark grey
-/// at 60 %, so the scene shows through it; a letter and its outline are
-/// opaque.
-const LOOKS: [[f32; 4]; KINDS] = [
-    [0.03, 0.035, 0.05, 0.6],
-    [0.0, 0.0, 0.0, 1.0],
-    [0.94, 0.94, 0.94, 1.0],
-    [0.6, 0.62, 0.66, 1.0],
+/// Each ink's red, green, blue (in the swap chain's own values) and
+/// opacity where a letter covers a pixel whole; a pixel it covers in part
+/// takes that part of the opacity, one it does not cover none. Without a
+/// box behind them the labels are a lighter grey than they were on it, and
+/// still dimmer than the values.
+const LOOKS: [[f32; 4]; INKS] = [
+    [0.95, 0.95, 0.95, 1.0],
+    [0.74, 0.77, 0.82, 1.0],
     [0.55, 0.78, 1.0, 1.0],
     [1.0, 0.36, 0.33, 1.0],
     [0.45, 0.9, 0.45, 1.0],
     [1.0, 0.76, 0.3, 1.0],
 ];
 
-/// A line of the box: a label in the left column and a value after it,
+/// A line of the text: a label in the left column and a value after it,
 /// each in its ink.
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
@@ -206,7 +209,7 @@ impl Row {
     }
 }
 
-/// What the sampling thread has read for the box, beside the frame
+/// What the sampling thread has read for the text, beside the frame
 /// meter's numbers (`sample.rs`).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Sampled {
@@ -243,7 +246,7 @@ const BUILD: &str = if cfg!(feature = "diagnostics") {
     "release build"
 };
 
-/// `v`, made a number the box can show: not below 0, nor NaN.
+/// `v`, made a number the text can show: not below 0, nor NaN.
 fn plain(v: f64) -> f64 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
@@ -280,7 +283,7 @@ fn gb(bytes: u64) -> String {
     format!("{:.1}", (bytes as f64 / f64::from(1u32 << 30)).min(999.9))
 }
 
-/// The box's lines: `n` from the frame meter, `output` the swap chain's
+/// The text's lines: `n` from the frame meter, `output` the swap chain's
 /// size, `low` the 1 % low as a rate and `longest` the longest frame of the
 /// last second in ms, `s` what the sampling thread read.
 fn rows(n: &Numbers, output: (u32, u32), (low, longest): (f64, f64), s: &Sampled) -> Vec<Row> {
@@ -384,135 +387,151 @@ fn rows(n: &Numbers, output: (u32, u32), (low, longest): (f64, f64), s: &Sampled
 }
 
 /// The characters of `row` and their inks, at most [`COLUMNS`]: the label,
-/// padded to the label column, then the value. A character the dot letters
-/// have no picture for (a byte of a name that is not ASCII too) is a
+/// padded to the label column, then the value. A character the atlas has
+/// no picture for (not printable ASCII, as a letter of a name may be) is a
 /// question mark.
 fn cells(row: &Row) -> Vec<(u8, u8)> {
-    let shown = |c: u8| if glyph(c) == glyph(0) { b'?' } else { c };
+    let shown = |c: char| if c == ' ' || c.is_ascii_graphic() { c as u8 } else { b'?' };
     let mut out: Vec<(u8, u8)> = row
         .label
-        .bytes()
+        .chars()
         .take(LABEL - 1)
         .map(|c| (shown(c), row.label_ink))
         .collect();
     out.resize(LABEL, (b' ', row.label_ink));
-    out.extend(row.value.bytes().map(|c| (shown(c), row.value_ink)));
+    out.extend(row.value.chars().map(|c| (shown(c), row.value_ink)));
     out.truncate(COLUMNS as usize);
     out
 }
 
-/// Pixels to a dot for a picture that high: the nearest whole number of
-/// 540-line steps, at least one (1080p: two, 2160p: four).
-fn scale(height: u32) -> u32 {
-    ((height + 270) / 540).max(1)
-}
+/// Bytes of the text in an upload buffer: a character and its ink for
+/// each cell of [`ROWS`] lines of [`COLUMNS`], line by line. The atlas
+/// follows it.
+const TEXT_BYTES: usize = (COLUMNS * ROWS * 2) as usize;
 
-/// The size in pixels of the box of `rows` lines, a dot being `scale` of
-/// them each way: the cells, without the space after the last column and
-/// below the last line, and the rim around them.
-const fn size(rows: u32, scale: u32) -> (u32, u32) {
-    (
-        (COLUMNS * CELL.0 - (CELL.0 - GLYPH.0) + 2 * RIM) * scale,
-        (rows * CELL.1 - (CELL.1 - GLYPH.1) + 2 * RIM) * scale,
-    )
-}
+/// Bytes of an upload buffer: the text and the largest atlas.
+const UPLOAD_BYTES: usize = TEXT_BYTES + ATLAS_BYTES;
 
-/// The ink of the dot at `x`, `y` (in dots from the box's corner) of the
-/// box of `grid` (lines of [`cells`]) if it is a letter's.
-fn lit(grid: &[Vec<(u8, u8)>], x: u32, y: u32) -> Option<u8> {
-    let (x, y) = (x.checked_sub(RIM)?, y.checked_sub(RIM)?);
-    let (column, row, dx, dy) = (x / CELL.0, y / CELL.1, x % CELL.0, y % CELL.1);
-    if dx >= GLYPH.0 || dy >= GLYPH.1 || column >= COLUMNS || row >= ROWS {
-        return None;
-    }
-    let &(c, ink) = grid.get(row as usize)?.get(column as usize)?;
-    ((glyph(c)[dy as usize] >> (GLYPH.0 - 1 - dx)) & 1 != 0).then_some(ink)
-}
+// The shader reads whole words, and the atlas starts on one; the root
+// constants and the view fit the root signature's 64 words.
+const _: () = assert!(TEXT_BYTES.is_multiple_of(4) && 8 + 4 * INKS + 2 <= 64);
 
-/// The largest box's size in dots (its size at a scale of one): a row of
-/// its dots in the upload buffer, and its rows.
-const DOTS: (u32, u32) = size(ROWS, 1);
-
-/// Bytes of the box's dots, one each, rounded up to whole 32-bit words
-/// (the shader reads words).
-const DOT_BYTES: usize = ((DOTS.0 * DOTS.1) as usize).next_multiple_of(4);
-
-// An upload buffer of the dots takes the smallest committed size, 64 KiB;
-// the root constants and the view fit the root signature's 64 words.
-const _: () = assert!(DOT_BYTES <= 64 << 10 && 4 + 4 * KINDS + 2 <= 64);
-
-/// The box of `rows` as its dots, row by row ([`DOTS`]), a kind each
-/// ([`BACK`], [`EDGE`], or the ink of a letter); [`DOT_BYTES`] long.
-fn dots(rows: &[Row]) -> Vec<u8> {
-    let grid: Vec<Vec<(u8, u8)>> = rows.iter().map(cells).collect();
-    let (width, height) = (DOTS.0 as usize, DOTS.1 as usize);
-    let mut ink = vec![None; width * height];
-    for y in 0..height {
-        for x in 0..width {
-            ink[y * width + x] = lit(&grid, x as u32, y as u32);
+/// The text of `rows` as the shader reads it ([`TEXT_BYTES`]; cells past a
+/// line's end are spaces, lines past [`ROWS`] left out), and the widest
+/// line's characters.
+fn text(rows: &[Row]) -> (Vec<u8>, u32) {
+    let mut out = [b' ', WHITE].repeat(TEXT_BYTES / 2);
+    let mut widest = 0usize;
+    for (y, row) in rows.iter().take(ROWS as usize).enumerate() {
+        let line = cells(row);
+        widest = widest.max(line.len());
+        for (x, (c, ink)) in line.into_iter().enumerate() {
+            let at = (y * COLUMNS as usize + x) * 2;
+            out[at..at + 2].copy_from_slice(&[c, ink]);
         }
     }
-    let near = |x: usize, y: usize| {
-        (y.saturating_sub(1)..=(y + 1).min(height - 1))
-            .any(|y| (x.saturating_sub(1)..=(x + 1).min(width - 1)).any(|x| ink[y * width + x].is_some()))
-    };
-    let mut out = vec![BACK; DOT_BYTES];
-    for y in 0..height {
-        for x in 0..width {
-            out[y * width + x] = match ink[y * width + x] {
-                Some(kind) => kind,
-                None if near(x, y) => EDGE,
-                None => BACK,
-            };
-        }
-    }
-    out
+    (out, widest as u32)
 }
 
-/// A box painted by the sampling thread: its dots ([`dots`]) and lines.
-struct Painted {
-    dots: Vec<u8>,
+/// What a text covers: the widest line's characters, its lines, and a
+/// character's cell in pixels (wide, high; the atlas's).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    columns: u32,
     rows: u32,
+    cell: (u32, u32),
+}
+
+/// A text made by the overlay's thread: its cells ([`text`]), what it
+/// covers, and the atlas of its letters (the same one, shared, until the
+/// letters' size changes).
+struct Painted {
+    text: Vec<u8>,
+    layout: Layout,
+    atlas: Arc<Atlas>,
+}
+
+impl Painted {
+    fn new(rows: &[Row], atlas: &Arc<Atlas>) -> Painted {
+        let (text, columns) = text(rows);
+        Painted {
+            text,
+            layout: Layout {
+                columns,
+                rows: (rows.len() as u32).min(ROWS),
+                cell: atlas.cell,
+            },
+            atlas: atlas.clone(),
+        }
+    }
+}
+
+/// Pixels between the picture's corner and the text, each way, for a
+/// picture that high: a 120th of it (1080p: 9), at least 2.
+fn margin(height: u32) -> u32 {
+    ((height + 60) / 120).max(2)
 }
 
 /// The draw's pixel shader and the root signature in it: the pixel at `p`
-/// of the box (whose corner is the picture's) is the kind of its dot,
-/// `scale` pixels a dot each way, as [`LOOKS`] has it. The root constants
-/// are [`constants`]'.
+/// of the text (whose corner is `origin` of the picture) is in the cell of
+/// a character and its ink; the shader gives the ink's colour ([`LOOKS`])
+/// at the opacity of that pixel of the character's picture in the atlas.
+/// The root constants are [`constants`]'.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants = 36, b0, visibility = SHADER_VISIBILITY_PIXEL), SRV(t0, visibility = SHADER_VISIBILITY_PIXEL)"
-cbuffer Box : register(b0) {
-    uint scale;
-    uint stride;
+#define RS "RootConstants(num32BitConstants = 32, b0, visibility = SHADER_VISIBILITY_PIXEL), SRV(t0, visibility = SHADER_VISIBILITY_PIXEL)"
+cbuffer Text : register(b0) {
+    uint2 origin;
+    uint2 cell;
+    uint columns;
     uint rows;
-    uint kinds;
-    float4 looks[8];
+    uint atlas;
+    uint inks;
+    float4 looks[6];
 };
-ByteAddressBuffer dots : register(t0);
+ByteAddressBuffer text : register(t0);
+uint byte_at(uint i) {
+    return (text.Load(i & ~3u) >> ((i & 3u) * 8u)) & 0xFFu;
+}
 [RootSignature(RS)]
 float4 paint(float4 p : SV_Position) : SV_Target {
-    uint2 d = min(uint2(p.xy) / scale, uint2(stride - 1, rows - 1));
-    uint i = d.y * stride + d.x;
-    uint kind = (dots.Load(i & ~3u) >> ((i & 3u) * 8u)) & 0xFFu;
-    return looks[min(kind, kinds - 1u)];
+    uint2 at = uint2(p.xy) - origin;
+    uint2 c = min(at / cell, uint2(columns - 1u, rows - 1u));
+    uint2 d = min(at - c * cell, cell - 1u);
+    uint i = (c.y * columns + c.x) * 2u;
+    uint picture = clamp(byte_at(i), 32u, 126u) - 32u;
+    uint ink = min(byte_at(i + 1u), inks - 1u);
+    float cover = byte_at(atlas + (picture * cell.y + d.y) * cell.x + d.x) / 255.0;
+    float4 look = looks[ink];
+    return float4(look.rgb, look.a * cover);
 }
 "#;
 
-/// The root constants of the box drawn `scale` pixels a dot: as `SOURCE`'s
-/// `Box` lays them out (the scale, the box's dots, the kinds, then each
-/// kind's look).
-fn constants(scale: u32) -> [u32; 4 + 4 * KINDS] {
-    let mut c = [0; 4 + 4 * KINDS];
-    c[..4].copy_from_slice(&[scale, DOTS.0, DOTS.1, KINDS as u32]);
-    for (to, v) in c[4..].iter_mut().zip(LOOKS.iter().flatten()) {
+/// The root constants of the text at `origin` of the picture in cells of
+/// `cell` pixels: as `SOURCE`'s `Text` lays them out (the corner, the cell,
+/// the text's columns and lines, where the atlas starts, the inks, then
+/// each ink's look).
+fn constants(origin: (u32, u32), cell: (u32, u32)) -> [u32; 8 + 4 * INKS] {
+    let mut c = [0; 8 + 4 * INKS];
+    c[..8].copy_from_slice(&[
+        origin.0,
+        origin.1,
+        cell.0,
+        cell.1,
+        COLUMNS,
+        ROWS,
+        TEXT_BYTES as u32,
+        INKS as u32,
+    ]);
+    for (to, v) in c[8..].iter_mut().zip(LOOKS.iter().flatten()) {
         *to = v.to_bits();
     }
     c
 }
 
-/// The blending of the draw: the dot's colour by its opacity over the
-/// picture by what is left; only red, green and blue written (the swap
-/// chain's alpha is not shown, and is left as the title's picture had it).
+/// The blending of the draw: the ink's colour by its opacity (how much of
+/// the pixel the letter covers) over the picture by what is left; only
+/// red, green and blue written (the swap chain's alpha is not shown, and is
+/// left as the title's picture had it).
 fn blending() -> D3D12_BLEND_DESC {
     let target = D3D12_RENDER_TARGET_BLEND_DESC {
         BlendEnable: true.into(),
@@ -535,18 +554,26 @@ fn blending() -> D3D12_BLEND_DESC {
     }
 }
 
-/// What the box is drawn with, made at the first present with a painted
-/// box and kept for the run: the shaders, the root signature, the upload
-/// buffers of its dots and a pipeline per format of the swap chain.
+/// An upload buffer of the text: the buffer, its mapped memory, and the
+/// atlas it holds after the text (`None`: none yet).
+struct Upload {
+    buffer: ID3D12Resource,
+    at: *mut u8,
+    atlas: Option<Arc<Atlas>>,
+}
+
+/// What the text is drawn with, made at the first present with a text and
+/// kept for the run: the shaders, the root signature, the upload buffers
+/// of the text and its letters and a pipeline per format of the swap chain.
 struct Pass {
     vs: Vec<u8>,
     ps: Vec<u8>,
     root: ID3D12RootSignature,
     /// Per swap-chain format, its pipeline (`None`: the host refused it, and
-    /// the box is not drawn in that format).
+    /// the text is not drawn in that format).
     pipelines: Vec<(DXGI_FORMAT, Option<ID3D12PipelineState>)>,
-    uploads: Vec<(ID3D12Resource, *mut u8)>,
-    /// The upload painted last, the one drawn from.
+    uploads: Vec<Upload>,
+    /// The upload written last, the one drawn from.
     turn: usize,
 }
 
@@ -557,14 +584,17 @@ unsafe impl Send for Pass {}
 impl Pass {
     fn new(host: &Host) -> windows::core::Result<Pass> {
         use windows::core::s;
-        // The corners of a triangle over the whole viewport (the box), as
+        // The corners of a triangle over the whole viewport (the text), as
         // the depth plane's pass has them.
         let vs = super::compile(super::PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
         let ps = super::compile(SOURCE, s!("paint"), s!("ps_5_1"))?;
         // SAFETY: the root signature is inside the pixel shader's bytes.
         let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
         let uploads = (0..UPLOADS)
-            .map(|_| host.upload_buffer(DOT_BYTES as u64))
+            .map(|_| {
+                host.upload_buffer(UPLOAD_BYTES as u64)
+                    .map(|(buffer, at)| Upload { buffer, at, atlas: None })
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(windows::core::Error::empty)?;
         Ok(Pass {
@@ -577,7 +607,7 @@ impl Pass {
         })
     }
 
-    /// The pipeline that draws the box onto a render target of `format`,
+    /// The pipeline that draws the text onto a render target of `format`,
     /// made when first asked for.
     fn pipeline(&mut self, host: &Host, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
         if let Some((_, made)) = self.pipelines.iter().find(|(f, _)| *f == format) {
@@ -631,14 +661,23 @@ impl Pass {
         made
     }
 
-    /// Copies a painted box's dots into the next upload, which is drawn
-    /// from then on.
-    fn write(&mut self, dots: &[u8]) {
-        let len = dots.len().min(DOT_BYTES);
+    /// Copies a text into the next upload, which is drawn from then on;
+    /// its atlas too unless that upload holds it already (so an atlas is
+    /// copied once into each upload after it was made).
+    fn write(&mut self, painted: &Painted) {
         self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of [`DOT_BYTES`], at least `len`,
-        // which the card last read three or more presents ago ([`UPLOADS`]).
-        unsafe { std::ptr::copy_nonoverlapping(dots.as_ptr(), self.uploads[self.turn].1, len) };
+        let upload = &mut self.uploads[self.turn];
+        let text = painted.text.len().min(TEXT_BYTES);
+        // SAFETY: a mapped upload buffer of [`UPLOAD_BYTES`], the text at its
+        // start, the atlas after [`TEXT_BYTES`], at most [`ATLAS_BYTES`];
+        // the card last read it three or more presents ago ([`UPLOADS`]).
+        unsafe { std::ptr::copy_nonoverlapping(painted.text.as_ptr(), upload.at, text) };
+        if !upload.atlas.as_ref().is_some_and(|held| Arc::ptr_eq(held, &painted.atlas)) {
+            let cover = painted.atlas.cover.len().min(ATLAS_BYTES);
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(painted.atlas.cover.as_ptr(), upload.at.add(TEXT_BYTES), cover) };
+            upload.atlas = Some(painted.atlas.clone());
+        }
     }
 }
 
@@ -657,16 +696,17 @@ pub(super) struct Overlay {
     pass: Option<Pass>,
     /// The shaders, root signature or buffers could not be made: not drawn.
     failed: bool,
-    /// Lines of the box in the upload drawn from (0: none painted yet).
-    rows: u32,
+    /// What the text in the upload drawn from covers (`None`: none written
+    /// yet).
+    layout: Option<Layout>,
     /// The swap chain's size at the last draw.
     output: (u32, u32),
     /// The last present, and the times between presents since the last
     /// hand (ms).
     last: Option<Instant>,
     times: Vec<f32>,
-    /// To the overlay's thread (`None`: it could not be made), and the box
-    /// it painted last, until a present takes it.
+    /// To the overlay's thread (`None`: it could not be made), and the text
+    /// it made last, until a present takes it.
     to: Option<std::sync::mpsc::Sender<Hand>>,
     painted: Arc<Mutex<Option<Painted>>>,
 }
@@ -681,7 +721,7 @@ impl Overlay {
         Some(Overlay {
             pass: None,
             failed: false,
-            rows: 0,
+            layout: None,
             output: (0, 0),
             last: None,
             times: Vec::new(),
@@ -692,7 +732,7 @@ impl Overlay {
 
     /// Counts a present, `window` the presenter's; with `numbers`, the
     /// frame meter's of the last second, hands those and the presents'
-    /// times on to the overlay's thread, which paints the box anew.
+    /// times on to the overlay's thread, which makes the text anew.
     pub(super) fn presented(&mut self, numbers: Option<Numbers>, window: HWND) {
         let now = Instant::now();
         if let Some(last) = self.last.replace(now)
@@ -707,17 +747,17 @@ impl Overlay {
             output: self.output,
             window: window.0 as isize,
         };
-        // (Gone if its thread ended: then the box stays as it was.)
+        // (Gone if its thread ended: then the text stays as it was.)
         if !self.to.as_ref().is_some_and(|to| to.send(hand).is_ok()) {
             self.to = None;
         }
     }
 
-    /// Records the draw of the box over `back`, a buffer of the swap chain
-    /// of that size and format in the copy-destination state, at its top
-    /// left corner. Whether it was drawn: then `back` is left in the
-    /// render-target state, else in the copy-destination state. Nothing
-    /// before the first painted box.
+    /// Records the draw of the text over `back`, a buffer of the swap chain
+    /// of that size and format in the copy-destination state, near its top
+    /// left corner ([`margin`]). Whether it was drawn: then `back` is left
+    /// in the render-target state, else in the copy-destination state.
+    /// Nothing before the first text.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -735,10 +775,10 @@ impl Overlay {
         if super::panel::shown().load(Ordering::Relaxed) {
             return false;
         }
-        // The newest painted box, if the overlay's thread is not painting
-        // one just now (the present never waits for it).
+        // The newest text, if the overlay's thread is not making one just
+        // now (the present never waits for it).
         let fresh = self.painted.try_lock().ok().and_then(|mut slot| slot.take());
-        if fresh.is_none() && self.rows == 0 {
+        if fresh.is_none() && self.layout.is_none() {
             return false;
         }
         // Not the title's: the frame recorder leaves it out.
@@ -761,22 +801,29 @@ impl Overlay {
             return false;
         };
         if let Some(painted) = fresh {
-            pass.write(&painted.dots);
-            self.rows = painted.rows.clamp(1, ROWS);
+            pass.write(&painted);
+            self.layout = Some(painted.layout);
+        }
+        let Some(layout) = self.layout else {
+            return false;
+        };
+        let margin = margin(height);
+        let (w, h) = (layout.columns * layout.cell.0, layout.rows.max(1) * layout.cell.1);
+        if w == 0 || margin >= width || margin >= height {
+            return false;
         }
         let Some(pipeline) = pass.pipeline(host, format) else {
             return false;
         };
-        let scale = scale(height);
-        let (w, h) = size(self.rows, scale);
-        let constants = constants(scale);
+        let constants = constants((margin, margin), layout.cell);
         let target = host.rtv(Some(back), None);
         let l = &list.list;
         // SAFETY: an open list (the present's, which records nothing after
         // this but the buffer's way to the present state); live objects (the
         // pass's live as long as the presenter); a render target view made
-        // just now; the shader reads only dots of the box, within the upload
-        // buffer (it clamps them to the box).
+        // just now; the shader reads only the text's cells and the atlas's
+        // pictures, within the upload buffer (it clamps them to the text and
+        // the printable characters, and the atlas is made of those).
         unsafe {
             l.ResourceBarrier(&[transition(
                 back,
@@ -786,21 +833,21 @@ impl Overlay {
             l.SetGraphicsRootSignature(&pass.root);
             l.SetPipelineState(&pipeline);
             l.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-            l.SetGraphicsRootShaderResourceView(1, pass.uploads[pass.turn].0.GetGPUVirtualAddress());
+            l.SetGraphicsRootShaderResourceView(1, pass.uploads[pass.turn].buffer.GetGPUVirtualAddress());
             l.OMSetRenderTargets(1, Some(&target), false, None);
             l.RSSetViewports(&[D3D12_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
+                TopLeftX: margin as f32,
+                TopLeftY: margin as f32,
                 Width: w as f32,
                 Height: h as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]);
             l.RSSetScissorRects(&[RECT {
-                left: 0,
-                top: 0,
-                right: w.min(width) as i32,
-                bottom: h.min(height) as i32,
+                left: margin as i32,
+                top: margin as i32,
+                right: (margin + w).min(width) as i32,
+                bottom: (margin + h).min(height) as i32,
             }]);
             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             l.DrawInstanced(3, 1, 0, 0);
@@ -811,6 +858,7 @@ impl Overlay {
 
 #[cfg(test)]
 mod tests {
+    use super::glyphs::{FIRST, GLYPHS};
     use super::*;
 
     fn numbers(v: f64, making: u64) -> Numbers {
@@ -841,13 +889,16 @@ mod tests {
         }
     }
 
-    /// Every line has only characters with a picture, for small, usual,
+    /// The characters of a line as text.
+    fn shown(row: &Row) -> String {
+        cells(row).iter().map(|&(c, _)| c as char).collect()
+    }
+
+    /// Every line has only characters the atlas has, for small, usual,
     /// huge and broken numbers alike; with the sizes of a usual PC no line
-    /// is cut at the box's edge, and there are never more lines than the
-    /// box has.
+    /// is cut at [`COLUMNS`], and there are never more lines than [`ROWS`].
     #[test]
     fn lines_fit_and_can_be_drawn() {
-        let drawable = |c: u8| glyph(c) != glyph(0);
         for v in [
             0.0,
             0.04,
@@ -875,7 +926,7 @@ mod tests {
                             let line = cells(row);
                             assert!(line.len() <= COLUMNS as usize);
                             assert!(
-                                line.iter().all(|&(c, _)| drawable(c)),
+                                line.iter().all(|&(c, _)| (FIRST..FIRST + GLYPHS as u8).contains(&c)),
                                 "{row:?} has a character without a picture"
                             );
                             assert!(row.label.len() < LABEL, "{row:?}");
@@ -900,12 +951,9 @@ mod tests {
             keyed: [None; 3],
             submit: [30.08, 4.42],
         };
-        let shown: Vec<String> = rows(&n, (1920, 1080), (11.9, 89.2), &sampled())
-            .iter()
-            .map(|row| cells(row).iter().map(|&(c, _)| c as char).collect())
-            .collect();
+        let lines: Vec<String> = rows(&n, (1920, 1080), (11.9, 89.2), &sampled()).iter().map(shown).collect();
         assert_eq!(
-            shown,
+            lines,
             [
                 format!("VINA      {BUILD}  0:07:03"),
                 "card      NVIDIA GeForce RTX 5070".to_owned(),
@@ -939,7 +987,7 @@ mod tests {
         // load, RAM; the card's memory unknown.
         let bare: Vec<String> = rows(&n, (1920, 1080), (11.9, 89.2), &Sampled::default())
             .iter()
-            .map(|row| cells(row).iter().map(|&(c, _)| c as char).collect::<String>().trim_end().to_owned())
+            .map(|row| shown(row).trim_end().to_owned())
             .collect();
         assert_eq!(
             bare,
@@ -957,10 +1005,7 @@ mod tests {
         );
         let keyed = Numbers { keyed: [Some(true), Some(false), None], making: 123, ..n };
         let last = rows(&keyed, (1920, 1080), (0.0, 0.0), &Sampled::default()).pop().unwrap();
-        assert_eq!(
-            cells(&last).iter().map(|&(c, _)| c as char).collect::<String>(),
-            "PIPES     123  AB F5:1 F6:0"
-        );
+        assert_eq!(shown(&last), "PIPES     123  AB F5:1 F6:0");
         // Asked to scale without the title's own upscaler: the title's pick.
         let s = Sampled { scale: Some(0.5), own_upscaler: false, ..sampled() };
         let picked = rows(&n, (1920, 1080), (0.0, 0.0), &s);
@@ -997,139 +1042,104 @@ mod tests {
         assert_eq!(&line[..LABEL - 1].iter().map(|&(c, _)| c).collect::<Vec<_>>(), b"a label t");
         assert_eq!(line[LABEL - 1], (b' ', DIM));
         assert_eq!(line[LABEL], (b'x', WHITE));
-        let odd = cells(&Row::new("", "\u{e9}|".to_owned()));
-        assert_eq!(odd[LABEL..].iter().map(|&(c, _)| c).collect::<Vec<_>>(), b"???");
+        // A letter that is not ASCII is one question mark; printable ASCII
+        // is itself.
+        let odd = cells(&Row::new("", "\u{e9}|#\t~".to_owned()));
+        assert_eq!(odd[LABEL..].iter().map(|&(c, _)| c).collect::<Vec<_>>(), b"?|#?~");
     }
 
+    /// The text is a character and its ink a cell, line by line in lines of
+    /// [`COLUMNS`], spaces past a line's end; the widest line is counted.
     #[test]
-    fn a_dot_is_some_540_lines() {
-        assert_eq!(scale(480), 1);
-        assert_eq!(scale(540), 1);
-        assert_eq!(scale(720), 1);
-        assert_eq!(
-            scale(1079),
-            2,
-            "the baseline's picture, drawn one line short"
-        );
-        assert_eq!(scale(1080), 2);
-        assert_eq!(scale(1440), 3);
-        assert_eq!(scale(2160), 4);
-        assert_eq!(scale(1), 1);
-        // At 1080p under a third of the picture's width, and the largest
-        // box under half its height.
-        assert_eq!(size(ROWS, 2), (630, 364));
-        assert_eq!(size(1, 2).1, 22);
-        assert!(size(ROWS, scale(1080)).0 * 3 < 1920 && size(ROWS, scale(1080)).1 * 2 < 1080);
+    fn the_text_is_laid_out_as_the_shader_reads_it() {
+        let rows = [
+            Row::new("fps", "59.9".to_owned()).ink(GREEN),
+            Row::new("", "x".repeat(80)),
+        ];
+        let (laid, widest) = text(&rows);
+        assert_eq!(laid.len(), TEXT_BYTES);
+        assert_eq!(widest, COLUMNS, "the second line, cut");
+        let cell = |x: usize, y: usize| {
+            let at = (y * COLUMNS as usize + x) * 2;
+            (laid[at], laid[at + 1])
+        };
+        assert_eq!(cell(0, 0), (b'f', DIM));
+        assert_eq!(cell(3, 0), (b' ', DIM), "the label's padding");
+        assert_eq!(cell(LABEL, 0), (b'5', GREEN));
+        assert_eq!(cell(LABEL + 4, 0), (b' ', WHITE), "past the line's end");
+        assert_eq!(cell(COLUMNS as usize - 1, 1), (b'x', WHITE));
+        assert_eq!(cell(0, ROWS as usize - 1), (b' ', WHITE));
+        // More lines than the text has are left out.
+        let many: Vec<Row> = (0..ROWS + 3).map(|i| Row::new("", i.to_string())).collect();
+        assert_eq!(text(&many).0.len(), TEXT_BYTES);
+        let atlas = Arc::new(glyphs::dotted(19));
+        let painted = Painted::new(&many, &atlas);
+        assert_eq!(painted.layout, Layout { columns: LABEL as u32 + 2, rows: ROWS, cell: (12, 18) });
+        assert!(Arc::ptr_eq(&painted.atlas, &atlas));
     }
 
+    /// Only the letters are drawn: an ink is opaque where a letter covers a
+    /// pixel whole, partly so at its anti-aliased edge, and leaves the scene
+    /// as it is where no letter is. No box, no outline.
     #[test]
-    fn a_box_is_painted() {
-        let rows = vec![Row::new("I", String::new()), Row::new("", " i".to_owned()).ink(RED)];
-        let painted = dots(&rows);
-        assert_eq!(painted.len(), DOT_BYTES);
-        assert_eq!(DOT_BYTES % 4, 0, "the shader reads whole words");
-        assert!(DOT_BYTES >= (DOTS.0 * DOTS.1) as usize);
-        let at = |x: u32, y: u32| painted[(y * DOTS.0 + x) as usize];
-        // The rim is background; the I's top row (.###.) is lit in its
-        // middle, in the label's dim ink; its first dot is the outline, and
-        // so is the dot above it.
-        assert_eq!(at(0, 0), BACK);
-        assert_eq!(at(RIM + 2, RIM), DIM);
-        assert_eq!(at(RIM + 1, RIM), DIM);
-        assert_eq!(at(RIM, RIM), EDGE);
-        assert_eq!(at(RIM + 2, RIM - 1), EDGE);
-        assert_eq!(at(RIM - 1, RIM - 1), BACK, "no dot of the I is next to it");
-        assert_eq!(at(RIM - 2, RIM), BACK);
-        // The small i, a line and the label column and a cell on, in red:
-        // its dot (row 0, the middle).
-        let column = LABEL as u32 + 1;
-        assert_eq!(at(RIM + column * CELL.0 + 2, RIM + CELL.1), RED);
-        assert_eq!(at(RIM + column * CELL.0 + 2, RIM + CELL.1 + 1), EDGE, "the gap under the dot");
-        // Nothing past a line's end, nor in the last dot of the box.
-        assert_eq!(at(RIM + (column + 1) * CELL.0 + 2, RIM + CELL.1), BACK);
-        assert_eq!(at(DOTS.0 - 1, DOTS.1 - 1), BACK);
-        // The words' padding past the last dot is background too.
-        assert!(painted[(DOTS.0 * DOTS.1) as usize..].iter().all(|d| *d == BACK));
-    }
-
-    /// The background lets 40 % of the scene through; a letter and its
-    /// outline none: a letter is its ink and its outline black over any
-    /// scene.
-    #[test]
-    fn the_background_is_seen_through_and_the_letters_not() {
-        assert_eq!(LOOKS[BACK as usize][3], 0.6);
-        assert_eq!(LOOKS[EDGE as usize], [0.0, 0.0, 0.0, 1.0], "opaque black");
-        for kind in WHITE..KINDS as u8 {
-            assert_eq!(LOOKS[kind as usize][3], 1.0, "kind {kind} is opaque");
+    fn the_letters_alone_are_laid_over_the_scene() {
+        for look in LOOKS {
+            assert_eq!(look[3], 1.0);
         }
-        // The labels are dimmer than the values.
-        assert!(LOOKS[DIM as usize][..3].iter().sum::<f32>() < LOOKS[WHITE as usize][..3].iter().sum::<f32>());
-        // The pipeline's blending: the dot's colour by its alpha, the scene
-        // by one minus it (`blending`).
+        // The labels are dimmer than the values, and every ink is light.
+        let sum = |ink: u8| LOOKS[ink as usize][..3].iter().sum::<f32>();
+        assert!(sum(DIM) < sum(WHITE));
+        assert!(LOOKS.iter().all(|look| look[..3].iter().copied().fold(0.0, f32::max) >= 0.75));
+        // The pipeline's blending: the ink by its cover, the scene by one
+        // minus it (`blending`).
         let b = blending().RenderTarget[0];
         assert!(b.BlendEnable.as_bool());
         assert_eq!((b.SrcBlend, b.DestBlend, b.BlendOp), (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD));
         assert_eq!(b.RenderTargetWriteMask, 7, "red, green and blue; not alpha");
-        let over = |kind: u8, scene: f32| {
-            let [red, .., alpha] = LOOKS[kind as usize];
+        let over = |ink: u8, cover: f32, scene: f32| {
+            let [red, .., alpha] = LOOKS[ink as usize];
+            let alpha = alpha * cover;
             red * alpha + scene * (1.0 - alpha)
         };
         for scene in [0.0, 0.25, 0.5, 1.0] {
-            assert_eq!(over(WHITE, scene), LOOKS[WHITE as usize][0]);
-            assert_eq!(over(EDGE, scene), 0.0);
-            assert!((over(BACK, scene) - (0.03 * 0.6 + scene * 0.4)).abs() < 1e-6);
+            assert_eq!(over(WHITE, 0.0, scene), scene, "no letter: the scene");
+            assert_eq!(over(WHITE, 1.0, scene), LOOKS[WHITE as usize][0], "a letter: its ink");
+            assert!((over(WHITE, 0.5, scene) - (0.95 * 0.5 + scene * 0.5)).abs() < 1e-6);
         }
     }
 
-    /// Every dot of a letter is its ink, and every dot next to one (its
-    /// outline) opaque black; every other dot is the background.
     #[test]
-    fn letters_and_their_outlines_are_opaque() {
-        let rows = vec![
-            Row::new("fps", "59.9  FRAME 16.7 ms".to_owned()).ink(GREEN),
-            Row::new("8", "8".repeat(COLUMNS as usize)),
-            Row::new("", String::new()),
-            Row::new("W.M/-*", "PIPELINES being made 123 %'".to_owned()),
-        ];
-        let grid: Vec<Vec<(u8, u8)>> = rows.iter().map(cells).collect();
-        let painted = dots(&rows);
-        let (width, height) = DOTS;
-        for y in 0..height {
-            for x in 0..width {
-                let near = (y.saturating_sub(1)..=(y + 1).min(height - 1))
-                    .any(|y| (x.saturating_sub(1)..=(x + 1).min(width - 1)).any(|x| lit(&grid, x, y).is_some()));
-                let want = match lit(&grid, x, y) {
-                    Some(ink) => ink,
-                    None if near => EDGE,
-                    None => BACK,
-                };
-                assert_eq!(painted[(y * width + x) as usize], want, "the dot at {x}, {y}");
-            }
-        }
-        // The outline fits inside the rim: the box's outer ring of dots is
-        // background whatever the text.
-        let ring = |x: u32, y: u32| painted[(y * width + x) as usize];
-        for x in 0..width {
-            assert_eq!(ring(x, 0), BACK);
-            assert_eq!(ring(x, height - 1), BACK);
-        }
-        for y in 0..height {
-            assert_eq!(ring(0, y), BACK);
-            assert_eq!(ring(width - 1, y), BACK);
-        }
+    fn the_margin_follows_the_height() {
+        assert_eq!(margin(1080), 9);
+        assert_eq!(margin(1079), 9);
+        assert_eq!(margin(2160), 18);
+        assert_eq!(margin(0), 2);
     }
 
-    /// The root constants are as the shader's `Box` has them: the scale,
-    /// the box's dots, the kinds, then each kind's colour and alpha.
+    /// The text at 1080p, with the letters GDI draws, takes under a third
+    /// of the picture's width and under half its height.
+    #[test]
+    fn the_text_fits_the_picture() {
+        let atlas = Atlas::new(glyphs::em(1080));
+        assert!(margin(1080) + COLUMNS * atlas.cell.0 < 1920 / 3, "{:?}", atlas.cell);
+        assert!(margin(1080) + ROWS * atlas.cell.1 < 1080 / 2, "{:?}", atlas.cell);
+        assert!(TEXT_BYTES + atlas.cover.len() <= UPLOAD_BYTES);
+    }
+
+    /// The root constants are as the shader's `Text` has them: the corner,
+    /// the cell, the text's columns and lines, where the atlas starts, the
+    /// inks, then each ink's colour and alpha.
     #[test]
     fn the_constants_are_laid_out_as_the_shader_reads_them() {
-        let c = constants(2);
-        assert_eq!(&c[..4], &[2, DOTS.0, DOTS.1, KINDS as u32]);
-        let looks: Vec<f32> = c[4..].iter().map(|v| f32::from_bits(*v)).collect();
+        let c = constants((9, 9), (10, 22));
+        assert_eq!(&c[..8], &[9, 9, 10, 22, COLUMNS, ROWS, TEXT_BYTES as u32, INKS as u32]);
+        let looks: Vec<f32> = c[8..].iter().map(|v| f32::from_bits(*v)).collect();
         assert_eq!(looks, LOOKS.concat());
-        assert_eq!(DOTS, (315, 182));
         assert!(SOURCE.contains(&format!("num32BitConstants = {}", c.len())));
-        assert!(SOURCE.contains(&format!("float4 looks[{KINDS}]")));
+        assert!(SOURCE.contains(&format!("float4 looks[{INKS}]")));
+        // The printable characters, as the atlas has them.
+        assert!(SOURCE.contains(&format!("clamp(byte_at(i), {}u, {}u) - {}u", FIRST, FIRST + GLYPHS as u8 - 1, FIRST)));
+        assert_eq!(TEXT_BYTES, 1664);
     }
 
     /// The draw's shaders compile, and the pixel shader carries the root
@@ -1142,27 +1152,5 @@ mod tests {
         assert!(ps.is_ok(), "{ps:?}");
         // The root signature's part of the compiled container.
         assert!(ps.unwrap().windows(4).any(|w| w == b"RTS0"));
-    }
-
-    /// A lit dot of the largest box lies inside it, so none is cut off: the
-    /// last column's and the last line's dots are within it.
-    #[test]
-    fn the_last_cell_is_inside_the_box() {
-        let full: Vec<Vec<(u8, u8)>> = (0..ROWS).map(|_| vec![(b'8', WHITE); COLUMNS as usize]).collect();
-        let (width, height) = size(ROWS, 1);
-        let last = (RIM + (COLUMNS - 1) * CELL.0, RIM + (ROWS - 1) * CELL.1);
-        // The 8's top row is lit in its middle three dots, its bottom row too.
-        assert!(lit(&full, last.0 + 1, last.1).is_some());
-        assert!(lit(&full, last.0 + 3, last.1 + GLYPH.1 - 1).is_some());
-        assert_eq!(
-            (last.0 + GLYPH.0 + RIM, last.1 + GLYPH.1 + RIM),
-            (width, height)
-        );
-        // Past the last column and the last line nothing is lit.
-        assert!(lit(&full, width, RIM).is_none());
-        assert!(lit(&full, RIM, height).is_none());
-        // A box of fewer lines ends below its last line, as the largest does.
-        let (_, three) = size(3, 1);
-        assert_eq!(three, RIM + 2 * CELL.1 + GLYPH.1 + RIM);
     }
 }
