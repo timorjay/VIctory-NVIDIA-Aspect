@@ -29,6 +29,9 @@ mod heap_sweep;
 mod heap_sweep_tests;
 mod roots;
 mod stage_time;
+// What the pass over textures picked by index did with each slot, for the
+// frame line.
+mod heap_outcomes;
 // `VICTORY_SAMPLE_MASK_RESET`: a pipeline set ends the sample mask; and the
 // order the title sets the two in, for the frame line.
 mod mask_reset;
@@ -560,6 +563,7 @@ static BOUND: [crate::striped::Striped; 3] = [const { crate::striped::Striped::n
 pub(crate) fn bind_line(frames: f64) {
     crate::indirect::lean::line(frames);
     stage_time::line(frames);
+    heap_outcomes::line(frames);
     mask_reset::line(frames);
     let [set, skipped, scratch] = std::array::from_fn(|i| BOUND[i].take() as f64 / frames);
     let [kept, made] = std::array::from_fn(|i| DIRECT[i].take() as f64 / frames);
@@ -3211,7 +3215,11 @@ impl State {
         // (What it took and did not get to is left in `due`, for the frame
         // line.)
         let mut due = due.into_iter();
+        // (Each slot's time by how it ended, for the frame line.)
+        use heap_outcomes::Outcome;
+        let mut slots = heap_outcomes::Slots::default();
         for (index, write) in due.by_ref() {
+            slots.turn();
             let knew = known.next();
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
@@ -3256,8 +3264,9 @@ impl State {
             if let Some((at, len, print, looks, uploaded, mapped)) = checked {
                 // Of one uploaded partly mapped: its mapping as it was too.
                 let same_mapping = mapped == 0 || crate::texture::mapped_bytes(at as *const u8, len as usize) == mapped;
-                if same_mapping && crate::texture::fingerprint(at, len) == print {
+                if same_mapping && heap_outcomes::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    slots.ended(Outcome::Unchanged);
                     // A slot found changed lately is looked at every frame
                     // (`VICTORY_RECHECK_HOT=1`, [`hot`]).
                     let (wait, looks) = next_look_at(hot(heap_key, index, frame), looks, at);
@@ -3269,6 +3278,7 @@ impl State {
                     continue;
                 }
                 changed_in_place = mapped != 0;
+                heap_outcomes::recheck_changed();
                 if recheck_soon() {
                     again_in = 1;
                 }
@@ -3307,6 +3317,7 @@ impl State {
                 // ([`full_refuse_early`]).
                 if !room && full_refuse_early() && refused_before_looking(host.made(index), &resource, small_made, memory) {
                     refused += 1;
+                    slots.ended(Outcome::NoRoom);
                     if full_card_pass() {
                         tells.tell(index, write, Told::Held(frame + most));
                         if refused > 1024 {
@@ -3323,6 +3334,7 @@ impl State {
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
                     tells.tell(index, write, Told::Later(frame, most));
+                    slots.ended(Outcome::Unmapped);
                     continue;
                 }
                 host.texture_slot_here(index);
@@ -3331,6 +3343,7 @@ impl State {
                     if !changed_in_place && mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         tells.tell(index, write, Told::Later(frame, most));
+                        slots.ended(Outcome::Waiting);
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {
@@ -3348,6 +3361,7 @@ impl State {
                 && !crate::resource::title_fills(object as This)
             {
                 tells.tell(index, write, Told::Done(None));
+                slots.ended(Outcome::HostsOwn);
                 continue;
             }
             // From here on a host texture is made: not without room. The
@@ -3374,6 +3388,7 @@ impl State {
                 let small = !has_its_texture && make_small_for(heap, index, &mut small_made, memory);
                 if !has_its_texture && !small {
                     refused += 1;
+                    slots.ended(Outcome::NoRoom);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -3424,6 +3439,7 @@ impl State {
                 _ => {
                     at_once();
                     tells.tell(index, write, Told::Done(None));
+                    slots.ended(Outcome::NoTexture);
                     continue;
                 }
             };
@@ -3433,6 +3449,7 @@ impl State {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 tells.tell(index, write, Told::Done(None));
+                slots.ended(Outcome::HostsOwn);
                 continue;
             }
             // A texture that has a staging buffer now is one draws read
@@ -3456,7 +3473,7 @@ impl State {
                 };
                 match span.filter(|_| heap_recheck()) {
                     Some((at, len)) => {
-                        let print = crate::texture::fingerprint(at, len);
+                        let print = heap_outcomes::fingerprint(at, len);
                         Told::Recheck(frame + again_in, (at, len, print, 0, frame, mapped))
                     }
                     None => Told::Done(again),
@@ -3479,6 +3496,7 @@ impl State {
                 let again = partly.map(|(_, _, mapped)| (frame + 1, mapped));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 tells.tell(index, write, recheck(again, memory));
+                slots.ended(Outcome::Same);
                 continue;
             }
             // The first upload of a texture no list has used: on a queue of
@@ -3561,6 +3579,7 @@ impl State {
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
                 tells.tell(index, write, Told::Done(again));
+                slots.ended(Outcome::Tabled);
                 continue;
             }
             // Uploaded: the list holds the staging buffer until it has run;
@@ -3587,7 +3606,9 @@ impl State {
             // Uploaded whole (or partly, `VICTORY_RECHECK_PARTLY`): looked at
             // again (see above).
             tells.tell(index, write, recheck(again, memory));
+            slots.ended(if ahead.is_some() { Outcome::Ahead } else { Outcome::Staged });
         }
+        slots.done();
         // Told before anything after the loop looks at the queue.
         tells.flush();
         // (Stopped for want of time if the bytes were not spent.)
