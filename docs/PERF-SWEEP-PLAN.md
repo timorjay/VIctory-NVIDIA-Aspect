@@ -595,7 +595,7 @@ night's set the wait chain alternates between the card (7-19 ms of a 28-29 ms ch
 | 2 | Small fills that wait 8-33 ms for a whole flight: built (`SMALL_FILL_ON_CARD`, off); in play 94 % stand behind a copy that `FORWARD_PLACED` covers: both for the playtest on F-keys | p95 hitches (0.05-0.1 a frame), in play only |
 | 3 | Far tables made cheaper (views the driver makes: 1,182 a frame; views listed 1,308) | the recording threads' largest cost |
 | 4 | The playtest: weather pipeline made outdoors, cloud holes (mask counters), floor flashing, the picture switches (`PACKED_WORD_STORE`, `SHADOW_RAYS_OCCLUDED`, `SAMPLE_MASK_RESET`) on F5-F7, the new overlay | what the test spot cannot show |
-| 5 | Ray-tracing route freezes; long-run memory switches; SandBar's `ARENA_UPLOAD`, `PRESENT_PACE`; the guard-free set (M2) | built or listed, unmeasured |
+| 5 | Ray-tracing route freezes; long-run memory switches; SandBar's `PRESENT_PACE`; the guard-free set (M2). `ARENA_UPLOAD` ported but parked on local branch `parked-arena-upload`: the title's GPU reservation is no big refresh source here (its pages sent up: under 1.6 MB in the whole session) and the CPU writes its pages through other views untold (~160 faults a frame) | built or listed, unmeasured |
 
 ## 5. Log
 
