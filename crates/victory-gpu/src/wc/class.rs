@@ -8,7 +8,9 @@
 //! coherent (`0x22004`, about 2.5 GB) and write-combined (`0x2404`, about
 //! 2.2 GB). `crate::wc` keeps only the write-combined regions; here the
 //! protection of all of it is kept (by `title_memory_protected` and the
-//! parts of split placeholders, `title_memory_class`), and every declared
+//! parts of split placeholders, `title_memory_class`: write-combined memory
+//! is counted apart by which of the two it came by, since only the first
+//! makes a region `WC_NO_BACK` leaves ranges in), and every declared
 //! range compared after a submission is counted by the class its start
 //! lies in and by its size (under 64 KiB, under `VICTORY_WC_NO_BACK_KB`,
 //! that or more): ranges, bytes compared, bytes fetched from the card (the
@@ -49,13 +51,18 @@ pub(crate) enum Class {
     Cached = 2,
     /// GPU read-write, coherent (`0x22004`).
     Coherent = 3,
-    /// GPU read-write, write-combined on the CPU (`0x2404`).
+    /// GPU read-write, write-combined on the CPU (`0x2404`), asked for as
+    /// memory of its own: inside a write-combined region (`crate::wc`).
     WriteCombined = 4,
-    /// GPU access other than read-write (read-only, execute), or uncached.
-    Other = 5,
+    /// The same, asked for as a part of a split placeholder (the 32-bit
+    /// graphics heap's 47 MB part): in no write-combined region.
+    WriteCombinedPart = 5,
+    /// GPU access other than read-write (read-only, execute), or uncached
+    /// (by the CPU, or by the GPU: the title's sync page).
+    Other = 6,
 }
 
-const CLASSES: usize = 6;
+const CLASSES: usize = 7;
 
 /// The names the frame line gives [`Class`]es, in their order.
 const NAMES: [&str; CLASSES] = [
@@ -63,24 +70,36 @@ const NAMES: [&str; CLASSES] = [
     "CPU-only (0x4)",
     "cached GPU-noncoherent (0x2004)",
     "coherent (0x22004)",
-    "write-combined (0x2404)",
+    "write-combined inside a write-combined region (0x2404)",
+    "write-combined parts of split placeholders (0x2404)",
     "GPU read-only and other",
 ];
 
 /// The console's GPU access bits (`PAGE_GRAPHICS_NOACCESS` 0x800,
 /// `_READONLY` 0x1000, `_READWRITE` 0x2000, `_EXECUTE` 0x4000,
 /// `_EXECUTE_READ` 0x8000, `_EXECUTE_READWRITE` 0x10000), those that let
-/// it write, coherence, and the CPU's uncached bit.
+/// it write, coherence, the CPU's uncached bit, and the GPU's (the title's
+/// sync page, 0x42404, which its CPU reads: never write-combined here).
 const GPU_ANY: u32 = 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
 const GPU_WRITE: u32 = 0x2000 | 0x1_0000;
 const COHERENT: u32 = 0x2_0000;
 const UNCACHED: u32 = 0x200;
+const GPU_UNCACHED: u32 = 0x4_0000;
 
-/// The class of memory asked for with `protect`.
-pub(crate) fn of(protect: u32) -> Class {
+/// The class of memory asked for with `protect`; `part`: as a part of a
+/// split placeholder.
+pub(crate) fn of(protect: u32, part: bool) -> Class {
+    match of_asked(protect) {
+        Class::WriteCombined if part => Class::WriteCombinedPart,
+        class => class,
+    }
+}
+
+/// [`of`] whichever way it was asked for.
+fn of_asked(protect: u32) -> Class {
     if protect & GPU_ANY == 0 {
         Class::CpuOnly
-    } else if protect & GPU_WRITE == 0 || protect & UNCACHED != 0 {
+    } else if protect & GPU_WRITE == 0 || protect & (UNCACHED | GPU_UNCACHED) != 0 {
         Class::Other
     } else if protect & WRITE_COMBINE != 0 {
         Class::WriteCombined
@@ -110,34 +129,35 @@ fn bucket(len: u64, least: u64) -> usize {
 /// What a declared range is counted as: its class and size.
 pub(crate) type Kind = (Class, usize);
 
-/// The protection asked for, for all title memory seen: start -> (end,
-/// protection); no two touch the same byte.
-static PROTECTIONS: RwLock<BTreeMap<u64, (u64, u32)>> = RwLock::new(BTreeMap::new());
+/// The class of all title memory seen, by the protection asked for: start
+/// -> (end, class); no two touch the same byte.
+static PROTECTIONS: RwLock<BTreeMap<u64, (u64, Class)>> = RwLock::new(BTreeMap::new());
 
 /// `[from, to)` taken out of `map`: what it overlaps keeps its parts before
 /// and after it.
-fn cut(map: &mut BTreeMap<u64, (u64, u32)>, from: u64, to: u64) {
-    let hit: Vec<(u64, u64, u32)> =
-        map.range(..to).rev().take_while(|&(_, &(end, _))| end > from).map(|(&s, &(e, p))| (s, e, p)).collect();
-    for (start, end, protect) in hit {
+fn cut(map: &mut BTreeMap<u64, (u64, Class)>, from: u64, to: u64) {
+    let hit: Vec<(u64, u64, Class)> =
+        map.range(..to).rev().take_while(|&(_, &(end, _))| end > from).map(|(&s, &(e, c))| (s, e, c)).collect();
+    for (start, end, class) in hit {
         map.remove(&start);
         if start < from {
-            map.insert(start, (from, protect));
+            map.insert(start, (from, class));
         }
         if end > to {
-            map.insert(to, (end, protect));
+            map.insert(to, (end, class));
         }
     }
 }
 
-/// The title asked for `[from, to)` as `protect`.
-pub(crate) fn protected(from: u64, to: u64, protect: u32) {
+/// The title asked for `[from, to)` as `protect`; `part`: as a part of a
+/// split placeholder (`title_memory_class`).
+pub(crate) fn protected(from: u64, to: u64, protect: u32, part: bool) {
     if from >= to {
         return;
     }
     let mut map = PROTECTIONS.write().unwrap_or_else(|e| e.into_inner());
     cut(&mut map, from, to);
-    map.insert(from, (to, protect));
+    map.insert(from, (to, of(protect, part)));
 }
 
 /// The title let `[from, to)` go; `whole`: a release of the allocation at
@@ -153,7 +173,7 @@ pub(crate) fn class_at(at: usize) -> Class {
     let at = at as u64;
     let map = PROTECTIONS.read().unwrap_or_else(|e| e.into_inner());
     match map.range(..=at).next_back() {
-        Some((_, &(end, protect))) if at < end => of(protect),
+        Some((_, &(end, class))) if at < end => class,
         _ => Class::Unknown,
     }
 }
@@ -177,9 +197,10 @@ static WRITTEN: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// A declared range `[from, from + len)` (title addresses) is compared
 /// after a submission (on the card, or on the CPU for a copy in the PC's
-/// memory): counted, and what it counts as.
+/// memory): counted (and in [`SPANS`] if it spans classes), and what it
+/// counts as.
 pub(crate) fn compared(from: usize, len: usize) -> Kind {
-    let kind = (class_at(from), bucket(len as u64, super::least()));
+    let kind = (spans(from as u64, from.saturating_add(len) as u64), bucket(len as u64, super::least()));
     let s = &STATS[kind.0 as usize][kind.1];
     s[RANGES].fetch_add(1, Ordering::Relaxed);
     s[COMPARED].fetch_add(len as u64, Ordering::Relaxed);
@@ -252,28 +273,88 @@ impl Tally {
 /// whole heap reaches over all of them).
 fn split(from: u64, to: u64) -> [u64; CLASSES] {
     let mut out = [0u64; CLASSES];
+    walk(from, to, |start, end, class| out[class as usize] += end - start);
+    out
+}
+
+/// `piece` called for each piece of `[from, to)` in order, cut to it, with
+/// the class of the memory it lies in (memory of no known class between
+/// parts and around them is a piece too). Pieces of one class may follow
+/// one another.
+fn walk(from: u64, to: u64, mut piece: impl FnMut(u64, u64, Class)) {
     if from >= to {
-        return out;
+        return;
     }
     let map = PROTECTIONS.read().unwrap_or_else(|e| e.into_inner());
     // From the part that holds `from` (if one does) on.
     let first = map.range(..=from).next_back().map_or(from, |(&start, _)| start);
     let mut at = from;
-    for (&start, &(end, protect)) in map.range(first..to) {
+    for (&start, &(end, class)) in map.range(first..to) {
         if end <= at {
             continue;
         }
         let start = start.max(at);
-        out[Class::Unknown as usize] += start - at;
+        if start > at {
+            piece(at, start, Class::Unknown);
+        }
         let end = end.min(to);
-        out[of(protect) as usize] += end - start;
+        piece(start, end, class);
         at = end;
         if at >= to {
             break;
         }
     }
-    out[Class::Unknown as usize] += to.saturating_sub(at);
-    out
+    if at < to {
+        piece(at, to, Class::Unknown);
+    }
+}
+
+/// Since the last frame line, of the declared ranges compared whose bytes
+/// lie in memory of more than one class (memory of no known class counts
+/// as one): [0] ranges, [1] their bytes, [2] their bytes write-combined
+/// inside a region, [3] in write-combined parts of split placeholders, [4]
+/// in write-combined pieces (of either kind, those that touch joined, the
+/// title's sync page in none) of `VICTORY_WC_NO_BACK_KB` or more: what
+/// cutting such a range by the class of each piece would leave on the card
+/// under `WC_NO_BACK`'s rule (the rest would be compared).
+static SPANS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The class of the memory at `from` (a declared range `[from, to)`'s, as
+/// [`compared`] counts it); counted in [`SPANS`] if the range spans
+/// classes. (The 32-bit graphics heap's parts lie in a row, read-only,
+/// write-combined and cached, and views over the heap are declared whole:
+/// some 140 to 170 MB a range.)
+fn spans(from: u64, to: u64) -> Class {
+    let least = super::least().max(1);
+    let (mut first, mut many) = (None, false);
+    let mut bytes = [0u64; CLASSES];
+    // The write-combined piece being walked, and those of `least` or more.
+    let (mut run, mut big) = (0u64, 0u64);
+    walk(from, to, |start, end, class| {
+        let first = *first.get_or_insert(class);
+        many |= class != first;
+        bytes[class as usize] += end - start;
+        if matches!(class, Class::WriteCombined | Class::WriteCombinedPart) {
+            run += end - start;
+        } else {
+            if run >= least {
+                big += run;
+            }
+            run = 0;
+        }
+    });
+    if run >= least {
+        big += run;
+    }
+    if many {
+        let wc = |c: Class| bytes[c as usize];
+        for (i, n) in [1, to - from, wc(Class::WriteCombined), wc(Class::WriteCombinedPart), big].into_iter().enumerate() {
+            if n > 0 {
+                SPANS[i].fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+    first.unwrap_or(Class::Unknown)
 }
 
 /// Since the last frame line, of the big declared ranges (the last size)
@@ -507,6 +588,22 @@ pub(crate) fn line(frames: f64) {
             written[c] as f64 / 1048576.0 / frames,
         ));
     }
+    let spanning = SPANS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if spanning[0] > 0 {
+        let mb = |n: u64| n as f64 / 1048576.0 / frames;
+        tracing::info!(
+            "declared ranges compared per frame over memory of more than one class (plan M5; no known class counts as one): {:.1}, \
+             {:.1} MB; of them {:.1} MB write-combined inside a write-combined region, {:.1} MB write-combined in parts of split \
+             placeholders, {:.1} MB in write-combined pieces of {} KiB or more (what VICTORY_WC_NO_BACK's rule would leave on the \
+             card, the ranges cut by the class of each piece)",
+            spanning[0] as f64 / frames,
+            mb(spanning[1]),
+            mb(spanning[2]),
+            mb(spanning[3]),
+            mb(spanning[4]),
+            super::least() >> 10,
+        );
+    }
     if !parts.is_empty() {
         tracing::info!(
             "copy-backs of shader writes by memory class per frame (plan M5; declared ranges under 64 KiB / under {} KiB / that or more, \
@@ -553,6 +650,7 @@ mod tests {
     fn classes_of_the_titles_protections() {
         for (protect, class) in [
             (0x4, Class::CpuOnly),
+            (0x4_2404, Class::Other), // the title's sync page: not cached by the GPU
             (0x2004, Class::Cached),
             (0x22004, Class::Coherent),
             (0x2404, Class::WriteCombined),
@@ -563,8 +661,12 @@ mod tests {
             (0x1_0004, Class::Cached), // GPU execute-read-write
             (0x404, Class::CpuOnly),
         ] {
-            assert_eq!(of(protect), class, "{protect:#x}");
+            assert_eq!(of(protect, false), class, "{protect:#x}");
         }
+        // Parts of split placeholders: write-combined ones apart.
+        assert_eq!(of(0x2404, true), Class::WriteCombinedPart);
+        assert_eq!(of(0x2004, true), Class::Cached);
+        assert_eq!(of(0x4_2404, true), Class::Other);
     }
 
     #[test]
@@ -593,10 +695,10 @@ mod tests {
     fn protections_follow_the_titles_calls() {
         let base = 0x7b00_0000_0000usize;
         let at = |o: usize| (base + o) as u64;
-        protected(at(0), at(0x100_0000), 0x2004);
+        protected(at(0), at(0x100_0000), 0x2004, false);
         assert_eq!(class_at(base + 0x80_0000), Class::Cached);
         // A commit inside it of another kind, as the 32-bit heap's parts.
-        protected(at(0x10_0000), at(0x20_0000), 0x2404);
+        protected(at(0x10_0000), at(0x20_0000), 0x2404, false);
         assert_eq!(class_at(base + 0xf_ffff), Class::Cached);
         assert_eq!(class_at(base + 0x10_0000), Class::WriteCombined);
         assert_eq!(class_at(base + 0x20_0000), Class::Cached);
@@ -620,12 +722,13 @@ mod tests {
         let base = 0x7c00_0000_0000u64;
         // The 32-bit graphics heap's layout: read-only, write-combined,
         // cached, then nothing known.
-        protected(base, base + 0x100, 0x8404);
-        protected(base + 0x100, base + 0x300, 0x2404);
-        protected(base + 0x300, base + 0x700, 0x2004);
+        protected(base, base + 0x100, 0x8404, true);
+        protected(base + 0x100, base + 0x300, 0x2404, true);
+        protected(base + 0x300, base + 0x700, 0x2004, true);
         let s = split(base + 0x80, base + 0x800);
         assert_eq!(s[Class::Other as usize], 0x80);
-        assert_eq!(s[Class::WriteCombined as usize], 0x200);
+        assert_eq!(s[Class::WriteCombinedPart as usize], 0x200);
+        assert_eq!(s[Class::WriteCombined as usize], 0);
         assert_eq!(s[Class::Cached as usize], 0x400);
         assert_eq!(s[Class::Unknown as usize], 0x100);
         assert_eq!(s.iter().sum::<u64>(), 0x780);
@@ -634,10 +737,30 @@ mod tests {
         assert_eq!(split(base - 0x40, base)[Class::Unknown as usize], 0x40);
         assert_eq!(split(base + 0x10, base + 0x10), [0; CLASSES]);
         // A hole between two parts.
-        protected(base + 0x900, base + 0xa00, 0x2004);
+        protected(base + 0x900, base + 0xa00, 0x2004, false);
         let s = split(base + 0x6f0, base + 0x910);
         assert_eq!((s[Class::Cached as usize], s[Class::Unknown as usize]), (0x20, 0x200));
         unprotected(base, base + 0xa00, false);
+    }
+
+    /// A range over the 32-bit heap's parts spans classes; its write-combined
+    /// pieces of the least size or more are what a cut by class would leave.
+    #[test]
+    fn ranges_over_classes_are_counted_with_their_write_combined_pieces() {
+        let base = 0x7a00_0000_0000u64;
+        let mb = 1u64 << 20;
+        protected(base, base + mb, 0x8404, true);
+        protected(base + mb, base + 3 * mb, 0x2404, true);
+        protected(base + 3 * mb, base + 5 * mb, 0x2004, true);
+        let before = SPANS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(spans(base + mb / 2, base + 4 * mb), Class::Other, "the class of its start");
+        assert_eq!(spans(base + 3 * mb, base + 4 * mb), Class::Cached, "inside one part: not counted");
+        let after = SPANS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let added: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+        // (Tests run at once and share the counters: at least what this one adds.)
+        assert!(added[0] >= 1 && added[1] >= 3 * mb + mb / 2, "{added:?}");
+        assert!(added[3] >= 2 * mb && added[4] >= 2 * mb, "{added:?}");
+        unprotected(base, base + 5 * mb, false);
     }
 
     #[test]
