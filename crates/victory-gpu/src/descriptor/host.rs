@@ -16,6 +16,7 @@ use crate::host::host;
 mod by_resource;
 pub(crate) mod cbv;
 pub(crate) mod copies;
+pub(crate) mod far;
 mod hint;
 mod keep;
 pub(crate) mod read_once;
@@ -301,6 +302,10 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// Tables reaching past the host heap's end kept across lists and frames
+    /// (`VICTORY_FAR_TABLES`), in dynamic slots taken for them at the first
+    /// one ([`far`]).
+    far: far::Place,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -2399,6 +2404,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            far: far::Place::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -8710,9 +8716,14 @@ fn texture_stamp(this: crate::object::This) -> Option<Stamp> {
 }
 
 /// The ids of the copies a buffer view `view` is found on and made on now
-/// (as [`make_twinned`] finds them).
+/// (as [`make_twinned`] finds them). With `VICTORY_CBV_IN_PLACE` a constant
+/// buffer view is a raw view of its bytes, made from two copies the same way
+/// ([`cbv::copies`]); far tables keep such views with a stamp ([`far`]).
 fn buffer_copies(view: &View) -> Option<(u64, u64)> {
     const BUFFER: u32 = 1;
+    if let &View::Constant(address, size) = view {
+        return if cbv::on() { cbv::copies(address, size) } else { None };
+    }
     let (found, home) = match view {
         View::Shader(r, Some(desc)) => {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
@@ -8924,6 +8935,7 @@ static STAMPED_HELD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stamped_line(frames: f64) {
     by_resource::line(frames);
+    far::line(frames);
     let [same, renewed, buffer, texture, missing, evicted, unkept, full] = std::array::from_fn(|i| STAMPED[i].take() as f64 / frames);
     if same + renewed + buffer + texture + missing + evicted == 0.0 {
         return;

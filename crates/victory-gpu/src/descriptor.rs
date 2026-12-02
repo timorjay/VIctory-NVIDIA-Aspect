@@ -922,6 +922,26 @@ pub(crate) fn release_dynamic_all(tables: &[(usize, u32, u32)]) {
     }
 }
 
+/// The lists' binds of far tables kept (title heap, copy; `host::far::bind`)
+/// end: their lists have run, are reset or released, as for their dynamic
+/// slots ([`release_dynamic`]); the copies' slots may be made again.
+#[cfg(windows)]
+pub(crate) fn release_far(binds: &[(usize, u32)]) {
+    if binds.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for run in binds.chunk_by(|a, b| a.0 == b.0) {
+        let heap = run[0].0;
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host::far::release(host, run.iter().map(|&(_, id)| id));
+        }
+    }
+}
+
 /// Whether a list's dynamic slots, once its submission has run
 /// ([`crate::draw::State::tables_done`]), are given back on a thread of their
 /// own, `victory-slots`, not on the thread that finished the submission
@@ -1406,7 +1426,7 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
 /// view whole ([`constant_words`]): [`view_at`] reads it from the words
 /// alone, and it is always a [`View::Constant`].
 #[cfg_attr(not(windows), allow(dead_code))]
-fn names_constant(words: [u32; 3]) -> bool {
+pub(crate) fn names_constant(words: [u32; 3]) -> bool {
     words[2] >> KIND_SHIFT == CONSTANT
 }
 
