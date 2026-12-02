@@ -1433,7 +1433,13 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    // (A shader resource view: a mesh's vertex stream, as a rule, which
+    // `VICTORY_STREAM_BOUND` ends at the next texture.)
+    let shadow = if srv {
+        crate::shadow::streams::find_stream(address)?
+    } else {
+        crate::shadow::find(address, 1)?
+    };
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -2071,8 +2077,13 @@ impl State {
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
+            // (As a root shader resource view finds it, `VICTORY_STREAM_BOUND`
+            // or not: asked without a length, it made the cell's whole window
+            // beside a bounded stream's. Windows begin on 64 KiB, so either
+            // copy gives the same bytes; a root UAV's address in a title
+            // buffer finds the buffer's copy either way.)
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                Some(&Root::View(address)) => crate::shadow::streams::find_stream_again(address).map_or(0, |s| {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                     ((s.gpu(address) - base) & 15) as u32
@@ -2759,7 +2770,10 @@ impl State {
                 *index
             }
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                // (The slot keeps the copy found now, and its view that
+                // copy's range, whatever a later ask of the address would
+                // find: `VICTORY_STREAM_BOUND` may end it elsewhere.)
+                let shadow = address.and_then(|a| crate::shadow::streams::find_stream(a).map(|s| (a, s)));
                 let Some(index) = take_slots(&mut self.dynamic, &mut self.block, key.0, host, 1) else {
                     return false;
                 };

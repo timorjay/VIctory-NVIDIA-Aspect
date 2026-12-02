@@ -33,6 +33,9 @@ mod memo;
 // (`VICTORY_RANGE_MEMO`, after Stas Darevskiy).
 mod ranges;
 pub(crate) mod rebar;
+// Root views' vertex streams bounded at the next texture in use
+// (VICTORY_STREAM_BOUND, after SandBar-developer).
+pub(crate) mod streams;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -9103,6 +9106,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: &mut (u64, 
         note(shadow);
         return Some(shadow.clone());
     }
+    // (Counted for a root view's stream that asked for it: `streams::line`.)
+    #[cfg(feature = "diagnostics")]
+    streams::made(len);
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::inplace::place_for(start, len, true) {
@@ -9258,8 +9264,11 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// With the frame line: the buffer views that got a copy of their own
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
-/// Nothing while there are none.
+/// Nothing while there are none. (Diagnostics builds: first the line of
+/// root views' streams, [`streams::line`].)
 pub(crate) fn exact_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    streams::line(frames);
     let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
