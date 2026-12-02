@@ -120,12 +120,19 @@ pub(crate) fn cuts() -> bool {
     waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
 }
 
-/// Diagnostics (`VICTORY_CARD_SPANS`, `crate::host::spans`): what this
-/// thread sends to the card until the guard is dropped is the work of the
-/// title's queue at `q` (a live queue: its caller holds what it was given).
+/// Diagnostics (`VICTORY_CARD_SPANS`, `crate::host::spans`; the waits for
+/// flights by queue, `crate::host::in_air`): what this thread sends to the
+/// card until the guards are dropped is the work of the title's queue at `q`
+/// (a live queue: its caller holds what it was given).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn sending_for(q: usize) -> crate::host::spans::Sending {
-    crate::host::spans::from_queue(queue(q as This).kind)
+pub(crate) fn sending_for(q: usize) -> (crate::host::spans::Sending, crate::host::in_air::Sending) {
+    (crate::host::spans::from_queue(queue(q as This).kind), crate::host::in_air::from_queue(q))
+}
+
+/// Diagnostics: the list type of the title's queue at `q` (a live queue).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn kind_of(q: usize) -> u32 {
+    queue(q as This).kind
 }
 
 /// Whether a present runs what queues still hold (on by default: a wait
@@ -403,7 +410,14 @@ pub(crate) fn release_held(all: bool) {
                     Some(_) => {}
                 }
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(_fence, _value) => {
+                        // (Diagnostics: the queue is ordered after what
+                        // got the fence there, unless forced past it.)
+                        #[cfg(feature = "diagnostics")]
+                        if crate::fence::completed(_fence as This) >= _value {
+                            crate::host::in_air::passed_wait(q, _fence, _value);
+                        }
+                    }
                     // Never passed: what follows may read the pages. Forced
                     // at a present, it is waited for here (the thread that
                     // maps takes none of the locks held here).
@@ -411,6 +425,12 @@ pub(crate) fn release_held(all: bool) {
                         aside::until(number, aside::Wait::Queue);
                     }
                     Held::Value(wait) => {
+                        // (Diagnostics: the queue is ordered after what
+                        // wrote the value; not counted when forced.)
+                        #[cfg(feature = "diagnostics")]
+                        if !all {
+                            crate::host::in_air::passed_value(q, wait.place().0);
+                        }
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && !value_met(&wait) {
@@ -499,6 +519,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::in_air::signalled(q, fence, value);
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
@@ -869,6 +891,9 @@ fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
     }
+    // (Diagnostics: the signal comes behind what the queue sent before.)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::host::in_air::signalled(this as usize, fence as usize, value);
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
@@ -914,6 +939,12 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
             behind
         };
+        // (Diagnostics: passed at once, the queue is ordered after what got
+        // the fence there.)
+        #[cfg(feature = "diagnostics")]
+        if !behind {
+            crate::host::in_air::passed_wait(this as usize, fence as usize, value);
+        }
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1409,6 +1440,10 @@ extern "system" fn copy_page_mappings(
             map(to, from, len)
         }
     };
+    // Diagnostics: the spans mapped or unmapped (address, bytes), for the
+    // count of those under flights in the air (`crate::host::in_air`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut remapped: Vec<(u64, u64)> = Vec::new();
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
             continue;
@@ -1427,9 +1462,15 @@ extern "system" fn copy_page_mappings(
                 3 => true,
                 _ => false,
             };
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if r.kind < 3 && len > 0 {
+                remapped.push((at, len));
+            }
             at += len;
         }
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::host::in_air::remapped(this as usize, &remapped, _flags);
     // Aside, unless a page it maps over is in the pool it maps from: the
     // pages come from the pool when the thread maps them, not when asked.
     #[cfg(windows)]

@@ -173,7 +173,7 @@ extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
 /// Where the value lives (GPU addresses are CPU addresses).
-extern "system" fn gpu_address(this: This) -> u64 {
+pub(crate) extern "system" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 

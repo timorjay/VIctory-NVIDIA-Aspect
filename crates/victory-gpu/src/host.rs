@@ -4007,6 +4007,7 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
 
 #[cfg(feature = "diagnostics")]
 fn blame(kind: &'static str, written: &[(usize, usize)], at: usize, len: usize) {
+    in_air::blocked(kind, at, len);
     let i = written.partition_point(|r| r.1 <= at);
     let (from, to) = written.get(i).copied().unwrap_or((0, 0));
     let mut blamed = BLAMED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4052,6 +4053,7 @@ fn blamed(why: usize, us: u64) {
             ((kind, "", 0, 0, 0), 0)
         }
     };
+    in_air::waited(key.0, at, us);
     let mut all = BLAME.lock().unwrap_or_else(|e| e.into_inner());
     let e = all.get_or_insert_with(Default::default).entry(key).or_default();
     *e = (e.0 + 1, e.1 + us, at);
@@ -4060,6 +4062,7 @@ fn blamed(why: usize, us: u64) {
 /// For the frame-rate line: the five that waited longest.
 #[cfg(feature = "diagnostics")]
 fn log_blame(frames: f64) {
+    in_air::line(frames);
     let all = BLAME.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let wide = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut all: Vec<_> = all.into_iter().collect();
@@ -5138,6 +5141,9 @@ mod fetch_runs;
 mod font;
 // Landed lists waiting out the bury lag, and the dynamic slots lists sent ahead hold.
 mod held;
+// Flights by the title's queue they came from, and the waits for them (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod in_air;
 pub(crate) mod indirects;
 mod lane;
 // VICTORY_FRAME_LATENCY.
@@ -7649,7 +7655,10 @@ impl Host {
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::submission_ends(lock);
+            {
+                crate::copystat::submission_ends(lock);
+                in_air::sent(this_submission, &back, &texture_back_ranges, &writes);
+            }
             let sent = Sent {
                 number: this_submission,
                 card,

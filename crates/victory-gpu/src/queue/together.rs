@@ -249,6 +249,18 @@ pub(super) fn take(
     }
     let more = held.drain(..taken).filter_map(|h| match h {
         Held::Run(more, then) => Some((more, then)),
+        // (Diagnostics: the queue this thread sends for is ordered after
+        // what met the waits passed, `crate::host::in_air`.)
+        #[cfg(feature = "diagnostics")]
+        Held::Wait(fence, value) => {
+            crate::host::in_air::passed_wait(crate::host::in_air::current(), fence, value);
+            None
+        }
+        #[cfg(feature = "diagnostics")]
+        Held::Value(wait) => {
+            crate::host::in_air::passed_value(crate::host::in_air::current(), wait.place().0);
+            None
+        }
         // Passed (see [`reach`]): met, or met by the parts in front.
         _ => None,
     });
