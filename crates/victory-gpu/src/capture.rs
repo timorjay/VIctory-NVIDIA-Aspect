@@ -13,7 +13,14 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     FOLDER
-        .get_or_init(|| std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from))
+        .get_or_init(|| {
+            let folder = std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from)?;
+            // Made here, once: frames and their ops files go nowhere into a
+            // folder that is not there (a playtest's first presses of F9 were
+            // lost so). A failure shows on each save's own warning.
+            let _ = std::fs::create_dir_all(&folder);
+            Some(folder)
+        })
         .as_ref()
 }
 
