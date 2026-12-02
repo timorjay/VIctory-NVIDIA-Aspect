@@ -633,6 +633,30 @@ time: before 2 Dec's launcher change, then on the new one).
 | `VICTORY_PIPELINE_WAITED_FIRST`, `_PREFETCH`, `_BURST_WAIT_MS`, `VICTORY_LIBRARY_PIECES` | off | first: yes | this tree | for the ray-tracing route |
 | `VICTORY_PLACED_SHELLS`, `VICTORY_BLOCK_DRAIN`, `VICTORY_RESIDENCY_PRIORITY` | off | yes | this tree | for long runs near the memory budgets |
 
+## 25. Part 9: the night's ports and measurements (2026-12-02)
+
+In-run frame ms on the launcher of the night (ASYNC_SUBMIT + CBV_IN_PLACE); launches in fps.
+
+| Switch | Default | A/B | Source | Result here |
+|---|---|---|---|---|
+| `VICTORY_GUARD_SHARDS` | on (launcher) | yes | ported from Androtim | -0.45 +- 0.41 (CPU -12) |
+| `VICTORY_HEAP_RECHECK_JOURNAL` | on (launcher) | yes | this tree | -0.50 +- 0.30 |
+| `VICTORY_TEXTURE_BACK_READ` | on (launcher) | yes | this tree | -0.53 +- 0.28 |
+| `VICTORY_WC_PIECES` | on (launcher) | yes | this tree | -0.47 +- 0.22 |
+| `VICTORY_RANGE_MEMO` | on (launcher) | yes | after Stas Darevskiy | -0.10 +- 0.22 |
+| `VICTORY_LEAN_EXCHANGES=3` | on (launcher) | no (shader key) | this tree | +0.4 fps (n.s.) |
+| `VICTORY_GUARD_PAGES` | off | yes | SandBar-developer | +1.73 +- 0.21 |
+| `VICTORY_FAR_TABLES` | off | yes | this tree | +9.5 (15 % hits) |
+| `VICTORY_HEAP_PASS_AHEAD` | off | yes | this tree | +0.13 +- 0.15 |
+| `VICTORY_SAMPLE_MASK_RESET` | off | yes | this tree | -0.03 (no masked draw carried at the test spot) |
+| `VICTORY_PACKED_WORD_STORE`, `VICTORY_SHADOW_RAYS_OCCLUDED` | off | no (shader key) | ported from Saul5662; after Stas Darevskiy | picture fixes, to see in play |
+| `VICTORY_SUBMIT_FRAMES=2` + `VICTORY_SUBMIT_DEPTH=128` | 1, 64 | no | SandBar-developer | 0.0 fps |
+| `VICTORY_WAVE_MEETINGS_LEAN`, `VICTORY_DISJOINT_BARRIERS`, `VICTORY_WATERFALL_SHAPE` | off | no (shader key) | other forks | +0.15, +0.3, +0.15 fps (n.s.) |
+| `VICTORY_VIEW_THREADS=8` | 4 | no | this tree | 0.0 fps |
+| `VICTORY_WC_NO_BACK_KB=64` + `VICTORY_WC_BACK_ON_READ` | 1024, off | no | this tree | -8.7 fps |
+| `VICTORY_DYNAMIC_SLOTS` 393216 / 262144 | 524288 | no | this tree | +0.5 (n.s.) / -1 fps |
+| `VICTORY_BARRIER_CENSUS`, `VICTORY_SLOW_CALLS` | off (diagnostics) | census yes | this tree | - |
+
 ## Not done, or partial
 
 - **Fourth round:**

@@ -580,6 +580,23 @@ figures: CHANGES.md part 8 and cpu-switches.md section 24.
 | 5 | The playtest: the weather pipeline made outdoors, the floor flashing (the twins' barrier fix), `TEXTURE_STAGE_SHORT` with a turning camera | picture checks the test spot cannot make |
 | 6 | The ray-tracing route's freezes (`LIBRARY_PIECES`, `PIPELINE_WAITED_FIRST`, `_PREFETCH`, `_BURST_WAIT_MS`) and long-run memory (`PLACED_SHELLS`, `BLOCK_DRAIN`, `RESIDENCY_PRIORITY`) | built, off, unmeasured |
 
+### 12.6 Part 9: the night of 2 Dec, and the order from here (2026-12-02)
+
+**Taken:** `GUARD_SHARDS`, `HEAP_RECHECK_JOURNAL`, `TEXTURE_BACK_READ`, `WC_PIECES`, `RANGE_MEMO`, `LEAN_EXCHANGES=3`
+(launcher, `7fccc4ab`). The final set measured 26.9-27.6 fps median at the test spot (lowest 5 % 26.3-27.0).
+**Found:** the slow list calls are the 12,500 tables a frame made afresh past the end of the host's view heap (the
+title's heap passes 1.2 M slots, the host's holds 500,000 in place); a cache of them (`FAR_TABLES`) loses (15 % hits:
+new contents every frame). The card's shader switches, more view threads and `SUBMIT_FRAMES=2` move nothing; with the
+night's set the wait chain alternates between the card (7-19 ms of a 28-29 ms chain) and the recording threads.
+
+| # | Item | Why |
+|---|---|---|
+| 1 | `DYNAMIC_SLOTS=393216` confirmed in 3 more rounds | +0.5 fps (n.s.) in 2: 1,600 fewer far tables a frame |
+| 2 | Small fills that wait 8-33 ms for a whole flight ordered on the card instead | p95 hitches (0.05-0.1 a frame) |
+| 3 | Far tables made cheaper (views the driver makes: 1,182 a frame; views listed 1,308) | the recording threads' largest cost |
+| 4 | The playtest: weather pipeline made outdoors, cloud holes (mask counters), floor flashing, the picture switches (`PACKED_WORD_STORE`, `SHADOW_RAYS_OCCLUDED`, `SAMPLE_MASK_RESET`) on F5-F7, the new overlay | what the test spot cannot show |
+| 5 | Ray-tracing route freezes; long-run memory switches; SandBar's `ARENA_UPLOAD`, `PRESENT_PACE`; the guard-free set (M2) | built or listed, unmeasured |
+
 ## 5. Log
 
 | Date | What happened |
@@ -623,3 +640,4 @@ figures: CHANGES.md part 8 and cpu-switches.md section 24.
 | 2026-12-01 | Chain 19: `CBV_IN_PLACE` with 262,144 dynamic slots -0.3 fps (off); `ONE_WALK`, `TEXTURE_START_HOT`, `TITLE_HIGHEST=-1` off; `FILL_TITLE` no speed change (a picture check). The three workers' branches merged and built; tests pass after `d1f8e8a`; clippy's older victory-gpu lints still fail CI |
 | 2026-12-02 | Twelve fronts merged (card timeline, barrier census, card waits, indirect counters, RAM, pipelines, shaders). The frame's wait chain found: recording threads and the title-thread submission in turn; the card 7-11 ms idle, barriers 0.3 ms, windows on the card nothing. `ASYNC_SUBMIT` + `CBV_IN_PLACE` together +1.9 fps, in the launcher with `INDIRECT_LEAN` |
 | 2026-12-02 | The repo watch of 1-2 Dec: four ports (the depth-plane twins' barriers, the LDS atomic loop on, `TEXTURE_STAGE_SHORT` and `GUARD_SHARDS` off). History rewritten upstream of this work; local commits moved onto it and pushed (`16c0745c`). Section 12.5 is the order now |
+| 2026-12-02 | Part 9 (night): six cuts on in the launcher (`7fccc4ab`); the slow list calls traced to tables past the host heap's end; `FAR_TABLES`, `GUARD_PAGES`, `HEAP_PASS_AHEAD`, `WC_NO_BACK_KB=64`, `SUBMIT_FRAMES=2` and the card's shader switches measured and left off; the overlay panel; section 12.6 is the order now |

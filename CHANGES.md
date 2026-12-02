@@ -8,6 +8,40 @@ in-game run before the change counts as measured.
 To take a fix: `git cherry-pick <commit>` from this repository, or copy the
 diff by hand where the surrounding code has diverged.
 
+## 2 Dec, small hours: part 9, the night's ports, the slow list calls found, the overlay panel (2026-12-02)
+
+Same PC and test spot as part 8 (RTX 5070, Ryzen 7 7700, Windows 10 19044, 1080p). In-run A/Bs are frame ms; launches
+are fps, 200 s, order rotated. The night's measurements put the frame at 26.6-27.2 fps on the launcher (26.9 median,
+lowest 5 % 26.3, p95 38.0 ms in the check run of the final set). The slow list calls (123 a frame of 50 us or more,
+25.8 ms on the five recording threads) are tables made afresh because they reach past the end of the host's view heap:
+the title's heap goes past 1.2 M slots, the host's holds 500,000 of them in place beside 499,999 dynamic slots, so
+12,500 tables a frame are made again at every bind (tables 15 of those 26 ms; 1,182 views a frame made by the driver).
+
+| Commit | Change | Default | Measured here | Source |
+|---|---|---|---|---|
+| `7fccc4ab` | Launcher: `GUARD_SHARDS`, `HEAP_RECHECK_JOURNAL`, `TEXTURE_BACK_READ`, `WC_PIECES`, `RANGE_MEMO` and `LEAN_EXCHANGES=3` on | **on** | in-run -0.45, -0.50, -0.53, -0.47, -0.10 ms; together +0.25 fps in launches (n.s.), preparing -0.5 and -1.4 ms, captures the same; `LEAN_EXCHANGES=3` +0.4 fps (n.s.) | below |
+| `470219ce`, `affeeb8a` (part 8) | `VICTORY_GUARD_SHARDS`: the copy refreshes' askings take only their 4 MiB stripes | on | -0.45 +- 0.41 ms, CPU -12 ms | ported from Androtim (GPL-3.0) |
+| `162bae9c`, `2b4b72e9` | The heap pass's slots by outcome; `VICTORY_HEAP_RECHECK_JOURNAL`: a look again asks the write journal instead of a fingerprint | on | -0.50 +- 0.30 ms | this tree |
+| `4b870ae5`, `7d79701e` | A census of the textures copied back for the CPU; `VICTORY_TEXTURE_BACK_READ`: only those the title's CPU reads (a guard page per copy, probed every 2 s) | on | -0.53 +- 0.28 ms; 9 copies a frame kept, 7 never read skipped | this tree |
+| `280cebf0`, `e141b230` | The copy-back by class (split placeholders apart); `VICTORY_WC_PIECES`: write-combined pieces of ranges over several classes left on the card | on | -0.47 +- 0.22 ms; picture the same | this tree |
+| `5e99f50d` | `VICTORY_RANGE_MEMO`: copies remember every range they took whole | on | -0.10 +- 0.22 ms | after Stas Darevskiy |
+| `8158ef0e` | `VICTORY_GUARD_PAGES`: a fault opens only its 4 KiB page | off | +1.73 +- 0.21 ms (the card waited on us longer): off | SandBar-developer |
+| `44cfa7e5`, `03a66488` | `VICTORY_FAR_TABLES`: tables past the heap's end kept across frames | off | +9.5 ms: 15 % hits, the title's far tables are new each frame; off | this tree |
+| `48f1a769` | `VICTORY_HEAP_PASS_AHEAD`: the texture pass's work that records nothing done on a thread of ours | off | +0.13 +- 0.15 ms (the list runs keep what records into lists): off | this tree |
+| `87eb284e`, `fa507321` | `VICTORY_SAMPLE_MASK_RESET` (a pipeline set ends the sample mask, as the console does) and counters of the order and of masked draws drawn whole | off | -0.03 ms at the test spot, where the title sets every mask after its pipeline; the counters are for outdoor scenes | this tree |
+| `71b026c2`, `86d8e9ff` | `VICTORY_PACKED_WORD_STORE` (black splotches: packed R9G9B9E5 words stored as integers) and `VICTORY_SHADOW_RAYS_OCCLUDED` (a grid of white dots in shade) | off | card tests pass; to see in play | ported from Saul5662; after Stas Darevskiy |
+| `17b6ecdf` | The title's sync page (GPU-uncached) is never a write-combined region | always | a test | this tree |
+| `e6d37b90` | The barrier census by shape only with `VICTORY_BARRIER_CENSUS` (it locked per barrier on the recording threads) | diagnostics | - | this tree |
+| `4ac6aa8b` | Slow list calls by method, and by part with `VICTORY_SLOW_CALLS` | diagnostics | found the far tables | this tree |
+| `91cbc014`, `9943cad2` | Waits for flights by the title's queues; page mapping calls over flights in the air | diagnostics | remaps never fall under flights; fill waits are 400-740-byte fills waiting 8-33 ms | this tree |
+| `cd9050a3`, `b7f9d589` | The overlay as a two-column panel (build and time, card, sizes, fps and 1 % low, frame and longest, draws and pipelines due, CPU, submit, the busiest threads, GPU load, VRAM, RAM), read off the presenting thread | with `-Overlay` | - | this tree |
+
+Also measured and left as they were: `SUBMIT_FRAMES=2` with `SUBMIT_DEPTH=128` (25.7 against 25.7 fps), the shader
+switches `WAVE_MEETINGS_LEAN`, `DISJOINT_BARRIERS`, `WATERFALL_SHAPE` (+0.15 to +0.3, n.s.), `VIEW_THREADS=8` (0.0),
+`WC_NO_BACK_KB=64` with `WC_BACK_ON_READ` (18.4 against 27.2 fps: our readers' fetches wait for the card),
+`DYNAMIC_SLOTS` 393,216 (+0.5 n.s.) and 262,144 (-1 fps, slots short). The `watch` tests can fail one at a time in a
+full parallel run (before the night's ports too); they pass alone.
+
 ## 2 Dec, night: part 8, the frame's chain found, twelve fronts, four ports, +1.9 fps (2026-12-02)
 
 Where the frame goes, measured with new diagnostics at the test spot (RTX 5070, Ryzen 7 7700, Windows 10 19044, 1080p):
