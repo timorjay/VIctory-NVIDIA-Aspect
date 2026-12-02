@@ -544,6 +544,13 @@ Also in, off by default:
     times the room's mean; `VICTORY_AMBIENT_TYPICAL_BOUND=1`: the title's own
     light bounded by the estimate or its own typical light, whichever is more.
     For glossy surfaces blown out white indoors.
+  - `VICTORY_REFLECT_SEEN=1` (2 Dec; `VICTORY_AB` can flip it): the stand-in
+    after `CS_RayMiss` keeps the hue of the light around (one factor for all
+    channels, not each channel leaned and held on its own) and leans by the
+    reflected direction only as far as the ray goes on into what the screen
+    shows; a ray back towards the camera takes the light around as it is. For
+    saturated green or yellow eyes and glass, mirrors and phones bright only
+    when they face the camera (`crates/victory-gpu/src/ambient/seen.rs`).
   - `VICTORY_WATER_LOCAL_PLAIN=1`: the water's tiles with lamps take the plain
     light list, for a host where that program loops to its limit; it drops the
     lamps' glow in the water's volume.

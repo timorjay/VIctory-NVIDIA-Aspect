@@ -69,6 +69,7 @@ use windows::core::s;
 use crate::host::{HostList, host};
 
 mod hold;
+mod seen;
 pub(crate) use hold::{hold_follows, hold_places};
 
 /// Programs of the title the stand-in follows.
@@ -617,10 +618,21 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         sum += wgt;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
+#ifdef SEEN
+    // (VICTORY_REFLECT_SEEN, `seen.rs`) The direction's share taken on the
+    // light's grey, so the hue is the points' own, and only for a ray that
+    // goes on away from the eye's side, towards what the screen shows: one
+    // back towards the eye (glass, a mirror or an eye facing the camera)
+    // takes the light around as it is.
+    float lean = dot(float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum, LUMA);
+    float ahead = saturate(1.0 + 2.0 * ray.z);
+    float3 found = all * clamp(1.0 + 2.0 * ahead * lean / max(dot(all, LUMA), 1e-6), 0.1, 3.0);
+#else
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
+#endif
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
@@ -923,6 +935,10 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    /// `reflect` keeping the hue of the light around ([`seen`]): made only
+    /// while it may run (`VICTORY_REFLECT_SEEN` set or named by
+    /// `VICTORY_AB`); `None` too if it did not compile.
+    reflect_seen: Option<ID3D12PipelineState>,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
     /// The hold of the reflections' resolves ([`hold`]): made only while it
@@ -966,6 +982,15 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let reflect_seen = if seen::made() {
+        pipeline("REFLECT\n#define SEEN", s!("reflect_light"))
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "no stand-in for reflections that keeps the hue (VICTORY_REFLECT_SEEN)")
+            })
+            .ok()
+    } else {
+        None
+    };
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
@@ -1004,6 +1029,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        reflect_seen,
         bound,
         hold,
         history,
@@ -1340,7 +1366,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.place, 8, 9, 1);
                 run(&pass.gather, 20, 45, 1);
                 GATHERED.store(true, Ordering::Relaxed);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                let reflect = match &pass.reflect_seen {
+                    Some(seen) if seen::on() => seen,
+                    _ => &pass.reflect,
+                };
+                run(reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             // (`hold::after`, above.)
             Role::Reflect | Role::History => {}
