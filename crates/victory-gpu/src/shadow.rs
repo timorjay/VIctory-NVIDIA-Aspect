@@ -5507,6 +5507,31 @@ impl Shadow {
             }
             return;
         }
+        // A big range over memory of more than one class, such as a view
+        // over the 32-bit graphics heap (`VICTORY_WC_PIECES`,
+        // `crate::wc::pieces`): its write-combined pieces stay on the card
+        // as above, the rest is copied back.
+        if self.card.is_some()
+            && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            && let Some((left, back)) = crate::wc::pieces::cut_by_class(&self.wc, self.start, self.len, address, len)
+        {
+            self.left_on_card.store(true, Ordering::Relaxed);
+            if crate::wc::reads_counted() {
+                for &(from, to) in &left {
+                    list.defer_left(self, from as usize, (to - from) as usize);
+                }
+            }
+            for (from, to) in back {
+                self.declared_back(list, from, to - from, by_shader);
+            }
+            return;
+        }
+        self.declared_back(list, address, len, by_shader);
+    }
+
+    /// [`Shadow::declared_writes`]: `[address, address + len)` is copied
+    /// back once the list has run.
+    fn declared_back(self: &Arc<Self>, list: &HostList, address: u64, len: u64, by_shader: bool) {
         // What lies outside memory the console has the GPU read only, with
         // `VICTORY_GPU_READ_ONLY_NO_BACK` (another fork).
         if by_shader && let Some(parts) = crate::wc::shader_writable(address, len) {

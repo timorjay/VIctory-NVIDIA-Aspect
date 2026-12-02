@@ -64,6 +64,8 @@ use crate::shadow::Shadow;
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod class;
 mod left;
+// Declared ranges cut by the class of each piece (`VICTORY_WC_PIECES`).
+pub(crate) mod pieces;
 
 /// The console's write-combined protection bit.
 pub(crate) const WRITE_COMBINE: u32 = 0x400;
@@ -90,8 +92,8 @@ static ANY_GPU_READ_ONLY: AtomicBool = AtomicBool::new(false);
 /// ([`gpu_read_only_no_back`]).
 static GPU_READ_ONLY_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Changes of [`REGIONS`] so far: what a copy found of them ([`Seen`]) holds
-/// until the next.
+/// Changes of [`REGIONS`] (and of what [`pieces`] knows) so far: what a copy
+/// found of them ([`Seen`]) holds until the next.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// Since the last frame-rate line: declared ranges left on the card, and
@@ -134,6 +136,8 @@ pub fn title_memory_protected(at: usize, len: usize, protect: u32, reserved: boo
     let (from, to) = (at as u64, at.saturating_add(len) as u64);
     #[cfg(feature = "diagnostics")]
     class::protected(from, to, protect, false);
+    // (No longer a placeholder's part; memory the GPU does not cache.)
+    pieces::protected(from, to, protect);
     if reserved {
         let mut all = RESERVED.write().unwrap_or_else(|e| e.into_inner());
         cut(&mut all, from, to);
@@ -185,6 +189,7 @@ pub fn title_memory_unprotected(at: usize, len: usize) {
     };
     #[cfg(feature = "diagnostics")]
     class::unprotected(from, to, len == 0);
+    pieces::unprotected(from, to, len == 0);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     let to = if len == 0 { to.max(regions.get(&from).copied().unwrap_or(to)) } else { to };
     if cover(&regions, from, to) != 1 {
@@ -216,18 +221,23 @@ pub fn title_memory_unprotected(at: usize, len: usize) {
 /// The title split a placeholder and asked for `[at, at + len)` with the
 /// console protection `protect`: its class of memory, for the guards' counts
 /// by class (`crate::classes`, plan item M2) and the copy-back's (`class`,
-/// plan item M5); diagnostics builds. Nothing else changes: such parts stay
-/// out of [`REGIONS`] (see `XMemVirtualAlloc`'s placeholder path; telling
+/// plan item M5) in diagnostics builds, and whether it is write-combined (or
+/// not cached by the GPU) for `VICTORY_WC_PIECES` ([`pieces`]; kept whatever
+/// the switch, which can be turned on in a run). Such parts stay out of
+/// [`REGIONS`] (see `XMemVirtualAlloc`'s placeholder path; telling
 /// `title_memory_protected` would change `VICTORY_WC_NO_BACK`'s regions), and
 /// those the GPU only reads are told by [`title_memory_gpu_read_only`].
 pub fn title_memory_class(at: usize, len: usize, protect: u32) {
-    #[cfg(feature = "diagnostics")]
-    if at != 0 && len != 0 {
-        crate::classes::asked(at, len, protect);
-        class::protected(at as u64, at.saturating_add(len) as u64, protect, true);
+    if at == 0 || len == 0 {
+        return;
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (at, len, protect);
+    let (from, to) = (at as u64, at.saturating_add(len) as u64);
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::classes::asked(at, len, protect);
+        class::protected(from, to, protect, true);
+    }
+    pieces::part(from, to, protect);
 }
 
 /// The title split a placeholder and asked for `[at, at + len)` with a
@@ -360,9 +370,11 @@ fn holds(from: u64, to: u64) -> bool {
 /// What a copy found of the regions: the [`CHANGES`] it looked at, and how
 /// much of its title memory they hold ([`cover`]), packed in one word (0:
 /// not looked yet). Saves the lock for copies outside write-combined
-/// memory and for those wholly inside.
+/// memory and for those wholly inside. Then, for [`pieces`], the changes it
+/// looked at and whether its title memory touches write-combined memory of
+/// either kind, packed the same way.
 #[derive(Default)]
-pub(crate) struct Seen(AtomicU64);
+pub(crate) struct Seen(AtomicU64, AtomicU64);
 
 /// Whether shaders' writes to `[address, address + len)` of a copy in the
 /// card's memory of `[start, start + copy_len)` stay on the card: the
@@ -652,6 +664,7 @@ pub(crate) fn reads_line(frames: f64) {
 /// write-combined memory known.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
+    pieces::line(frames);
     let [ranges, bytes] = [0, 1].map(|i| LEFT[i].swap(0, Ordering::Relaxed));
     if !on() && ranges == 0 {
         return;
